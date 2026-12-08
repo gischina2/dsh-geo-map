@@ -121,13 +121,15 @@ export function BasemapDialog(props: BasemapDialogProps) {
         { className: 'dsh-geo-bm-list' },
         createElement(
           'div',
-          { className: 'dsh-geo-bm-item' },
+          { className: 'dsh-geo-bm-item is-fixed' },
+          createElement('span', { className: 'dsh-geo-bm-dot' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 矢量底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
         createElement(
           'div',
-          { className: 'dsh-geo-bm-item' },
+          { className: 'dsh-geo-bm-item is-fixed' },
+          createElement('span', { className: 'dsh-geo-bm-dot' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 影像底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
@@ -135,6 +137,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
           createElement(
             'div',
             { className: 'dsh-geo-bm-item', key: item.id },
+            createElement('span', { className: 'dsh-geo-bm-dot is-custom' }),
             createElement('span', { className: 'dsh-geo-bm-name', title: item.url }, item.name),
             createElement('span', { className: 'dsh-geo-bm-type' }, TYPE_LABELS[item.type] ?? item.type),
             createElement(
@@ -153,13 +156,13 @@ export function BasemapDialog(props: BasemapDialogProps) {
       createElement(
         'div',
         { className: 'dsh-geo-bm-section' },
-        createElement('h4', null, '天地图 Key'),
+        createElement('h4', null, '天地图 tk'),
         createElement(
           'p',
           { className: 'dsh-geo-hint' },
           props.keyMasked
-            ? `当前 Key：${props.keyMasked}。留空保存则继续使用当前 Key。`
-            : '尚未配置 Key；未配置时两个天地图底图会显示为空。',
+            ? `当前 tk：${props.keyMasked}。留空保存则继续使用当前 tk。`
+            : '尚未配置 tk；未配置时两个天地图底图会显示为空。',
         ),
         input(key, '粘贴新的天地图 tk（留空则不修改）', setKey, true),
       ),

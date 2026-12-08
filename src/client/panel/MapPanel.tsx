@@ -59,11 +59,10 @@ const ICON_JSON = [
   'M9.9 3.2c1.3 0 1.9.8 1.9 1.9v1.3c0 .9.5 1.4 1.4 1.6-.9.2-1.4.7-1.4 1.6V11c0 1-.6 1.8-1.9 1.8',
 ]
 
-const ICON_KEY = [
-  'M9.9 5a2.3 2.3 0 1 0-4.6 0 2.3 2.3 0 0 0 4.6 0Z',
-  'M7.6 7.4v5.2',
-  'M7.6 10.5h2.2',
-  'M7.6 12.2h1.6',
+const ICON_BASEMAP = [
+  'M8 2.7 2.7 5.5 8 8.3l5.3-2.8L8 2.7Z',
+  'M2.7 8.1 8 10.9l5.3-2.8',
+  'M2.7 10.7 8 13.5l5.3-2.8',
 ]
 
 const ICON_UPLOAD = [
@@ -1520,9 +1519,9 @@ export function MapPanel(props: MapPanelProps) {
       }),
       createElement('div', { className: 'dsh-geo-divider' }),
       toolButton({
-        title: '底图配置：天地图 Key 与自定义底图',
+        title: '底图配置：天地图 tk 与自定义底图',
         label: '底图',
-        paths: ICON_KEY,
+        paths: ICON_BASEMAP,
         accent: !hasKey,
         onClick: () => openDialog('basemap'),
       }),

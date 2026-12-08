@@ -181,7 +181,13 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         upstreamUrl.searchParams.set('TILECOL', col)
         upstreamUrl.searchParams.set('tk', key)
 
-        const headers: Record<string, string> = {}
+        // Tianditu rejects requests without a browser-like UA (403).
+        const headers: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/png,image/*,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        }
         if (config.tianditu.referer) headers.Referer = config.tianditu.referer
 
         const upstream = await fetch(upstreamUrl, { headers })
