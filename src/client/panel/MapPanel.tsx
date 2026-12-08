@@ -1299,6 +1299,7 @@ export function MapPanel(props: MapPanelProps) {
     if (!item) return null
     const entry = (
       label: string,
+      paths: string[],
       action: () => void,
       options?: { danger?: boolean; disabled?: boolean; title?: string; active?: boolean },
     ) =>
@@ -1314,8 +1315,10 @@ export function MapPanel(props: MapPanelProps) {
             action()
           },
         },
-        label,
+        icon(paths, 13),
+        createElement('span', null, label),
       )
+    const inlineData = item.ref.kind === 'dataUri'
     return createPortal(
       createElement(
         'div',
@@ -1324,10 +1327,27 @@ export function MapPanel(props: MapPanelProps) {
           ref: layerMenuRef,
           style: { left: layerMenu.left, top: layerMenu.top },
         },
-        entry('刷新', () => reloadLayer(item.id), { title: '重新加载数据源（重新探测/转换）' }),
-        entry('定位', () => zoomLayer(item.id), { title: '定位到图层' }),
+        entry(
+          '刷新',
+          ['M13 8a5 5 0 1 1-1.6-3.7', 'M13.2 2.6v3.2H10'],
+          () => reloadLayer(item.id),
+          {
+            disabled: inlineData,
+            title: inlineData ? '内嵌数据无需刷新' : '重新加载数据源（重新探测/转换）',
+          },
+        ),
+        entry(
+          '定位',
+          [
+            'M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2',
+            'M8 4.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z',
+          ],
+          () => zoomLayer(item.id),
+          { title: '定位到图层' },
+        ),
         entry(
           '样式',
+          ['M8 2s4 4.1 4 6.6A4 4 0 0 1 4 8.6C4 6.1 8 2 8 2Z'],
           () => {
             setExportMenuId(null)
             setStylingId(stylingId === item.id ? null : item.id)
@@ -1336,6 +1356,7 @@ export function MapPanel(props: MapPanelProps) {
         ),
         entry(
           exportingId === item.id ? '导出中…' : '导出',
+          ['M8 2v7.2', 'M5 5l3-3 3 3', 'M3 10.2V13h10v-2.8'],
           () => {
             setStylingId(null)
             setExportMenuId(exportMenuId === item.id ? null : item.id)
@@ -1348,7 +1369,12 @@ export function MapPanel(props: MapPanelProps) {
               : `${item.sourceType} 暂不支持导出`,
           },
         ),
-        entry('移除', () => removeDescriptorIds([item.id]), { danger: true, title: '移除图层' }),
+        entry(
+          '移除',
+          ['M2.8 4.3h10.4', 'M6 4.3V2.6h4v1.7', 'M4.4 4.3l.6 9.1h6l.6-9.1'],
+          () => removeDescriptorIds([item.id]),
+          { danger: true, title: '移除图层' },
+        ),
       ),
       containerRef.current ?? document.body,
     )
@@ -1369,6 +1395,14 @@ export function MapPanel(props: MapPanelProps) {
             title: '按绘制顺序列出（上层在前）',
             onClick: () => setLayerView('drawing'),
           },
+          icon(
+            [
+              'M8 2.2 13.8 5 8 7.8 2.2 5Z',
+              'M2.2 8 8 10.8 13.8 8',
+              'M2.2 11 8 13.8 13.8 11',
+            ],
+            12,
+          ),
           '绘制顺序',
         ),
         createElement(
@@ -1378,6 +1412,14 @@ export function MapPanel(props: MapPanelProps) {
             title: '按数据源列出',
             onClick: () => setLayerView('source'),
           },
+          icon(
+            [
+              'M8 2c3 0 5 .9 5 2s-2 2-5 2-5-.9-5-2 2-2 5-2Z',
+              'M3 4v8c0 1.1 2 2 5 2s5-.9 5-2V4',
+              'M3 8c0 1.1 2 2 5 2s5-.9 5-2',
+            ],
+            12,
+          ),
           '数据源',
         ),
         createElement('span', { className: 'dsh-geo-layer-count' }, `${descriptors.length} 个图层`),

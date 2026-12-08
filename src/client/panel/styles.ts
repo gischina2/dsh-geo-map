@@ -75,7 +75,7 @@ export const PANEL_CSS = `
 .dsh-geo-layer-panel{width:clamp(196px,30vw,300px);max-height:52vh;display:flex;flex-direction:column;overflow:hidden;padding:0;box-sizing:border-box}
 .dsh-geo-layer-wrap{display:flex;flex-direction:column;flex:1;min-height:0}
 .dsh-geo-layer-view{flex:none;display:flex;align-items:center;gap:4px;padding:5px 6px;border-bottom:1px solid var(--geo-border)}
-.dsh-geo-view-btn{flex:none;border:1px solid transparent;background:transparent;color:var(--geo-desc);font-size:11px;line-height:1.4;padding:3px 8px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.dsh-geo-view-btn{flex:none;display:flex;align-items:center;gap:4px;border:1px solid transparent;background:transparent;color:var(--geo-desc);font-size:11px;line-height:1.4;padding:3px 8px;border-radius:5px;cursor:pointer;white-space:nowrap}
 .dsh-geo-view-btn:hover{background:var(--geo-hover);color:var(--geo-fg)}
 .dsh-geo-view-btn.is-active{background:var(--geo-active-bg);color:var(--geo-active-fg);border-color:var(--geo-border);font-weight:600}
 .dsh-geo-layer-count{margin-left:auto;font-size:10px;color:var(--geo-desc);white-space:nowrap}
@@ -107,7 +107,7 @@ export const PANEL_CSS = `
 .dsh-geo-layer-item{display:flex;flex-direction:column}
 .dsh-geo-layer-item.is-hidden .dsh-geo-layer-row{opacity:.55}
 .dsh-geo-layer-menu{position:fixed;z-index:9999;min-width:124px;padding:4px;background:var(--geo-menu-bg);border:1px solid var(--geo-border);border-radius:8px;box-shadow:0 8px 22px rgba(0,0,0,.22)}
-.dsh-geo-layer-menu-item{display:block;width:100%;padding:5px 9px;border:0;border-radius:5px;background:transparent;color:var(--geo-fg);font:inherit;font-size:12px;text-align:left;white-space:nowrap;cursor:pointer}
+.dsh-geo-layer-menu-item{display:flex;align-items:center;gap:7px;width:100%;padding:5px 9px;border:0;border-radius:5px;background:transparent;color:var(--geo-fg);font:inherit;font-size:12px;text-align:left;white-space:nowrap;cursor:pointer}
 .dsh-geo-layer-menu-item:hover:not(:disabled){background:var(--geo-hover)}
 .dsh-geo-layer-menu-item.is-active{background:var(--geo-active-bg);color:var(--geo-active-fg);font-weight:600}
 .dsh-geo-layer-menu-item:disabled{opacity:.45;cursor:not-allowed}
