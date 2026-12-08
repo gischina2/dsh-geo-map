@@ -1,6 +1,6 @@
 {
   "name": "dsh-geo-map",
-  "version": "0.2.14",
+  "version": "0.3.0",
   "private": false,
   "type": "module",
   "description": "DeepSeek Harness geo visualization plugin: 13 spatial formats on ArcGIS Maps SDK for JavaScript 4.x, fully offline assets, Tianditu basemap, right sidebar map panel.",

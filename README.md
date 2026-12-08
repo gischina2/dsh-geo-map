@@ -100,7 +100,7 @@ Some features are driven manually in the panel; others happen automatically whil
 - Open the map panel from the right sidebar.
 - Load data from the toolbar: upload / drag-and-drop, workspace picker, remote URL, pasted JSON.
   - **Paste JSON** loads a `GeoLayerDescriptor` directly (`id`, `sourceType` and `ref` are required). It is useful when you copy a descriptor printed by `geo_probe` in the chat, or write one by hand for a service; normal loading does not need it.
-- Manage layers: visibility, opacity, color, draw order, rename, reload, zoom-to and removal.
+- Manage layers: switch between draw order and data-source views, toggle visibility, open the row menu for refresh, zoom-to, style, export and removal, and double-click a name to rename.
 - Export a layer as GeoJSON, CSV, Shapefile or File Geodatabase.
 - Inspect features through the attribute popup.
 - Configure basemaps: replace the tk, add or remove custom basemaps, switch the active basemap.

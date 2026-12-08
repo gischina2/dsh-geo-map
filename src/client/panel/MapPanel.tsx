@@ -243,6 +243,9 @@ export function MapPanel(props: MapPanelProps) {
   const [exportingId, setExportingId] = useState<string | null>(null)
   const [exportMenuId, setExportMenuId] = useState<string | null>(null)
   const [stylingId, setStylingId] = useState<string | null>(null)
+  const [layerView, setLayerView] = useState<'drawing' | 'source'>('drawing')
+  const [layerMenu, setLayerMenu] = useState<{ id: string; left: number; top: number } | null>(null)
+  const layerMenuRef = useRef<HTMLDivElement | null>(null)
   const [reloadTokens, setReloadTokens] = useState<Record<string, number>>({})
   const [layerStates, setLayerStates] = useState<
     Record<string, { state: 'loading' | 'loaded' | 'failed'; message?: string }>
@@ -315,6 +318,22 @@ export function MapPanel(props: MapPanelProps) {
   useEffect(() => {
     descriptorsRef.current = descriptors
   }, [descriptors])
+
+  useEffect(() => {
+    if (!layerMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!layerMenuRef.current?.contains(event.target as Node)) setLayerMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLayerMenu(null)
+    }
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [layerMenu])
 
   // 右侧边栏按会话渲染，祖先节点上带有当前会话 id；工作区与图层都按它隔离。
   function currentSessionId(): string | undefined {
@@ -1157,158 +1176,244 @@ export function MapPanel(props: MapPanelProps) {
     )
   }
 
-  const renderLayerPanel = () => {
-    if (layerGroups.length === 0) {
-      return createElement('p', { className: 'dsh-geo-layer-empty' }, '暂无图层，可通过对话或工具条添加空间数据。')
+  const openLayerMenu = (id: string, event: { currentTarget: HTMLElement }) => {
+    if (layerMenu?.id === id) {
+      setLayerMenu(null)
+      return
     }
+    const rect = event.currentTarget.getBoundingClientRect()
+    const width = 128
+    const height = 150
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
+    const top =
+      rect.bottom + height + 8 > window.innerHeight ? Math.max(8, rect.top - height - 4) : rect.bottom + 4
+    setLayerMenu({ id, left, top })
+  }
+
+  const renderLayerRow = (item: GeoLayerDescriptor) => {
+    const state = layerStates[item.id]
+    const hidden = hiddenIds.has(item.id)
+    const title = item.title ?? sourceNameOf(item)
     return createElement(
       'div',
-      { className: 'dsh-geo-groups' },
-      layerGroups.map(group =>
+      { className: `dsh-geo-layer-item${hidden ? ' is-hidden' : ''}`, key: item.id },
+      createElement(
+        'div',
+        { className: 'dsh-geo-layer-row' },
+        state && state.state !== 'loaded'
+          ? createElement('span', {
+              className: `dsh-geo-state is-${state.state}`,
+              title: state.state === 'failed' ? state.message ?? '图层加载失败' : '图层加载中',
+            })
+          : null,
+        renaming?.id === item.id
+          ? createElement('input', {
+              className: 'dsh-geo-rename',
+              autoFocus: true,
+              value: renaming.value,
+              onChange: (event: { target: { value: string } }) =>
+                setRenaming({ id: item.id, value: event.target.value }),
+              onBlur: commitRename,
+              onKeyDown: (event: { key: string }) => {
+                if (event.key === 'Enter') commitRename()
+                if (event.key === 'Escape') setRenaming(null)
+              },
+            })
+          : createElement(
+              'span',
+              {
+                className: 'dsh-geo-layer-title',
+                title: `${title}（${item.sourceType}）· 双击重命名`,
+                onDoubleClick: () => setRenaming({ id: item.id, value: title }),
+              },
+              title,
+            ),
         createElement(
           'div',
-          { className: 'dsh-geo-group', key: group.key },
+          { className: 'dsh-geo-layer-actions' },
           createElement(
+            'button',
+            {
+              className: `dsh-geo-icon-btn dsh-geo-eye${hidden ? ' is-off' : ''}`,
+              title: hidden ? '显示图层' : '隐藏图层',
+              'aria-label': hidden ? '显示图层' : '隐藏图层',
+              onClick: () => toggleVisible(item.id),
+            },
+            icon(
+              hidden
+                ? ['M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z', 'M2.5 2.5l11 11']
+                : [
+                    'M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z',
+                    'M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z',
+                  ],
+              14,
+            ),
+          ),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-icon-btn dsh-geo-more',
+              title: '更多操作',
+              'aria-label': '更多操作',
+              onClick: (event: { currentTarget: HTMLElement }) => openLayerMenu(item.id, event),
+            },
+            '···',
+          ),
+        ),
+      ),
+      exportMenuId === item.id
+        ? createElement(
             'div',
-            { className: 'dsh-geo-group-head' },
-            createElement('span', { className: `dsh-geo-origin is-${group.origin.key}` }, group.origin.label),
-            createElement('span', { className: 'dsh-geo-group-name', title: group.label }, group.label),
-            createElement('span', { className: 'dsh-geo-group-count' }, String(group.items.length)),
+            { className: 'dsh-geo-export' },
+            createElement('span', { className: 'dsh-geo-style-label' }, '导出为'),
             createElement(
               'button',
               {
-                className: 'dsh-geo-group-remove',
-                title: '移除该数据源的全部图层',
-                onClick: () => removeDescriptorIds(group.items.map(item => item.id)),
+                className: 'dsh-geo-mini',
+                disabled: exportingId === item.id,
+                onClick: () => void exportLayer(item, 'geojson'),
               },
-              '×',
+              'GeoJSON',
             ),
-          ),
-          createElement(
-            'div',
-            { className: 'dsh-geo-group-items' },
-            group.items.map(item =>
-              createElement(
+            createElement(
+              'button',
+              {
+                className: 'dsh-geo-mini',
+                disabled: exportingId === item.id,
+                onClick: () => void exportLayer(item, 'shapefile'),
+              },
+              'Shapefile (.zip)',
+            ),
+            exportingId === item.id
+              ? createElement('span', { className: 'dsh-geo-style-value' }, '导出中…')
+              : null,
+          )
+        : null,
+      stylingId === item.id ? renderStyleEditor(item) : null,
+    )
+  }
+
+  const renderLayerMenu = () => {
+    if (!layerMenu) return null
+    const item = descriptors.find(descriptor => descriptor.id === layerMenu.id)
+    if (!item) return null
+    const entry = (
+      label: string,
+      action: () => void,
+      options?: { danger?: boolean; disabled?: boolean; title?: string },
+    ) =>
+      createElement(
+        'button',
+        {
+          className: `dsh-geo-layer-menu-item${options?.danger ? ' is-danger' : ''}`,
+          disabled: options?.disabled,
+          title: options?.title,
+          onClick: () => {
+            setLayerMenu(null)
+            action()
+          },
+        },
+        label,
+      )
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-layer-menu',
+          ref: layerMenuRef,
+          style: { left: layerMenu.left, top: layerMenu.top },
+        },
+        entry('刷新', () => reloadLayer(item.id), { title: '重新加载数据源（重新探测/转换）' }),
+        entry('定位', () => zoomLayer(item.id), { title: '定位到图层' }),
+        entry(
+          '样式',
+          () => {
+            setExportMenuId(null)
+            setStylingId(stylingId === item.id ? null : item.id)
+          },
+          { title: '颜色、透明度与绘制顺序' },
+        ),
+        entry(
+          exportingId === item.id ? '导出中…' : '导出',
+          () => {
+            setStylingId(null)
+            setExportMenuId(exportMenuId === item.id ? null : item.id)
+          },
+          {
+            disabled: !EXPORTABLE.has(item.sourceType) || exportingId === item.id,
+            title: EXPORTABLE.has(item.sourceType)
+              ? '导出 GeoJSON 或 Shapefile'
+              : `${item.sourceType} 暂不支持导出`,
+          },
+        ),
+        entry('移除', () => removeDescriptorIds([item.id]), { danger: true, title: '移除图层' }),
+      ),
+      document.body,
+    )
+  }
+
+  const renderLayerPanel = () => {
+    const drawingOrder = [...descriptors].reverse()
+    return createElement(
+      'div',
+      { className: 'dsh-geo-layer-wrap' },
+      createElement(
+        'div',
+        { className: 'dsh-geo-layer-view' },
+        createElement(
+          'button',
+          {
+            className: `dsh-geo-view-btn${layerView === 'drawing' ? ' is-active' : ''}`,
+            title: '按绘制顺序列出（上层在前）',
+            onClick: () => setLayerView('drawing'),
+          },
+          '绘制顺序',
+        ),
+        createElement(
+          'button',
+          {
+            className: `dsh-geo-view-btn${layerView === 'source' ? ' is-active' : ''}`,
+            title: '按数据源列出',
+            onClick: () => setLayerView('source'),
+          },
+          '数据源',
+        ),
+        createElement('span', { className: 'dsh-geo-layer-count' }, `${descriptors.length} 个图层`),
+      ),
+      createElement(
+        'div',
+        { className: 'dsh-geo-layer-scroll' },
+        descriptors.length === 0
+          ? createElement('p', { className: 'dsh-geo-layer-empty' }, '暂无图层，可通过对话或工具条添加空间数据。')
+          : layerView === 'drawing'
+            ? createElement('div', { className: 'dsh-geo-layer-list' }, drawingOrder.map(renderLayerRow))
+            : createElement(
                 'div',
-                { className: 'dsh-geo-layer-item', key: item.id },
-                createElement(
-                  'div',
-                  { className: 'dsh-geo-layer-row' },
-                  layerStates[item.id] && layerStates[item.id]!.state !== 'loaded'
-                    ? createElement('span', {
-                        className: `dsh-geo-state is-${layerStates[item.id]!.state}`,
-                        title:
-                          layerStates[item.id]!.state === 'failed'
-                            ? layerStates[item.id]!.message ?? '图层加载失败'
-                            : '图层加载中',
-                      })
-                    : null,
-                  renaming?.id === item.id
-                    ? createElement('input', {
-                        className: 'dsh-geo-rename',
-                        autoFocus: true,
-                        value: renaming.value,
-                        onChange: (event: { target: { value: string } }) =>
-                          setRenaming({ id: item.id, value: event.target.value }),
-                        onBlur: commitRename,
-                        onKeyDown: (event: { key: string }) => {
-                          if (event.key === 'Enter') commitRename()
-                          if (event.key === 'Escape') setRenaming(null)
-                        },
-                      })
-                    : createElement(
-                        'span',
-                        {
-                          className: 'dsh-geo-layer-title',
-                          title: '双击重命名',
-                          onDoubleClick: () => setRenaming({ id: item.id, value: item.title ?? sourceNameOf(item) }),
-                        },
-                        item.title ?? sourceNameOf(item),
-                      ),
-                  createElement('span', { className: 'dsh-geo-layer-type' }, item.sourceType),
+                { className: 'dsh-geo-groups' },
+                layerGroups.map(group =>
                   createElement(
                     'div',
-                    { className: 'dsh-geo-layer-actions' },
+                    { className: 'dsh-geo-group', key: group.key },
                     createElement(
-                      'button',
-                      { className: 'dsh-geo-mini', title: '定位到图层', onClick: () => zoomLayer(item.id) },
-                      '定位',
+                      'div',
+                      { className: 'dsh-geo-group-head' },
+                      createElement('span', { className: `dsh-geo-origin is-${group.origin.key}` }, group.origin.label),
+                      createElement('span', { className: 'dsh-geo-group-name', title: group.label }, group.label),
+                      createElement('span', { className: 'dsh-geo-group-count' }, String(group.items.length)),
+                      createElement(
+                        'button',
+                        {
+                          className: 'dsh-geo-group-remove',
+                          title: '移除该数据源的全部图层',
+                          onClick: () => removeDescriptorIds(group.items.map(item => item.id)),
+                        },
+                        '×',
+                      ),
                     ),
-                    createElement(
-                      'button',
-                      { className: 'dsh-geo-mini', title: '重新加载数据源（重新探测/转换）', onClick: () => reloadLayer(item.id) },
-                      '刷新',
-                    ),
-                    createElement(
-                      'button',
-                      {
-                        className: 'dsh-geo-mini',
-                        title: EXPORTABLE.has(item.sourceType)
-                          ? '导出 GeoJSON 或 Shapefile'
-                          : `${item.sourceType} 暂不支持导出`,
-                        disabled: !EXPORTABLE.has(item.sourceType) || exportingId === item.id,
-                        onClick: () => setExportMenuId(exportMenuId === item.id ? null : item.id),
-                      },
-                      exportingId === item.id ? '导出中' : '导出',
-                    ),
-                    createElement(
-                      'button',
-                      {
-                        className: 'dsh-geo-mini',
-                        title: '图层颜色、透明度与绘制顺序',
-                        onClick: () => setStylingId(stylingId === item.id ? null : item.id),
-                      },
-                      '样式',
-                    ),
-                    createElement(
-                      'button',
-                      {
-                        className: 'dsh-geo-mini',
-                        title: hiddenIds.has(item.id) ? '显示图层' : '隐藏图层',
-                        onClick: () => toggleVisible(item.id),
-                      },
-                      hiddenIds.has(item.id) ? '显示' : '隐藏',
-                    ),
-                    createElement(
-                      'button',
-                      { className: 'dsh-geo-mini', title: '移除图层', onClick: () => removeDescriptorIds([item.id]) },
-                      '移除',
-                    ),
+                    createElement('div', { className: 'dsh-geo-group-items' }, group.items.map(renderLayerRow)),
                   ),
                 ),
-                exportMenuId === item.id
-                  ? createElement(
-                      'div',
-                      { className: 'dsh-geo-export' },
-                      createElement('span', { className: 'dsh-geo-style-label' }, '导出为'),
-                      createElement(
-                        'button',
-                        {
-                          className: 'dsh-geo-mini',
-                          disabled: exportingId === item.id,
-                          onClick: () => void exportLayer(item, 'geojson'),
-                        },
-                        'GeoJSON',
-                      ),
-                      createElement(
-                        'button',
-                        {
-                          className: 'dsh-geo-mini',
-                          disabled: exportingId === item.id,
-                          onClick: () => void exportLayer(item, 'shapefile'),
-                        },
-                        'Shapefile (.zip)',
-                      ),
-                      exportingId === item.id
-                        ? createElement('span', { className: 'dsh-geo-style-value' }, '导出中…')
-                        : null,
-                    )
-                  : null,
-                stylingId === item.id ? renderStyleEditor(item) : null,
               ),
-            ),
-          ),
-        ),
       ),
     )
   }
@@ -1548,6 +1653,7 @@ export function MapPanel(props: MapPanelProps) {
       onChange: (event: { target: HTMLInputElement }) => void handleFiles(event.target.files),
     }),
     renderDialog(),
+    renderLayerMenu(),
     layerPanelRef.current ? createPortal(renderLayerPanel(), layerPanelRef.current) : null,
   )
 }
