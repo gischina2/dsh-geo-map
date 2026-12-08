@@ -136,7 +136,7 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
     content: options.layerPanelElement ?? new arcgis.LayerList({ view }),
     expanded: false,
     group: 'top-right',
-    expandIcon: 'mapContents',
+    expandIcon: 'layers',
     expandTooltip: '图层管理',
   })
 
