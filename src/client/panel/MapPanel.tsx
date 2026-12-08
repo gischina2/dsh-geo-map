@@ -398,11 +398,16 @@ export function MapPanel(props: MapPanelProps) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setLayerMenu(null)
     }
+    const onScrollOrResize = () => setLayerMenu(null)
     document.addEventListener('mousedown', onDown, true)
     document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
     return () => {
       document.removeEventListener('mousedown', onDown, true)
       document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
     }
   }, [layerMenu])
 
@@ -593,6 +598,7 @@ export function MapPanel(props: MapPanelProps) {
         }
       }
 
+      let pendingZoom: { bbox?: GeoLayerDescriptor['bbox']; layer: any } | null = null
       for (const descriptor of descriptors) {
         if (cancelled) return
         const sig = JSON.stringify({
@@ -643,8 +649,8 @@ export function MapPanel(props: MapPanelProps) {
               .map(item => layersRef.current.get(item.id)?.layer)
               .filter((value): value is any => Boolean(value)),
           )
-          if (descriptor.bbox) await session.zoomToBBox(descriptor.bbox)
-          else if (!existing) await session.zoomToLayer(layer).catch(() => undefined)
+          // 批量新增/恢复时只缩放到最后一个新图层，避免连续跳转拖慢加载。
+          if (!existing) pendingZoom = { bbox: descriptor.bbox, layer }
           // 渲染回执：告知 Host 图层是否真的加载成功，geo_render 会等待该结果。
           void collectLayerReport(layer).then(report => {
             if (cancelled) return
@@ -679,6 +685,11 @@ export function MapPanel(props: MapPanelProps) {
           setError(`${descriptor.title ?? descriptor.id}: ${errorText(cause)}`)
           reportRender({ id: descriptor.id, state: 'failed', error: toGeoError(cause) })
         }
+      }
+      if (!cancelled && pendingZoom) {
+        const target = pendingZoom
+        if (target.bbox) await session.zoomToBBox(target.bbox)
+        else await session.zoomToLayer(target.layer).catch(() => undefined)
       }
     })()
 
@@ -1286,7 +1297,7 @@ export function MapPanel(props: MapPanelProps) {
               className: `dsh-geo-state is-${state.state}`,
               title: state.state === 'failed' ? state.message ?? '图层加载失败' : '图层加载中',
             })
-          : null,
+          : createElement('span', { className: 'dsh-geo-state is-idle', 'aria-hidden': true }),
         createElement(
           'span',
           { className: 'dsh-geo-layer-icon', title: item.sourceType },
@@ -1475,6 +1486,7 @@ export function MapPanel(props: MapPanelProps) {
           {
             className: `dsh-geo-view-btn${layerView === 'drawing' ? ' is-active' : ''}`,
             title: '按绘制顺序列出（上层在前）',
+            'aria-pressed': layerView === 'drawing',
             onClick: () => setLayerView('drawing'),
           },
           icon(
@@ -1492,6 +1504,7 @@ export function MapPanel(props: MapPanelProps) {
           {
             className: `dsh-geo-view-btn${layerView === 'source' ? ' is-active' : ''}`,
             title: '按数据源列出',
+            'aria-pressed': layerView === 'source',
             onClick: () => setLayerView('source'),
           },
           icon(

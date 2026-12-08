@@ -99,6 +99,7 @@ export const PANEL_CSS = `
 .dsh-geo-state{flex:none;width:12px;height:12px;border-radius:50%;font-size:9px;line-height:12px;text-align:center;color:#fff}
 .dsh-geo-state.is-loading{background:var(--geo-primary-bg);animation:dsh-geo-pulse 1s ease-in-out infinite}
 .dsh-geo-state.is-failed{background:#d9534f}
+.dsh-geo-state.is-idle{background:transparent}
 @keyframes dsh-geo-pulse{0%,100%{opacity:.35}50%{opacity:1}}
 .dsh-geo-layer-actions{flex:none;display:flex;align-items:center;gap:2px;margin-left:auto}
 .dsh-geo-icon-btn{display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--geo-desc);cursor:pointer;line-height:1}
