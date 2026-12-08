@@ -1,6 +1,6 @@
 {
   "name": "dsh-geo-map",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "type": "module",
   "description": "DeepSeek Harness geo visualization plugin: 13 spatial formats on ArcGIS Maps SDK for JavaScript 4.x, fully offline assets, Tianditu basemap, right sidebar map panel.",
@@ -45,8 +45,8 @@
     "build:client": "node scripts/build-client.mjs",
     "build:arcgis": "node scripts/build-arcgis.mjs",
     "build": "npm run build:host && npm run build:arcgis && npm run build:client",
-    "prepare": "npm run copy:assets && npm run build",
-    "prepack": "npm run copy:assets && npm run build",
+    "prepare": "npm run copy:assets && npm run build && node scripts/fetch-arcgis-fonts.mjs",
+    "prepack": "npm run copy:assets && npm run build && node scripts/fetch-arcgis-fonts.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build:host && node test/host-smoke.mjs",
     "verify:offline": "node scripts/verify-offline.mjs",

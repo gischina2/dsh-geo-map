@@ -21,7 +21,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - Node.js >= 22
 - Optional: native `gdal-async` for File Geodatabase and Shapefile **export**. It is an optional dependency, so a failed native install does not break the plugin — the other 12 formats keep working and those two actions return a clear error.
 
-Fully offline **3D text labels** also need the Esri SDK fonts, which the `@arcgis/core` package does not ship. Run `npm run fetch:fonts` once while online; without it, 3D labels fall back to the default behavior. 2D labels are unaffected.
+Fully offline **3D text labels** need the Esri SDK fonts, which the `@arcgis/core` package does not ship. The install script downloads them into `public/fonts/woff2` (about 19 MB) once; if the download fails, installation still succeeds and 3D labels fall back until you run `npm run fetch:fonts` again. 2D labels are unaffected.
 
 ## Install
 
@@ -37,7 +37,7 @@ Directly from GitHub:
 dsh plugin add https://github.com/gischina2/dsh-geo-map
 ```
 
-Installing from a git URL runs the `prepare` script, which builds the host bundle, the client bundle, the vendored ArcGIS SDK and copies the offline assets. The first install therefore takes longer than a published tarball.
+Installing from a git URL runs the `prepare` script, which builds the host bundle, the client bundle, the vendored ArcGIS SDK, copies the offline assets, and downloads the 3D label fonts (about 19 MB, once). The first install therefore takes longer than a published tarball; if the font download fails the install still succeeds.
 
 After installing, restart `dsh`, open a session, click the right-sidebar button and pick the map panel.
 

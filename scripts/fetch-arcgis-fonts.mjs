@@ -32,14 +32,19 @@ for (const name of names) {
     continue
   }
   const url = `https://static.arcgis.com/fonts/woff2/${name}.woff2`
-  const response = await fetch(url)
-  if (!response.ok) {
-    console.warn(`[fetch:fonts] 跳过 ${name}: HTTP ${response.status}`)
-    continue
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(20000) })
+    if (!response.ok) {
+      console.warn(`[fetch:fonts] 跳过 ${name}: HTTP ${response.status}`)
+      continue
+    }
+    const buffer = Buffer.from(await response.arrayBuffer())
+    await writeFile(target, buffer)
+    console.log(`[fetch:fonts] ${name}.woff2 (${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB)`)
+  } catch (error) {
+    // 离线安装不应失败：3D 标注字体可稍后补下。
+    console.warn(`[fetch:fonts] 跳过 ${name}: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const buffer = Buffer.from(await response.arrayBuffer())
-  await writeFile(target, buffer)
-  console.log(`[fetch:fonts] ${name}.woff2 (${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB)`)
 }
 
-console.log('[fetch:fonts] 完成。部署时把 public/fonts/woff2 一起打包。')
+console.log('[fetch:fonts] 完成。离线使用 3D 标注请确保 public/fonts/woff2 已随包分发。')
