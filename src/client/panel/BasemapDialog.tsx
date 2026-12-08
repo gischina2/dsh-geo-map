@@ -13,6 +13,7 @@ export interface BasemapDialogProps {
 
 const TYPE_LABELS: Record<CustomBasemapType, string> = {
   wmts: 'WMTS',
+  xyz: 'XYZ',
   tms: 'TMS',
   mapserver: 'MapServer',
 }
@@ -54,7 +55,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
             tileMatrixSet: matrixSet.trim() || undefined,
             format: format.trim() || undefined,
           }
-        : type === 'tms'
+        : type === 'tms' || type === 'xyz'
           ? { format: format.trim() || 'png' }
           : {}),
     }
@@ -169,7 +170,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
         createElement(
           'p',
           { className: 'dsh-geo-hint' },
-          '适用于纯离线环境或自有瓦片服务，支持 WMTS、TMS、ArcGIS MapServer 缓存切片。',
+          '适用于纯离线环境或自有瓦片服务，支持 WMTS、XYZ、TMS、ArcGIS MapServer 缓存切片。',
         ),
         createElement(
           'div',
@@ -185,6 +186,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
                 onChange: (event: { target: { value: CustomBasemapType } }) => setType(event.target.value),
               },
               createElement('option', { value: 'wmts' }, 'WMTS'),
+              createElement('option', { value: 'xyz' }, 'XYZ'),
               createElement('option', { value: 'tms' }, 'TMS'),
               createElement('option', { value: 'mapserver' }, 'ArcGIS MapServer'),
             ),
@@ -198,7 +200,9 @@ export function BasemapDialog(props: BasemapDialogProps) {
               ? 'https://server/arcgis/rest/services/x/MapServer'
               : type === 'tms'
                 ? 'https://server/tiles（不含 /{level}/...）'
-                : 'https://server/wmts 或含 {level}/{col}/{row} 的模板',
+                : type === 'xyz'
+                  ? 'https://server/tiles 或含 {z}/{x}/{y} 的模板'
+                  : 'https://server/wmts 或含 {level}/{col}/{row} 的模板',
             setUrl,
           ),
         ),
@@ -211,7 +215,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
               field('TileMatrixSet', input(matrixSet, '默认 GoogleMapsCompatible', setMatrixSet)),
               field('Format', input(format, '默认 image/png', setFormat)),
             )
-          : type === 'tms'
+          : type === 'tms' || type === 'xyz'
             ? field('瓦片扩展名', input(format, 'png 或 jpg', setFormat))
             : null,
         createElement(

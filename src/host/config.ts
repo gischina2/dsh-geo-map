@@ -39,7 +39,7 @@ function text(value: unknown, max: number): string {
 /** Keep only well-formed custom basemaps so a bad payload cannot bloat config. */
 function sanitizeBasemaps(list: unknown): CustomBasemap[] {
   if (!Array.isArray(list)) return []
-  const allowed = new Set(['wmts', 'tms', 'mapserver'])
+  const allowed = new Set(['wmts', 'xyz', 'tms', 'mapserver'])
   return list.slice(0, 30).flatMap((raw, index) => {
     const item = raw as Partial<CustomBasemap>
     if (!item || !allowed.has(String(item.type))) return []

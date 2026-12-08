@@ -132,6 +132,18 @@ export function createCustomBasemapLayer(arcgis: ArcgisModule, basemap: CustomBa
     })
   }
 
+  if (basemap.type === 'xyz') {
+    const extension = (basemap.format || 'png').trim().replace(/^\./, '') || 'png'
+    const hasPlaceholders = /\{z\}|\{level\}/i.test(url)
+    const template = hasPlaceholders
+      ? url
+          .replace(/\{z\}/gi, '{level}')
+          .replace(/\{x\}/gi, '{col}')
+          .replace(/\{y\}/gi, '{row}')
+      : `${url}/{level}/{col}/{row}.${extension}`
+    return new arcgis.WebTileLayer({ id, title, urlTemplate: template, subDomains })
+  }
+
   if (basemap.type === 'tms') {
     const extension = (basemap.format || 'png').trim().replace(/^\./, '') || 'png'
     return tmsTileLayer(arcgis, {

@@ -11,7 +11,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - **Export**: download vector layers as GeoJSON or Shapefile.
 - **Session scoped**: layers persist per chat session and restore after a page reload.
 - **Offline first**: the ArcGIS SDK bundle, assets and fonts are served from the plugin; only the data and the basemaps need the network.
-- **Basemaps**: two built-in Tianditu entries (vector + imagery) enabled by default with a bundled key that can be replaced in the panel. Add your own offline or internal services in the same dialog — WMTS, TMS and cached ArcGIS MapServer tiles — and remove them later; the two Tianditu entries stay fixed.
+- **Basemaps**: two built-in Tianditu entries (vector + imagery) enabled by default with a bundled key that can be replaced in the panel. Add your own offline or internal services in the same dialog — WMTS, XYZ, TMS and cached ArcGIS MapServer tiles — and remove them later; the two Tianditu entries stay fixed.
 - **Agent tools**: `geo_probe` turns a file path, attachment or URL into a layer descriptor; `geo_render` pushes it to the panel. Relative paths resolve against the session workspace and are rejected outside it.
 - **Render receipts**: the host reports back whether the layer actually loaded, its feature count and extent.
 

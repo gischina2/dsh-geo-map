@@ -27,7 +27,7 @@ export interface OfflineConfig {
   fallbackBasemap: 'none' | 'grid'
 }
 
-export type CustomBasemapType = 'wmts' | 'tms' | 'mapserver'
+export type CustomBasemapType = 'wmts' | 'xyz' | 'tms' | 'mapserver'
 
 /** User-defined basemap service; the two Tianditu entries are not stored here. */
 export interface CustomBasemap {
@@ -36,7 +36,8 @@ export interface CustomBasemap {
   type: CustomBasemapType
   /**
    * WMTS: service URL or a full template containing {level}/{row}/{col}.
-   * TMS: tile root, `{level}/{col}/{row}` is appended.
+   * XYZ: tile root, `{level}/{col}/{row}` is appended (or `{z}/{x}/{y}` is translated).
+   * TMS: tile root, `{level}/{col}/{row}` is appended with a flipped row.
    * MapServer: cached MapServer root, `/tile/{level}/{row}/{col}` is appended.
    */
   url: string
