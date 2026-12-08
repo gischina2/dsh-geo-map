@@ -1404,7 +1404,6 @@ export function MapPanel(props: MapPanelProps) {
         icon(paths, 13),
         createElement('span', null, label),
       )
-    const inlineData = item.ref.kind === 'dataUri'
     return createPortal(
       createElement(
         'div',
@@ -1417,10 +1416,7 @@ export function MapPanel(props: MapPanelProps) {
           '刷新',
           ['M13 8a5 5 0 1 1-1.6-3.7', 'M13.2 2.6v3.2H10'],
           () => reloadLayer(item.id),
-          {
-            disabled: inlineData,
-            title: inlineData ? '内嵌数据无需刷新' : '重新加载数据源（重新探测/转换）',
-          },
+          { title: '重新加载数据源（重新探测/转换）' },
         ),
         entry(
           '定位',
