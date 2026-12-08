@@ -14,7 +14,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - **Session scoped**: each chat session keeps its own layer list, restored after a page reload.
 - **Offline first**: the ArcGIS SDK bundle, assets and fonts are served by the plugin itself; only your data sources and basemaps need the network.
 - **Basemaps**: two built-in Tianditu entries (vector + imagery) that cannot be removed, a replaceable tk, plus user-defined WMTS / XYZ / TMS / cached ArcGIS MapServer basemaps.
-- **Agent tools**: `geo_probe` turns a file path, attachment or URL into a layer descriptor; `geo_render` pushes it to the panel and waits for a render receipt.
+- **Agent tools (no UI)**: `geo_probe` turns a file path, attachment or URL into a layer descriptor; `geo_render` pushes it to the panel and waits for a render receipt.
 - **Render receipts**: the host reports whether the layer actually loaded, plus feature count, extent and WKID.
 
 ## Supported data
@@ -84,6 +84,8 @@ Click **底图** in the toolbar to open the basemap dialog:
 
 ### Agent tools
 
+These two tools are built into the host and have **no panel UI**. They run only when the agent calls them during a conversation; you never need to click anything to use them.
+
 | Tool | Purpose |
 | --- | --- |
 | `geo_probe` | Detect a file path, chat attachment or URL and return a `GeoLayerDescriptor`. Relative paths resolve against the session workspace and are rejected outside it. |
@@ -97,6 +99,7 @@ Some features are driven manually in the panel; others happen automatically whil
 
 - Open the map panel from the right sidebar.
 - Load data from the toolbar: upload / drag-and-drop, workspace picker, remote URL, pasted JSON.
+  - **Paste JSON** loads a `GeoLayerDescriptor` directly (`id`, `sourceType` and `ref` are required). It is useful when you copy a descriptor printed by `geo_probe` in the chat, or write one by hand for a service; normal loading does not need it.
 - Manage layers: visibility, opacity, color, draw order, rename, reload, zoom-to and removal.
 - Export a layer as GeoJSON, CSV, Shapefile or File Geodatabase.
 - Inspect features through the attribute popup.

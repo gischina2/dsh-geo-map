@@ -14,7 +14,7 @@
 - **会话隔离**：每个对话维护独立图层列表，刷新页面后自动恢复。
 - **离线优先**：ArcGIS SDK、资源与字体全部由插件自身提供，只有数据源与底图需要联网。
 - **底图**：内置天地图矢量/影像两个不可移除底图，tk 可替换；支持自定义 WMTS / XYZ / TMS / ArcGIS MapServer 缓存切片底图。
-- **智能体工具**：`geo_probe` 将文件路径、附件或 URL 解析为图层描述；`geo_render` 将描述推送到面板并等待渲染回执。
+- **智能体工具（无界面）**：`geo_probe` 将文件路径、附件或 URL 解析为图层描述；`geo_render` 将描述推送到面板并等待渲染回执。
 - **渲染回执**：宿主回传图层是否真正加载成功，以及要素数、范围和 WKID。
 
 ## 支持的数据
@@ -84,6 +84,8 @@ dsh plugin add https://github.com/gischina2/dsh-geo-map
 
 ### 智能体工具
 
+这两个工具内置在宿主中，**没有界面**，只在问答对话中由智能体调用，不需要在面板里点击任何按钮。
+
 | 工具 | 用途 |
 | --- | --- |
 | `geo_probe` | 识别文件路径、对话附件或 URL，返回 `GeoLayerDescriptor`。相对路径按会话工作区解析，越界会被拒绝。 |
@@ -97,6 +99,7 @@ dsh plugin add https://github.com/gischina2/dsh-geo-map
 
 - 从右侧边栏打开地图面板。
 - 通过工具条加载数据：上传 / 拖拽、工作区选择、远程 URL、粘贴 JSON。
+  - **粘贴 JSON** 用于直接加载一个 `GeoLayerDescriptor`（需包含 `id`、`sourceType`、`ref`）。适合把对话中 `geo_probe` 输出的描述复制过来加载，或手写服务描述；日常加载数据不需要它。
 - 管理图层：显隐、透明度、颜色、绘制顺序、重命名、重新加载、定位、移除。
 - 将图层导出为 GeoJSON、CSV、Shapefile 或 FileGDB。
 - 点击要素查看属性弹窗。
