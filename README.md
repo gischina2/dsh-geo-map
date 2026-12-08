@@ -19,6 +19,9 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 
 - `dsh` >= 0.2.1-rc.2 (developed against 0.2.1-rc.5)
 - Node.js >= 22
+- Optional: native `gdal-async` for File Geodatabase and Shapefile **export**. It is an optional dependency, so a failed native install does not break the plugin — the other 12 formats keep working and those two actions return a clear error.
+
+Fully offline **3D text labels** also need the Esri SDK fonts, which the `@arcgis/core` package does not ship. Run `npm run fetch:fonts` once while online; without it, 3D labels fall back to the default behavior. 2D labels are unaffected.
 
 ## Install
 
@@ -61,6 +64,7 @@ npm install
 npm run typecheck
 npm run build        # host + ArcGIS SDK bundle + client
 npm run verify:offline
+npm test             # host smoke test: routes, receipts, export, uploads, refs
 npm run dev          # standalone demo page
 ```
 
