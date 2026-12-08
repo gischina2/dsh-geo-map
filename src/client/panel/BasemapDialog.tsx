@@ -122,14 +122,14 @@ export function BasemapDialog(props: BasemapDialogProps) {
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-dot' }),
+          createElement('span', { className: 'dsh-geo-bm-thumb' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 矢量底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-dot' }),
+          createElement('span', { className: 'dsh-geo-bm-thumb' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 影像底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
@@ -137,7 +137,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
           createElement(
             'div',
             { className: 'dsh-geo-bm-item', key: item.id },
-            createElement('span', { className: 'dsh-geo-bm-dot is-custom' }),
+            createElement('span', { className: 'dsh-geo-bm-thumb is-custom' }),
             createElement('span', { className: 'dsh-geo-bm-name', title: item.url }, item.name),
             createElement('span', { className: 'dsh-geo-bm-type' }, TYPE_LABELS[item.type] ?? item.type),
             createElement(
