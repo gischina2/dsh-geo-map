@@ -112,24 +112,17 @@ export function BasemapDialog(props: BasemapDialogProps) {
         ),
       ),
       createElement(
-        'p',
-        { className: 'dsh-geo-hint' },
-        '默认提供天地图矢量、影像两个底图，固定在切换列表中，不可移除。',
-      ),
-      createElement(
         'div',
         { className: 'dsh-geo-bm-list' },
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-thumb' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 矢量底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-thumb' }),
           createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 影像底图'),
           createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
         ),
@@ -137,7 +130,6 @@ export function BasemapDialog(props: BasemapDialogProps) {
           createElement(
             'div',
             { className: 'dsh-geo-bm-item', key: item.id },
-            createElement('span', { className: 'dsh-geo-bm-thumb is-custom' }),
             createElement('span', { className: 'dsh-geo-bm-name', title: item.url }, item.name),
             createElement('span', { className: 'dsh-geo-bm-type' }, TYPE_LABELS[item.type] ?? item.type),
             createElement(
@@ -168,11 +160,6 @@ export function BasemapDialog(props: BasemapDialogProps) {
         'div',
         { className: 'dsh-geo-bm-section' },
         createElement('h4', null, '添加自定义底图'),
-        createElement(
-          'p',
-          { className: 'dsh-geo-hint' },
-          '适用于纯离线环境或自有瓦片服务，支持 WMTS、XYZ、TMS、ArcGIS MapServer 缓存切片。',
-        ),
         createElement(
           'div',
           { className: 'dsh-geo-bm-grid' },
