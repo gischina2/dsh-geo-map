@@ -89,6 +89,27 @@ Click **底图** in the toolbar to open the basemap dialog:
 | `geo_probe` | Detect a file path, chat attachment or URL and return a `GeoLayerDescriptor`. Relative paths resolve against the session workspace and are rejected outside it. |
 | `geo_render` | Send a descriptor to the sidebar map, render it, and wait for the render receipt (state, feature count, extent, WKID). |
 
+## Interaction model
+
+Some features are driven manually in the panel; others happen automatically while you chat with the agent.
+
+### Manual (panel UI)
+
+- Open the map panel from the right sidebar.
+- Load data from the toolbar: upload / drag-and-drop, workspace picker, remote URL, pasted JSON.
+- Manage layers: visibility, opacity, color, draw order, rename, reload, zoom-to and removal.
+- Export a layer as GeoJSON, CSV, Shapefile or File Geodatabase.
+- Inspect features through the attribute popup.
+- Configure basemaps: replace the tk, add or remove custom basemaps, switch the active basemap.
+
+### Automatic during a conversation
+
+- The agent calls `geo_probe` to turn a file path, chat attachment or URL into a layer descriptor. This only detects the data; the map does not change.
+- The agent calls `geo_render`; the descriptor is queued for the current session and the map panel opens by itself if it was closed. The panel renders the layer and reports a receipt, and `geo_render` waits up to 12 seconds for it, returning `state`, feature count, extent and WKID. If no panel is connected it returns `pending`, and the layer is consumed the next time the panel opens.
+- Duplicate sources are detected and skipped automatically.
+- The layer list persists per session and is restored automatically after a page reload.
+- A saved basemap configuration is applied to the map immediately.
+
 ## Configuration
 
 Settings are written to `~/.dsh/dsh-geo-map/config.json` (override with the `DSH_GEO_CONFIG` environment variable). The file is normally managed through the **底图** dialog, but it can also be edited by hand:
