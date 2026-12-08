@@ -11,13 +11,6 @@ export interface BasemapDialogProps {
   onClose: () => void
 }
 
-const TYPE_LABELS: Record<CustomBasemapType, string> = {
-  wmts: 'WMTS',
-  xyz: 'XYZ',
-  tms: 'TMS',
-  mapserver: 'MapServer',
-}
-
 function newId(): string {
   const suffix = Math.random().toString(36).slice(2, 8)
   return `bm-${Date.now().toString(36)}-${suffix}`
@@ -113,34 +106,55 @@ export function BasemapDialog(props: BasemapDialogProps) {
       ),
       createElement(
         'div',
+        { className: 'dsh-geo-bm-head' },
+        createElement('span', null, '底图名称'),
+        createElement('span', null, '服务地址'),
+        createElement('span', { className: 'dsh-geo-bm-op-head' }, '操作'),
+      ),
+      createElement(
+        'div',
         { className: 'dsh-geo-bm-list' },
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 矢量底图'),
-          createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
+          createElement('span', { className: 'dsh-geo-bm-name', title: '天地图 矢量底图' }, '天地图 矢量底图'),
+          createElement(
+            'span',
+            { className: 'dsh-geo-bm-url', title: 'https://t0.tianditu.gov.cn/vec_w/wmts' },
+            'https://t0.tianditu.gov.cn/vec_w/wmts',
+          ),
+          createElement('span', { className: 'dsh-geo-bm-op', title: '默认底图，不可移除' }, '—'),
         ),
         createElement(
           'div',
           { className: 'dsh-geo-bm-item is-fixed' },
-          createElement('span', { className: 'dsh-geo-bm-name' }, '天地图 影像底图'),
-          createElement('span', { className: 'dsh-geo-bm-fixed' }, '默认'),
+          createElement('span', { className: 'dsh-geo-bm-name', title: '天地图 影像底图' }, '天地图 影像底图'),
+          createElement(
+            'span',
+            { className: 'dsh-geo-bm-url', title: 'https://t0.tianditu.gov.cn/img_w/wmts' },
+            'https://t0.tianditu.gov.cn/img_w/wmts',
+          ),
+          createElement('span', { className: 'dsh-geo-bm-op', title: '默认底图，不可移除' }, '—'),
         ),
         ...basemaps.map(item =>
           createElement(
             'div',
             { className: 'dsh-geo-bm-item', key: item.id },
-            createElement('span', { className: 'dsh-geo-bm-name', title: item.url }, item.name),
-            createElement('span', { className: 'dsh-geo-bm-type' }, TYPE_LABELS[item.type] ?? item.type),
+            createElement('span', { className: 'dsh-geo-bm-name', title: item.name }, item.name),
+            createElement('span', { className: 'dsh-geo-bm-url', title: item.url }, item.url),
             createElement(
-              'button',
-              {
-                className: 'dsh-geo-bm-remove',
-                title: '移除该底图',
-                'aria-label': `移除 ${item.name}`,
-                onClick: () => setBasemaps(previous => previous.filter(candidate => candidate.id !== item.id)),
-              },
-              '×',
+              'span',
+              { className: 'dsh-geo-bm-op' },
+              createElement(
+                'button',
+                {
+                  className: 'dsh-geo-bm-remove',
+                  title: '移除该底图',
+                  'aria-label': `移除 ${item.name}`,
+                  onClick: () => setBasemaps(previous => previous.filter(candidate => candidate.id !== item.id)),
+                },
+                '×',
+              ),
             ),
           ),
         ),
@@ -208,7 +222,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
             : null,
         createElement(
           'div',
-          { className: 'dsh-geo-row' },
+          { className: 'dsh-geo-row is-start' },
           createElement(
             'button',
             { className: 'dsh-geo-btn', onClick: addBasemap },
