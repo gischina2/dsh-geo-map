@@ -1,0 +1,394 @@
+import path from 'node:path'
+import { promises as fs } from 'node:fs'
+import { createHash } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { GeoLayerDescriptor } from '@shared/types'
+import type { LimitConfig, RenderStatusRequest, SaveConfigRequest, SaveLayersRequest } from '@shared/protocol'
+import { geoError, toGeoError } from '@shared/errors'
+import type { ConfigStore } from './config'
+import type { LayerStore } from './layers'
+import type { PendingQueue } from './pending'
+import { prepareDescriptor, exportDescriptor, listGdbLayers } from './convert'
+import { listWorkspace } from './workspace'
+import { renderRasterTile, type RasterJobInternal } from './tiles/geotiff-tiles'
+import { serveFile } from './static'
+import { configPath } from './config'
+import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from './temp'
+
+/** Durable plugin-managed uploads; survives restarts and temp cleanup. */
+const UPLOAD_ROOT = path.join(path.dirname(configPath()), 'uploads')
+import { geoProbe } from '../client/probe/geoProbe'
+
+export interface GeoRouteDeps {
+  packageRoot: string
+  configStore: ConfigStore
+  layerStore: LayerStore
+  pending: PendingQueue
+  jobs: Map<string, RasterJobInternal>
+  limits: LimitConfig
+  resolveWorkspaceRoot: (sessionId?: string) => Promise<string>
+  reject?: (req: IncomingMessage) => number | undefined
+}
+
+function sendJson(res: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value)
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.setHeader('Content-Length', Buffer.byteLength(body))
+  res.end(body)
+}
+
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > maxBytes) throw geoError('LIMIT_EXCEEDED', `请求体超过限制: ${size} > ${maxBytes}`)
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks)
+}
+
+async function readJson<T>(req: IncomingMessage, maxBytes: number): Promise<T> {
+  const body = await readBody(req, maxBytes)
+  return JSON.parse(body.toString('utf8')) as T
+}
+
+function isPublicAsset(pathname: string): boolean {
+  return (
+    pathname.startsWith('/dsh-geo/assets/') ||
+    pathname.startsWith('/dsh-geo/fonts/') ||
+    pathname.startsWith('/dsh-geo/vendor/') ||
+    // Map tile binaries are loaded directly by the ArcGIS tile loader, which
+    // does not carry the dsh session cookie. The Tianditu key is injected on
+    // the host, and raster job ids are unguessable, so these stay public.
+    pathname.startsWith('/dsh-geo/tianditu/') ||
+    pathname.startsWith('/dsh-geo/tiles/')
+  )
+}
+
+function encodeRelative(relative: string): string {
+  return relative
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/')
+}
+
+export function createGeoHandler(deps: GeoRouteDeps) {
+  return async function handleGeoRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let pathname: string
+    let url: URL
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost')
+      pathname = decodeURIComponent(url.pathname)
+    } catch {
+      sendJson(res, 400, { ok: false, error: '非法 URL' })
+      return
+    }
+
+    if (!isPublicAsset(pathname) && deps.reject) {
+      const rejection = deps.reject(req)
+      if (rejection !== undefined) {
+        sendJson(res, rejection, {
+          ok: false,
+          error: rejection === 401 ? 'unauthorized: browser authentication required' : 'forbidden: untrusted request',
+        })
+        return
+      }
+    }
+
+    try {
+      // Static ArcGIS assets, fonts and the vendor bundle.
+      if (pathname.startsWith('/dsh-geo/assets/')) {
+        const relative = pathname.slice('/dsh-geo/assets/'.length)
+        await serveFile(req, res, safeJoin(path.join(deps.packageRoot, 'public/assets'), relative), 'immutable')
+        return
+      }
+      if (pathname.startsWith('/dsh-geo/fonts/')) {
+        const relative = pathname.slice('/dsh-geo/fonts/'.length)
+        await serveFile(req, res, safeJoin(path.join(deps.packageRoot, 'public/fonts'), relative), 'immutable')
+        return
+      }
+      if (pathname.startsWith('/dsh-geo/vendor/')) {
+        const relative = pathname.slice('/dsh-geo/vendor/'.length)
+        await serveFile(req, res, safeJoin(path.join(deps.packageRoot, 'dist'), relative), 'immutable')
+        return
+      }
+
+      // Uploaded / converted user files.
+      if (pathname.startsWith('/dsh-geo/files/')) {
+        const relative = pathname.slice('/dsh-geo/files/'.length)
+        await serveFile(req, res, safeJoin(TEMP_ROOT, relative), 'short')
+        return
+      }
+
+      // Durable uploaded files (fallback when the workspace is read-only).
+      if (pathname.startsWith('/dsh-geo/uploads/')) {
+        try {
+          const relative = decodeURIComponent(pathname.slice('/dsh-geo/uploads/'.length))
+          await serveFile(req, res, safeJoin(UPLOAD_ROOT, relative), 'short')
+        } catch {
+          res.statusCode = 404
+          res.end()
+        }
+        return
+      }
+
+      // GeoTIFF XYZ tiles.
+      const tileMatch = /^\/dsh-geo\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(pathname)
+      if (tileMatch) {
+        const job = deps.jobs.get(tileMatch[1]!)
+        if (!job) {
+          res.statusCode = 404
+          res.end('Unknown raster job')
+          return
+        }
+        const png = await renderRasterTile(job, Number(tileMatch[2]), Number(tileMatch[3]), Number(tileMatch[4]))
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'image/png')
+        res.setHeader('Cache-Control', 'public, max-age=3600')
+        res.end(png)
+        return
+      }
+
+      // Tianditu proxy: injects the key on the host, never exposes it to the browser.
+      const tdMatch = /^\/dsh-geo\/tianditu\/(vec|cva|img|cia|ter|cta)\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(pathname)
+      if (tdMatch) {
+        const config = await deps.configStore.read()
+        const key = config.tianditu.key?.trim()
+        if (!key) {
+          res.statusCode = 404
+          res.end('Tianditu key is not configured')
+          return
+        }
+        const layer = tdMatch[1]!
+        const level = tdMatch[2]!
+        const col = tdMatch[3]!
+        const row = tdMatch[4]!
+        const subdomains = config.tianditu.subdomains.length > 0 ? config.tianditu.subdomains : ['t0']
+        const subdomain = subdomains[Math.floor(Math.random() * subdomains.length)] ?? 't0'
+        const upstreamUrl = new URL(`${config.tianditu.protocol}://${subdomain}.tianditu.gov.cn/${layer}_w/wmts`)
+        upstreamUrl.searchParams.set('SERVICE', 'WMTS')
+        upstreamUrl.searchParams.set('REQUEST', 'GetTile')
+        upstreamUrl.searchParams.set('VERSION', '1.0.0')
+        upstreamUrl.searchParams.set('LAYER', layer)
+        upstreamUrl.searchParams.set('STYLE', 'default')
+        upstreamUrl.searchParams.set('TILEMATRIXSET', 'w')
+        upstreamUrl.searchParams.set('FORMAT', 'tiles')
+        upstreamUrl.searchParams.set('TILEMATRIX', level)
+        upstreamUrl.searchParams.set('TILEROW', row)
+        upstreamUrl.searchParams.set('TILECOL', col)
+        upstreamUrl.searchParams.set('tk', key)
+
+        const headers: Record<string, string> = {}
+        if (config.tianditu.referer) headers.Referer = config.tianditu.referer
+
+        const upstream = await fetch(upstreamUrl, { headers })
+        if (!upstream.ok) {
+          res.statusCode = 502
+          res.end(`Tianditu upstream ${upstream.status}`)
+          return
+        }
+        const buffer = Buffer.from(await upstream.arrayBuffer())
+        res.statusCode = 200
+        res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'image/png')
+        res.setHeader('Cache-Control', 'public, max-age=86400')
+        res.end(buffer)
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/config' && req.method === 'GET') {
+        const config = await deps.configStore.read()
+        sendJson(res, 200, {
+          ok: true,
+          config: deps.configStore.publicConfig(config),
+          keyMasked: deps.configStore.mask(config.tianditu.key),
+        })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/config' && req.method === 'POST') {
+        const patch = await readJson<SaveConfigRequest>(req, 1024 * 1024)
+        const config = await deps.configStore.save(patch)
+        sendJson(res, 200, {
+          ok: true,
+          config: deps.configStore.publicConfig(config),
+          keyMasked: deps.configStore.mask(config.tianditu.key),
+        })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/prepare' && req.method === 'POST') {
+        const body = await readJson<{ descriptor?: GeoLayerDescriptor }>(req, 4 * 1024 * 1024)
+        if (!body.descriptor) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 descriptor') })
+          return
+        }
+        const result = await prepareDescriptor(body.descriptor, {
+          limits: deps.limits,
+          jobs: deps.jobs,
+          maxUploadBytes: deps.limits.maxUploadBytes,
+        })
+        sendJson(res, result.ok ? 200 : 400, result)
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/upload' && req.method === 'POST') {
+        // base64 expands the payload by ~4/3; allow that before decoding.
+        const maxBody = Math.ceil((deps.limits.maxUploadBytes * 4) / 3) + 1024 * 1024
+        const body = await readJson<{ name?: string; base64?: string; session?: string }>(req, maxBody)
+        if (!body.base64) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 base64 内容') })
+          return
+        }
+        const payload = body.base64.includes(',') ? body.base64.split(',').pop()! : body.base64
+        const buffer = Buffer.from(payload, 'base64')
+        if (buffer.byteLength > deps.limits.maxUploadBytes) {
+          sendJson(res, 413, { ok: false, error: geoError('LIMIT_EXCEEDED', '上传文件超过限制') })
+          return
+        }
+        const fileName = sanitizeFileName(body.name ?? 'upload.bin')
+
+        // Prefer the session workspace so the layer survives temp cleanup.
+        try {
+          const workspace = await deps.resolveWorkspaceRoot(body.session)
+          const uploadDir = path.join(workspace, '.dsh-geo', 'uploads')
+          await fs.mkdir(uploadDir, { recursive: true })
+          const digest = createHash('sha256').update(buffer).digest('hex').slice(0, 10)
+          const ext = path.extname(fileName)
+          const base = path.basename(fileName, ext) || 'upload'
+          const target = path.join(uploadDir, `${base}-${digest}${ext}`)
+          const exists = await fs.access(target).then(() => true).catch(() => false)
+          if (!exists) await fs.writeFile(target, buffer)
+          sendJson(res, 200, { ok: true, ref: { kind: 'workspacePath', path: target } })
+          return
+        } catch (error) {
+          // Workspace not writable: fall back to the temp host asset below.
+          console.warn('[dsh-geo-map] 上传写入会话工作区失败，回退临时目录', error)
+        }
+
+        const sessionKey = (body.session ?? '_shared').replace(/[^\w-]/g, '_')
+        const dir = path.join(UPLOAD_ROOT, sessionKey)
+        await fs.mkdir(dir, { recursive: true })
+        const digest = createHash('sha256').update(buffer).digest('hex').slice(0, 10)
+        const ext = path.extname(fileName)
+        const base = path.basename(fileName, ext) || 'upload'
+        const storedName = `${base}-${digest}${ext}`
+        const target = path.join(dir, storedName)
+        const exists = await fs.access(target).then(() => true).catch(() => false)
+        if (!exists) await fs.writeFile(target, buffer)
+        sendJson(res, 200, {
+          ok: true,
+          ref: {
+            kind: 'hostAsset',
+            url: `/dsh-geo/uploads/${encodeURIComponent(sessionKey)}/${encodeURIComponent(storedName)}`,
+            name: fileName,
+          },
+        })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/probe' && req.method === 'POST') {
+        const body = await readJson<{ path?: string }>(req, 1024 * 1024)
+        if (!body.path) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 path') })
+          return
+        }
+        const stat = await fs.stat(body.path)
+        const bytes =
+          stat.isFile() && stat.size <= 64 * 1024 * 1024
+            ? new Uint8Array(await fs.readFile(body.path))
+            : undefined
+        const result = await geoProbe({
+          ref: { kind: 'workspacePath', path: body.path },
+          fileName: path.basename(body.path),
+          bytes,
+        })
+        sendJson(res, result.ok ? 200 : 400, result)
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/gdb-layers' && req.method === 'POST') {
+        const body = await readJson<{ descriptor?: GeoLayerDescriptor }>(req, 4 * 1024 * 1024)
+        if (!body.descriptor) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 descriptor') })
+          return
+        }
+        try {
+          const layers = await listGdbLayers(body.descriptor, deps.limits.maxUploadBytes)
+          sendJson(res, 200, { ok: true, layers })
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: toGeoError(error) })
+        }
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/workspace' && req.method === 'GET') {
+        const relative = url.searchParams.get('path') ?? ''
+        const root = await deps.resolveWorkspaceRoot(url.searchParams.get('session') ?? undefined)
+        sendJson(res, 200, await listWorkspace(root, relative))
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/layers' && req.method === 'GET') {
+        const scope = url.searchParams.get('session') ?? undefined
+        sendJson(res, 200, { ok: true, layers: await deps.layerStore.read(scope) })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/layers' && req.method === 'POST') {
+        const body = await readJson<SaveLayersRequest>(req, 8 * 1024 * 1024)
+        if (!Array.isArray(body.layers)) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', 'layers 必须是数组') })
+          return
+        }
+        const layers = await deps.layerStore.save(body.layers, body.session)
+        sendJson(res, 200, { ok: true, layers })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/export' && req.method === 'POST') {
+        const body = await readJson<{ descriptor?: GeoLayerDescriptor; format?: string }>(req, 4 * 1024 * 1024)
+        if (!body.descriptor) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 descriptor') })
+          return
+        }
+        const format = body.format === 'shapefile' ? 'shapefile' : 'geojson'
+        const result = await exportDescriptor(
+          body.descriptor,
+          {
+            limits: deps.limits,
+            maxUploadBytes: deps.limits.maxUploadBytes,
+          },
+          format,
+        )
+        sendJson(res, result.ok ? 200 : 400, result)
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/render-status' && req.method === 'POST') {
+        const body = await readJson<RenderStatusRequest>(req, 1024 * 1024)
+        if (!body.id || !body.state) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 id 或 state') })
+          return
+        }
+        deps.pending.setStatus(body.id, body)
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/pending' && req.method === 'GET') {
+        const since = Number(url.searchParams.get('since') ?? '0')
+        const session = url.searchParams.get('session') ?? undefined
+        sendJson(res, 200, { ok: true, items: deps.pending.since(Number.isFinite(since) ? since : 0, session) })
+        return
+      }
+
+      res.statusCode = 404
+      res.end('Not Found')
+    } catch (error) {
+      sendJson(res, 500, { ok: false, error: toGeoError(error) })
+    }
+  }
+}

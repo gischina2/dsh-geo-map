@@ -1,0 +1,363 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { unzipSync } from 'fflate'
+import { writeShapefileZip } from './shapefileExport'
+import type { Feature, FeatureCollection } from 'geojson'
+import type { BBox, GeoError, GeoLayerDescriptor } from '@shared/types'
+import type { LimitConfig, PrepareResponse } from '@shared/protocol'
+import { geoError, toGeoError } from '@shared/errors'
+import { materializeRef } from '../resolveRef'
+import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from '../temp'
+import { convertShapefileZip } from './shapefile'
+import { convertFileGdb, listFileGdbLayers } from './filegdb'
+import { convertCsvToGeoJson } from './csv'
+import { openRasterJob, type RasterJobInternal } from '../tiles/geotiff-tiles'
+
+export interface PrepareDeps {
+  limits: LimitConfig
+  jobs: Map<string, RasterJobInternal>
+  maxUploadBytes: number
+}
+
+function walkCoordinates(input: any, visit: (x: number, y: number) => void): void {
+  if (!Array.isArray(input)) return
+  if (typeof input[0] === 'number' && typeof input[1] === 'number') {
+    visit(input[0], input[1])
+    return
+  }
+  for (const item of input) walkCoordinates(item, visit)
+}
+
+export function computeBbox(features: Feature[]): BBox | undefined {
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+
+  for (const feature of features) {
+    if (!feature.geometry) continue
+    walkCoordinates((feature.geometry as any).coordinates, (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return
+      if (x < minX) minX = x
+      if (y < minY) minY = y
+      if (x > maxX) maxX = x
+      if (y > maxY) maxY = y
+    })
+  }
+
+  return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : undefined
+}
+
+function posixRelative(fullPath: string): string {
+  const relative = path.relative(TEMP_ROOT, fullPath).split(path.sep).join('/')
+  return relative
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/')
+}
+
+async function writeGeoJson(collection: FeatureCollection): Promise<{ jobId: string; url: string; bbox?: BBox }> {
+  const jobId = newJobId()
+  const dir = await ensureJobDir(jobId)
+  const target = path.join(dir, 'data.geojson')
+  await fs.writeFile(target, JSON.stringify(collection), 'utf8')
+  return { jobId, url: `/dsh-geo/files/${posixRelative(target)}`, bbox: computeBbox(collection.features) }
+}
+
+async function extractGdb(zipPath: string, jobId: string): Promise<string> {
+  const bytes = await fs.readFile(zipPath)
+  let entries: Record<string, Uint8Array>
+  try {
+    entries = unzipSync(new Uint8Array(bytes))
+  } catch (error) {
+    throw geoError('CONVERT_FAILED', `gdb zip 解压失败: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  const gdbEntry = Object.keys(entries).find(name => /\.gdb\//i.test(name))
+  if (!gdbEntry) throw geoError('CONVERT_FAILED', 'zip 内未找到 .gdb 目录')
+
+  const segments = gdbEntry.split('/')
+  const gdbIndex = segments.findIndex(segment => /\.gdb$/i.test(segment))
+  if (gdbIndex < 0) throw geoError('CONVERT_FAILED', '无法确定 .gdb 目录名')
+  // Preserve any wrapper folder in the zip, e.g. data/roads.gdb/...
+  const gdbRelative = segments.slice(0, gdbIndex + 1).join('/')
+
+  const dir = await ensureJobDir(jobId)
+  const extractRoot = path.join(dir, 'gdb')
+  await fs.mkdir(extractRoot, { recursive: true })
+
+  for (const [name, data] of Object.entries(entries)) {
+    if (name.endsWith('/')) continue
+    const target = safeJoin(extractRoot, name)
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    await fs.writeFile(target, data)
+  }
+
+  return safeJoin(extractRoot, gdbRelative)
+}
+
+/** 列出 FileGDB 内的要素图层，供前端选择要转换的图层。 */
+export async function listGdbLayers(
+  descriptor: GeoLayerDescriptor,
+  maxUploadBytes: number,
+): Promise<string[]> {
+  const workspaceGdb =
+    descriptor.ref.kind === 'workspacePath' && /\.gdb$/i.test(descriptor.ref.path)
+      ? descriptor.ref.path
+      : undefined
+  const materialized = workspaceGdb
+    ? { path: workspaceGdb, fileName: path.basename(workspaceGdb) }
+    : await materializeRef(descriptor.ref, maxUploadBytes)
+  const isZip = !workspaceGdb && materialized.path.toLowerCase().endsWith('.zip')
+  const jobId = newJobId()
+  const gdbPath = isZip ? await extractGdb(materialized.path, jobId) : materialized.path
+  return listFileGdbLayers(gdbPath)
+}
+
+async function prepareWithHost(
+  descriptor: GeoLayerDescriptor,
+  deps: PrepareDeps,
+): Promise<PrepareResponse> {
+  const { limits } = deps
+
+  if (descriptor.sourceType === 'shapefile') {
+    const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const buffer = await fs.readFile(materialized.path)
+    const collection = await convertShapefileZip(new Uint8Array(buffer), limits.maxFeatures)
+    const output = await writeGeoJson(collection)
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        sourceType: 'geojson',
+        ref: { kind: 'hostAsset', url: output.url },
+        bbox: output.bbox ?? descriptor.bbox,
+        metadata: { ...descriptor.metadata, convertedFrom: 'shapefile' },
+      },
+      warnings: [],
+    }
+  }
+
+  if (descriptor.sourceType === 'filegdb') {
+    // A FileGDB can be a .gdb directory in the workspace or a .zip containing it.
+    const workspaceGdb =
+      descriptor.ref.kind === 'workspacePath' && /\.gdb$/i.test(descriptor.ref.path)
+        ? descriptor.ref.path
+        : undefined
+    const materialized = workspaceGdb
+      ? { path: workspaceGdb, fileName: path.basename(workspaceGdb) }
+      : await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const isZip = !workspaceGdb && materialized.path.toLowerCase().endsWith('.zip')
+    const jobId = newJobId()
+    const gdbPath = isZip ? await extractGdb(materialized.path, jobId) : materialized.path
+    const collection = await convertFileGdb(gdbPath, descriptor.filegdb?.layerName, limits.maxFeatures)
+    const output = await writeGeoJson(collection)
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        sourceType: 'geojson',
+        ref: { kind: 'hostAsset', url: output.url },
+        bbox: output.bbox ?? descriptor.bbox,
+        metadata: { ...descriptor.metadata, convertedFrom: 'filegdb' },
+      },
+      warnings: [],
+    }
+  }
+
+  if (descriptor.sourceType === 'csv' && descriptor.csv?.geometryKind === 'wkt') {
+    const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const text = await fs.readFile(materialized.path, 'utf8')
+    const collection = convertCsvToGeoJson(
+      text,
+      { ...descriptor.csv, geometryKind: 'wkt' },
+      limits.maxFeatures,
+      descriptor.crs ?? 'EPSG:4326',
+    )
+    const output = await writeGeoJson(collection)
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        sourceType: 'geojson',
+        ref: { kind: 'hostAsset', url: output.url },
+        bbox: output.bbox ?? descriptor.bbox,
+        metadata: { ...descriptor.metadata, convertedFrom: 'csv-wkt' },
+      },
+      warnings: [],
+    }
+  }
+
+  if (descriptor.sourceType === 'geotiff') {
+    const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const jobId = newJobId()
+    const raster = await openRasterJob(materialized.path, jobId, limits.maxRasterPixels)
+    deps.jobs.set(jobId, raster)
+    const tileTemplate = `/dsh-geo/tiles/${jobId}/{level}/{col}/{row}.png`
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        ref: { kind: 'url', url: tileTemplate },
+        bbox: raster.extentWgs84,
+        metadata: {
+          ...descriptor.metadata,
+          tileTemplate,
+          jobId,
+          minZoom: raster.minZoom,
+          maxZoom: raster.maxZoom,
+        },
+      },
+      warnings: [],
+    }
+  }
+
+  // Local GeoJSON / CSV: expose through the host file route so the browser can fetch it.
+  if (
+    (descriptor.sourceType === 'geojson' || descriptor.sourceType === 'csv') &&
+    (descriptor.ref.kind === 'workspacePath' || descriptor.ref.kind === 'attachment')
+  ) {
+    const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const jobId = newJobId()
+    const dir = await ensureJobDir(jobId)
+    const target = path.join(dir, materialized.fileName)
+    await fs.copyFile(materialized.path, target)
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        ref: { kind: 'hostAsset', url: `/dsh-geo/files/${posixRelative(target)}` },
+      },
+      warnings: [],
+    }
+  }
+
+  return { ok: true, descriptor }
+}
+
+export async function prepareDescriptor(descriptor: GeoLayerDescriptor, deps: PrepareDeps): Promise<PrepareResponse> {
+  try {
+    return await prepareWithHost(descriptor, deps)
+  } catch (error) {
+    return { ok: false, error: toGeoError(error) }
+  }
+}
+
+export interface ExportDeps {
+  limits: LimitConfig
+  maxUploadBytes: number
+}
+
+export type ExportFormat = 'geojson' | 'shapefile'
+
+export type ExportResult =
+  | { ok: true; url: string; name: string; featureCount: number; bbox?: BBox }
+  | { ok: false; error: GeoError }
+
+function toFeatureCollection(value: any): FeatureCollection {
+  if (value && typeof value === 'object') {
+    if (value.type === 'FeatureCollection' && Array.isArray(value.features)) return value as FeatureCollection
+    if (value.type === 'Feature') return { type: 'FeatureCollection', features: [value as Feature] }
+    if (typeof value.type === 'string') {
+      return { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: value }] }
+    }
+  }
+  throw geoError('INVALID_GEOJSON', '文件不是有效的 GeoJSON')
+}
+
+function exportBaseName(descriptor: GeoLayerDescriptor): string {
+  const ref = descriptor.ref
+  let raw: string
+  if (ref.kind === 'workspacePath') raw = ref.path
+  else if (ref.kind === 'attachment') raw = ref.name ?? ref.attachmentId
+  else if (ref.kind === 'dataUri') raw = ref.name ?? 'data'
+  else if (ref.kind === 'hostAsset') raw = ref.name ?? ref.url
+  else raw = ref.url
+  const last = raw.split(/[\\/]/).filter(Boolean).pop() ?? descriptor.sourceType
+  const stripped = last.replace(/\.(geojson|json|zip|shp|gdb|csv|txt)$/i, '')
+  return stripped || descriptor.sourceType
+}
+
+/** Convert any supported vector descriptor into a downloadable GeoJSON or Shapefile. */
+export async function exportDescriptor(
+  descriptor: GeoLayerDescriptor,
+  deps: ExportDeps,
+  format: ExportFormat = 'geojson',
+): Promise<ExportResult> {
+  try {
+    let collection: FeatureCollection
+    switch (descriptor.sourceType) {
+      case 'geojson': {
+        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+        const text = await fs.readFile(materialized.path, 'utf8')
+        collection = toFeatureCollection(JSON.parse(text))
+        break
+      }
+
+      case 'csv': {
+        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+        const text = await fs.readFile(materialized.path, 'utf8')
+        collection = convertCsvToGeoJson(
+          text,
+          descriptor.csv ?? { geometryKind: 'coordinates' },
+          deps.limits.maxFeatures,
+          descriptor.crs ?? 'EPSG:4326',
+        )
+        break
+      }
+
+      case 'shapefile': {
+        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+        const buffer = await fs.readFile(materialized.path)
+        collection = await convertShapefileZip(new Uint8Array(buffer), deps.limits.maxFeatures)
+        break
+      }
+
+      case 'filegdb': {
+        const workspaceGdb =
+          descriptor.ref.kind === 'workspacePath' && /\.gdb$/i.test(descriptor.ref.path)
+            ? descriptor.ref.path
+            : undefined
+        const materialized = workspaceGdb
+          ? { path: workspaceGdb }
+          : await materializeRef(descriptor.ref, deps.maxUploadBytes)
+        const isZip = !workspaceGdb && materialized.path.toLowerCase().endsWith('.zip')
+        const jobId = newJobId()
+        const gdbPath = isZip ? await extractGdb(materialized.path, jobId) : materialized.path
+        collection = await convertFileGdb(gdbPath, descriptor.filegdb?.layerName, deps.limits.maxFeatures)
+        break
+      }
+
+      default:
+        return {
+          ok: false,
+          error: geoError(
+            'UNSUPPORTED_FORMAT',
+            `${descriptor.sourceType} 不支持导出 GeoJSON`,
+            '仅支持 GeoJSON / CSV / Shapefile / FileGDB；栅格与在线服务请直接使用原始地址',
+          ),
+        }
+    }
+
+    const jobId = newJobId()
+    const dir = await ensureJobDir(jobId)
+    const featureCount = collection.features.length
+    const bbox = computeBbox(collection.features)
+    if (format === 'shapefile') {
+      const { zipPath, name } = await writeShapefileZip(collection, exportBaseName(descriptor), dir)
+      return { ok: true, url: `/dsh-geo/files/${posixRelative(zipPath)}`, name, featureCount, bbox }
+    }
+    const name = sanitizeFileName(`${exportBaseName(descriptor)}.geojson`)
+    const target = path.join(dir, name)
+    await fs.writeFile(target, JSON.stringify(collection), 'utf8')
+    return {
+      ok: true,
+      url: `/dsh-geo/files/${posixRelative(target)}`,
+      name,
+      featureCount,
+      bbox,
+    }
+  } catch (error) {
+    return { ok: false, error: toGeoError(error) }
+  }
+}

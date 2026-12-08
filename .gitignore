@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-demo/
+lib/
+public/assets/
+public/fonts/
+public/vendor/
+.temp/
+coverage/
+.vite/
+*.tsbuildinfo
+*.log
+.DS_Store
+.dsh-geo/

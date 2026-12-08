@@ -1,0 +1,138 @@
+/**
+ * Lazy ArcGIS loader.
+ *
+ * The vendor bundle is an ESM file served from the plugin's own origin:
+ *   - DSH:   /dsh-geo/vendor/arcgis.js
+ *   - Demo:  /vendor/arcgis.js
+ *
+ * Nothing here touches js.arcgis.com or static.arcgis.com.
+ */
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export interface ArcgisModule {
+  esriConfig: Record<string, any> & {
+    assetsPath: string
+    fontsUrl: string
+    locale?: string
+  }
+  Map: any
+  MapView: any
+  SceneView: any
+  GeoJSONLayer: any
+  CSVLayer: any
+  WebTileLayer: any
+  WMSLayer: any
+  WMTSLayer: any
+  IntegratedMesh3DTilesLayer: any
+  MapImageLayer: any
+  TileLayer: any
+  FeatureLayer: any
+  ImageryLayer: any
+  ImageryTileLayer: any
+  SceneLayer: any
+  MediaLayer: any
+  GraphicsLayer: any
+  Graphic: any
+  Extent: any
+  Point: any
+  SimpleMarkerSymbol: any
+  SimpleLineSymbol: any
+  SimpleFillSymbol: any
+  SimpleRenderer: any
+  UniqueValueRenderer: any
+  ClassBreaksRenderer: any
+  PopupTemplate: any
+  Legend: any
+  ScaleBar: any
+  Zoom: any
+  Home: any
+  LayerList: any
+  BasemapToggle: any
+  Expand: any
+}
+
+export interface ArcgisRuntimeOptions {
+  /** e.g. `/dsh-geo/assets` or `/assets` */
+  assetsBase: string
+  /** e.g. `/dsh-geo/fonts` or `/fonts` */
+  fontsBase: string
+  /** e.g. `/dsh-geo/vendor` or `/vendor` */
+  vendorBase: string
+  locale?: string
+}
+
+const cache = new Map<string, Promise<ArcgisModule>>()
+let cssInstalled = false
+
+export function loadArcgis(vendorBase: string): Promise<ArcgisModule> {
+  const normalized = vendorBase.replace(/\/+$/, '')
+  const existing = cache.get(normalized)
+  if (existing) return existing
+
+  const url = `${normalized}/arcgis.js`
+  const promise = import(/* @vite-ignore */ url).then(mod => mod as unknown as ArcgisModule)
+  cache.set(normalized, promise)
+  return promise
+}
+
+export function resetArcgisCache(): void {
+  cache.clear()
+}
+
+let cssObserver: MutationObserver | null = null
+
+function currentTheme(): 'light' | 'dark' {
+  if (typeof document === 'undefined') return 'light'
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'
+}
+
+/** Install the locally copied ArcGIS theme; never import it from node_modules. */
+export function ensureArcgisCss(assetsBase: string): void {
+  if (typeof document === 'undefined') return
+  const id = 'dsh-geo-arcgis-theme'
+  const base = assetsBase.replace(/\/+$/, '')
+  const applyHref = (link: HTMLLinkElement) => {
+    // Follow dsh's theme (light / dark / system resolved by dsh itself).
+    link.href = `${base}/esri/themes/${currentTheme()}/main.css`
+  }
+  let link = document.getElementById(id) as HTMLLinkElement | null
+  if (!link) {
+    link = document.createElement('link')
+    link.id = id
+    link.rel = 'stylesheet'
+    link.setAttribute('data-plugin', 'dsh-geo-map')
+    document.head.appendChild(link)
+  }
+  applyHref(link)
+  cssInstalled = true
+  if (!cssObserver) {
+    const el = link
+    cssObserver = new MutationObserver(() => applyHref(el))
+    cssObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+  }
+}
+
+export function removeArcgisCss(): void {
+  if (typeof document === 'undefined') return
+  cssObserver?.disconnect()
+  cssObserver = null
+  document.getElementById('dsh-geo-arcgis-theme')?.remove()
+  cssInstalled = false
+}
+
+/**
+ * Offline-first runtime configuration.
+ *
+ * Deliberately does NOT set portalUrl/geometryServiceUrl to empty strings:
+ * empty strings have been observed to produce malformed internal URLs. Instead
+ * we simply never depend on the portal and always render a null basemap unless
+ * Tianditu is enabled.
+ */
+export function configureArcgis(mod: ArcgisModule, options: ArcgisRuntimeOptions): void {
+  mod.esriConfig.assetsPath = options.assetsBase.replace(/\/+$/, '')
+  mod.esriConfig.fontsUrl = options.fontsBase.replace(/\/+$/, '')
+  if (options.locale) mod.esriConfig.locale = options.locale
+}
