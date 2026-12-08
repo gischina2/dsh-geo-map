@@ -6,7 +6,7 @@ import type { CustomBasemap, HostConfig, SaveConfigRequest } from '@shared/proto
 export function defaultConfig(): HostConfig {
   return {
     tianditu: {
-      // 默认 Key 便于开箱即用；用户可在“底图配置”里替换为自己申请的 Key。
+      // 默认 tk 便于开箱即用；用户可在“底图配置”里替换为自己申请的 tk。
       key: '783262675be08136d50a56eed114ca97',
       enabled: true,
       defaultLayer: 'vec',

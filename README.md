@@ -11,7 +11,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - **Export**: download vector layers as GeoJSON or Shapefile.
 - **Session scoped**: layers persist per chat session and restore after a page reload.
 - **Offline first**: the ArcGIS SDK bundle, assets and fonts are served from the plugin; only the data and the basemaps need the network.
-- **Basemaps**: two built-in Tianditu entries (vector + imagery) enabled by default with a bundled key that can be replaced in the panel. Add your own offline or internal services in the same dialog — WMTS, XYZ, TMS and cached ArcGIS MapServer tiles — and remove them later; the two Tianditu entries stay fixed.
+- **Basemaps**: two built-in Tianditu entries (vector + imagery) enabled by default with a bundled tk that can be replaced in the panel. Add your own offline or internal services in the same dialog — WMTS, XYZ, TMS and cached ArcGIS MapServer tiles — and remove them later; the two Tianditu entries stay fixed.
 - **Agent tools**: `geo_probe` turns a file path, attachment or URL into a layer descriptor; `geo_render` pushes it to the panel. Relative paths resolve against the session workspace and are rejected outside it.
 - **Render receipts**: the host reports back whether the layer actually loaded, its feature count and extent.
 
@@ -48,7 +48,7 @@ After installing, restart `dsh`, open a session, click the right-sidebar button 
 3. Layers are grouped by source; each row supports locate, reload, export, style, hide and remove.
 4. Click a feature to open its attribute popup.
 
-To change the Tianditu key or manage basemap services, click **底图** in the toolbar. The key is stored in the plugin config and only used by the host tile proxy. Custom basemaps are saved in the same config file and appear in the basemap switcher immediately after saving; removing one updates the switcher right away.
+To change the Tianditu tk or manage basemap services, click **底图** in the toolbar. The tk is stored in the plugin config and only used by the host tile proxy. Custom basemaps are saved in the same config file and appear in the basemap switcher immediately after saving; removing one updates the switcher right away.
 
 ### Agent tools
 
@@ -72,7 +72,7 @@ Build outputs (`lib/`, `dist/`, `public/vendor/`, `public/assets/`, `public/font
 
 ## Market listing
 
-The plugin ships the required `dsh.bundle` manifest (`cordis.patch.yml`). The ready-to-submit entry for the [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) index is kept at [marketplace/gischina2__dsh-geo-map.yml](marketplace/gischina2__dsh-geo-map.yml); copy it into `data/plugins/` in that repository in a pull request. The same index powers the community plugin market.
+The plugin ships the required `dsh.bundle` manifest (`cordis.patch.yml`). The ready-to-submit entry for the [dsh-market](https://github.com/dsh-market/dsh-market) index is kept at [marketplace/gischina2__dsh-geo-map.yml](marketplace/gischina2__dsh-geo-map.yml); copy it into `data/plugins/` in that repository in a pull request. The same index powers the community plugin market.
 
 ## 中文简介
 

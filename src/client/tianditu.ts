@@ -68,7 +68,7 @@ export function createTiandituLayers(
       // template is silently ignored and no tiles are ever requested.
       return `${origin}${proxyBase}/${layer}/{level}/{col}/{row}.png`
     }
-    if (!config.key) throw new Error('非代理模式下缺少天地图 key')
+    if (!config.key) throw new Error('非代理模式下缺少天地图 tk')
     return wmtsTemplate(config.protocol, layer, config.key)
   }
 

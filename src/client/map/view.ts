@@ -125,7 +125,7 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
           ui: { components: [] },
         })
 
-  // 注意：不要在无底图（首次未配置 Key）时 await view.when()。
+  // 注意：不要在无底图（首次未配置 tk）时 await view.when()。
   // Map 没有空间参考时视图初始化会一直挂起，导致会话永远不就绪，
   // 之后保存 Key 也无法把底图加进来。控件可以在视图就绪前添加。
   const widgets = [new arcgis.Zoom({ view }), new arcgis.Home({ view })]
