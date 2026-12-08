@@ -155,16 +155,14 @@ export function BasemapDialog(props: BasemapDialogProps) {
       ),
       createElement(
         'div',
-        { className: 'dsh-geo-bm-section' },
-        createElement('h4', null, '天地图 tk'),
-        createElement(
-          'p',
-          { className: 'dsh-geo-hint' },
-          props.keyMasked
-            ? `当前 tk：${props.keyMasked}。留空保存则继续使用当前 tk。`
-            : '尚未配置 tk；未配置时两个天地图底图会显示为空。',
+        { className: 'dsh-geo-bm-keyrow' },
+        createElement('span', { className: 'dsh-geo-bm-keylabel' }, '天地图 tk'),
+        input(
+          key,
+          props.keyMasked ? `当前 ${props.keyMasked}，留空不修改` : '输入天地图 tk',
+          setKey,
+          true,
         ),
-        input(key, '粘贴新的天地图 tk（留空则不修改）', setKey, true),
       ),
       createElement(
         'div',
