@@ -3,6 +3,11 @@ import type { BBox, GeoLayerDescriptor, ViewType } from '@shared/types'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+export interface BasemapItem {
+  id: string
+  label: string
+}
+
 export interface MapSessionOptions {
   arcgis: ArcgisModule
   container: HTMLElement
@@ -15,10 +20,12 @@ export interface MapSessionOptions {
    * which leaves MapView.when() pending forever.
    */
   initialBasemap?: { base: unknown | null; annotation: unknown | null }
-  /** Current basemap kind, used to highlight the active entry in the switcher. */
-  basemapKind?: 'vec' | 'img'
-  /** Invoked when the user picks a basemap from the ArcGIS Expand switcher. */
-  onBasemapSelect?: (kind: 'vec' | 'img') => void
+  /** Entries of the basemap switcher: two Tianditu defaults plus custom ones. */
+  basemapItems?: BasemapItem[]
+  /** Id of the active entry, e.g. `vec`, `img`, `custom:<id>`. */
+  basemapKind?: string
+  /** Invoked when the user picks a basemap from the switcher. */
+  onBasemapSelect?: (id: string) => void
   /**
    * Custom layer panel element (data-source grouped). When omitted the default
    * ArcGIS LayerList is used.
@@ -32,6 +39,8 @@ export interface MapSession {
   view: any
   viewType: '2d' | '3d'
   setBasemap(base: any | null, annotation: any | null): void
+  /** Rebuild the basemap switcher after custom basemaps are added or removed. */
+  updateBasemapMenu(items: BasemapItem[], activeId: string): void
   addLayer(layer: any): void
   removeLayer(layer: any): void
   /** Re-apply draw order for operational layers (basemap stays at the bottom). */
@@ -131,18 +140,27 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
 
   const basemapPanel = document.createElement('div')
   basemapPanel.className = 'dsh-geo-basemap-expand'
-  const makeBasemapButton = (kind: 'vec' | 'img', label: string) => {
-    const btn = document.createElement('button')
-    btn.className = `dsh-geo-menu-item${(options.basemapKind ?? 'vec') === kind ? ' is-active' : ''}`
-    btn.textContent = label
-    btn.addEventListener('click', () => {
-      basemapPanel.querySelectorAll('.dsh-geo-menu-item').forEach(el => el.classList.remove('is-active'))
-      btn.classList.add('is-active')
-      options.onBasemapSelect?.(kind)
-    })
-    return btn
+  const renderBasemapMenu = (items: BasemapItem[], activeId: string) => {
+    basemapPanel.textContent = ''
+    for (const item of items) {
+      const btn = document.createElement('button')
+      btn.className = `dsh-geo-menu-item${item.id === activeId ? ' is-active' : ''}`
+      btn.textContent = item.label
+      btn.addEventListener('click', () => {
+        basemapPanel.querySelectorAll('.dsh-geo-menu-item').forEach(el => el.classList.remove('is-active'))
+        btn.classList.add('is-active')
+        options.onBasemapSelect?.(item.id)
+      })
+      basemapPanel.append(btn)
+    }
   }
-  basemapPanel.append(makeBasemapButton('vec', '矢量底图'), makeBasemapButton('img', '影像底图'))
+  const initialItems = options.basemapItems?.length
+    ? options.basemapItems
+    : [
+        { id: 'vec', label: '矢量底图' },
+        { id: 'img', label: '影像底图' },
+      ]
+  renderBasemapMenu(initialItems, options.basemapKind ?? 'vec')
 
   // 4.34 的 Expand.icon 是只读的，toggle 按钮实际读取 expandIcon（Calcite 图标名）。
   // 'globe' 对应离线资产 assets/components/assets/icon/globe16|24|32.json。
@@ -184,6 +202,9 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
       basemapAnnotation = annotation
       if (base) map.add(base, 0)
       if (annotation) map.add(annotation, base ? 1 : 0)
+    },
+    updateBasemapMenu(items, activeId) {
+      renderBasemapMenu(items, activeId)
     },
     addLayer(layer) {
       map.add(layer)

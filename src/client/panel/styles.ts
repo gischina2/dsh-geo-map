@@ -105,6 +105,19 @@ export const PANEL_CSS = `
 .dsh-geo-mini:disabled{opacity:.45;cursor:not-allowed}
 .dsh-geo-rename{flex:1;min-width:0;font-size:11px;padding:2px 4px;border:1px solid var(--geo-primary-bg);border-radius:4px;background:var(--geo-input-bg);color:var(--geo-input-fg)}
 .dsh-geo-error{margin:0;padding:6px 9px;background:var(--geo-error-bg);color:var(--geo-error-fg);font-size:12px;border-bottom:1px solid var(--geo-error-border)}
+.dsh-geo-basemap-dialog{width:min(520px,100%)}
+.dsh-geo-bm-list{display:flex;flex-direction:column;gap:4px;max-height:150px;overflow:auto;border:1px solid var(--geo-border);border-radius:8px;padding:4px}
+.dsh-geo-bm-item{display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:5px;font-size:12px}
+.dsh-geo-bm-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-geo-bm-type,.dsh-geo-bm-fixed{flex:none;font-size:9px;line-height:1;padding:3px 5px;border-radius:4px;background:var(--geo-active-bg);color:var(--geo-active-fg)}
+.dsh-geo-bm-fixed{background:var(--geo-btn-bg);color:var(--geo-desc)}
+.dsh-geo-bm-remove{flex:none;width:18px;height:18px;padding:0;border:none;border-radius:4px;background:transparent;color:var(--geo-desc);font-size:14px;line-height:1;cursor:pointer}
+.dsh-geo-bm-remove:hover{background:var(--geo-error-bg);color:var(--geo-error-fg)}
+.dsh-geo-bm-section{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--geo-border);padding-top:8px}
+.dsh-geo-bm-section h4{margin:0;font-size:12px;font-weight:600}
+.dsh-geo-bm-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.dsh-geo-bm-field{display:flex;flex-direction:column;gap:2px;min-width:0}
+.dsh-geo-bm-field-label{font-size:10px;color:var(--geo-desc)}
 .dsh-geo-mask{position:absolute;inset:0;background:rgba(0,0,0,.42);display:flex;align-items:center;justify-content:center;z-index:120;padding:16px;box-sizing:border-box}
 .dsh-geo-dialog{width:min(460px,100%);max-height:calc(100% - 32px);overflow:auto;background:var(--geo-widget);border:1px solid var(--geo-border);color:var(--geo-fg);
   border-radius:12px;padding:16px;box-shadow:0 24px 60px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:10px;box-sizing:border-box}

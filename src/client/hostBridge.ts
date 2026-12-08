@@ -99,8 +99,8 @@ const DEMO_LAYERS_KEY = 'dsh-geo-map:demo-layers'
 
 const DEFAULT_CONFIG: HostConfig = {
   tianditu: {
-    key: '',
-    hasKey: false,
+    key: '783262675be08136d50a56eed114ca97',
+    hasKey: true,
     enabled: true,
     defaultLayer: 'vec',
     withAnnotation: true,
@@ -108,6 +108,7 @@ const DEFAULT_CONFIG: HostConfig = {
     protocol: 'https',
     proxy: false,
   },
+  basemaps: [],
   offline: { allowOnlineBasemap: true, fallbackBasemap: 'none' },
   limits: { maxUploadBytes: 512 * 1024 * 1024, maxFeatures: 200000, maxRasterPixels: 500000000, conversionTimeoutMs: 300000 },
 }
@@ -130,6 +131,7 @@ export function createDemoBridge(): HostBridge {
       const current = await this.getConfig()
       const merged: HostConfig = {
         tianditu: { ...(current.config ?? DEFAULT_CONFIG).tianditu, ...(patch.tianditu ?? {}) },
+        basemaps: patch.basemaps ?? (current.config ?? DEFAULT_CONFIG).basemaps,
         offline: { ...(current.config ?? DEFAULT_CONFIG).offline, ...(patch.offline ?? {}) },
         limits: { ...(current.config ?? DEFAULT_CONFIG).limits, ...(patch.limits ?? {}) },
       }

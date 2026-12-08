@@ -10,8 +10,8 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - **Feature popups**: click a feature to inspect its attributes (GeoJSON, CSV, Shapefile, FileGDB, FeatureServer).
 - **Export**: download vector layers as GeoJSON or Shapefile.
 - **Session scoped**: layers persist per chat session and restore after a page reload.
-- **Offline first**: the ArcGIS SDK bundle, assets and fonts are served from the plugin; only the data and the optional basemap need the network.
-- **Optional basemap**: Tianditu tile proxy with a user-supplied key (configured in the panel).
+- **Offline first**: the ArcGIS SDK bundle, assets and fonts are served from the plugin; only the data and the basemaps need the network.
+- **Basemaps**: two built-in Tianditu entries (vector + imagery) enabled by default with a bundled key that can be replaced in the panel. Add your own offline or internal services in the same dialog — WMTS, TMS and cached ArcGIS MapServer tiles — and remove them later; the two Tianditu entries stay fixed.
 - **Agent tools**: `geo_probe` turns a file path, attachment or URL into a layer descriptor; `geo_render` pushes it to the panel. Relative paths resolve against the session workspace and are rejected outside it.
 - **Render receipts**: the host reports back whether the layer actually loaded, its feature count and extent.
 
@@ -48,7 +48,7 @@ After installing, restart `dsh`, open a session, click the right-sidebar button 
 3. Layers are grouped by source; each row supports locate, reload, export, style, hide and remove.
 4. Click a feature to open its attribute popup.
 
-To add a Tianditu key, click **配置 Key** in the toolbar. The key is stored in the plugin config and is never sent anywhere except the Tianditu tile proxy.
+To change the Tianditu key or manage basemap services, click **底图** in the toolbar. The key is stored in the plugin config and only used by the host tile proxy. Custom basemaps are saved in the same config file and appear in the basemap switcher immediately after saving; removing one updates the switcher right away.
 
 ### Agent tools
 

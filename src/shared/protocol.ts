@@ -27,6 +27,29 @@ export interface OfflineConfig {
   fallbackBasemap: 'none' | 'grid'
 }
 
+export type CustomBasemapType = 'wmts' | 'tms' | 'mapserver'
+
+/** User-defined basemap service; the two Tianditu entries are not stored here. */
+export interface CustomBasemap {
+  id: string
+  name: string
+  type: CustomBasemapType
+  /**
+   * WMTS: service URL or a full template containing {level}/{row}/{col}.
+   * TMS: tile root, `{level}/{col}/{row}` is appended.
+   * MapServer: cached MapServer root, `/tile/{level}/{row}/{col}` is appended.
+   */
+  url: string
+  /** WMTS layer identifier. */
+  layer?: string
+  style?: string
+  /** WMTS tile matrix set, e.g. `w` or `GoogleMapsCompatible`. */
+  tileMatrixSet?: string
+  /** Tile image format; TMS reuses it as the file extension (png/jpg). */
+  format?: string
+  subdomains?: string[]
+}
+
 export interface LimitConfig {
   maxUploadBytes: number
   maxFeatures: number
@@ -36,6 +59,8 @@ export interface LimitConfig {
 
 export interface HostConfig {
   tianditu: TiandituConfig
+  /** Extra basemaps shown after the two non-removable Tianditu entries. */
+  basemaps: CustomBasemap[]
   offline: OfflineConfig
   limits: LimitConfig
 }
@@ -50,6 +75,7 @@ export interface HostConfigResponse {
 
 export interface SaveConfigRequest {
   tianditu?: Partial<TiandituConfig>
+  basemaps?: CustomBasemap[]
   offline?: Partial<OfflineConfig>
   limits?: Partial<LimitConfig>
 }

@@ -1,12 +1,13 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import type { HostConfig, SaveConfigRequest } from '@shared/protocol'
+import type { CustomBasemap, HostConfig, SaveConfigRequest } from '@shared/protocol'
 
 export function defaultConfig(): HostConfig {
   return {
     tianditu: {
-      key: '',
+      // 默认 Key 便于开箱即用；用户可在“底图配置”里替换为自己申请的 Key。
+      key: '783262675be08136d50a56eed114ca97',
       enabled: true,
       defaultLayer: 'vec',
       withAnnotation: true,
@@ -14,6 +15,7 @@ export function defaultConfig(): HostConfig {
       protocol: 'https',
       proxy: true,
     },
+    basemaps: [],
     offline: { allowOnlineBasemap: true, fallbackBasemap: 'none' },
     limits: {
       maxUploadBytes: 512 * 1024 * 1024,
@@ -30,9 +32,38 @@ export function configPath(): string {
   return path.join(os.homedir(), '.dsh', 'dsh-geo-map', 'config.json')
 }
 
+function text(value: unknown, max: number): string {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+/** Keep only well-formed custom basemaps so a bad payload cannot bloat config. */
+function sanitizeBasemaps(list: unknown): CustomBasemap[] {
+  if (!Array.isArray(list)) return []
+  const allowed = new Set(['wmts', 'tms', 'mapserver'])
+  return list.slice(0, 30).flatMap((raw, index) => {
+    const item = raw as Partial<CustomBasemap>
+    if (!item || !allowed.has(String(item.type))) return []
+    const url = text(item.url, 2048)
+    if (!/^https?:\/\//i.test(url)) return []
+    return [
+      {
+        id: text(item.id, 64) || `bm-${index}`,
+        name: text(item.name, 80) || '自定义底图',
+        type: item.type as CustomBasemap['type'],
+        url,
+        ...(text(item.layer, 128) ? { layer: text(item.layer, 128) } : {}),
+        ...(text(item.style, 128) ? { style: text(item.style, 128) } : {}),
+        ...(text(item.tileMatrixSet, 64) ? { tileMatrixSet: text(item.tileMatrixSet, 64) } : {}),
+        ...(text(item.format, 64) ? { format: text(item.format, 64) } : {}),
+      },
+    ]
+  })
+}
+
 function mergeConfig(base: HostConfig, patch: Partial<HostConfig>): HostConfig {
   return {
     tianditu: { ...base.tianditu, ...(patch.tianditu ?? {}) },
+    basemaps: Array.isArray(patch.basemaps) ? sanitizeBasemaps(patch.basemaps) : base.basemaps,
     offline: { ...base.offline, ...(patch.offline ?? {}) },
     limits: { ...base.limits, ...(patch.limits ?? {}) },
   }

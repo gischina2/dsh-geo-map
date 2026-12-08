@@ -1,15 +1,21 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { GeoError, GeoLayerDescriptor, GeoRef } from '@shared/types'
-import type { HostConfig, RenderStatusRequest, WorkspaceEntry } from '@shared/protocol'
+import type { CustomBasemap, HostConfig, RenderStatusRequest, WorkspaceEntry } from '@shared/protocol'
 import { toGeoError } from '@shared/errors'
 import { loadArcgis, configureArcgis, ensureArcgisCss, removeArcgisCss, type ArcgisModule } from '../arcgis'
 import { createHostBridge, type HostBridge } from '../hostBridge'
 import { buildArcGisLayer } from '../map/buildLayer'
-import { createMapSession, pickViewType, supportsWebGL2, type MapSession } from '../map/view'
-import { createTiandituLayers } from '../tianditu'
+import {
+  createMapSession,
+  pickViewType,
+  supportsWebGL2,
+  type BasemapItem,
+  type MapSession,
+} from '../map/view'
+import { createBasemapLayers } from '../tianditu'
 import { geoProbe } from '../probe/geoProbe'
-import { TiandituKeyDialog } from './TiandituKeyDialog'
+import { BasemapDialog } from './BasemapDialog'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -215,7 +221,7 @@ export function MapPanel(props: MapPanelProps) {
   const [descriptors, setDescriptors] = useState<GeoLayerDescriptor[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [dialog, setDialog] = useState<'none' | 'file' | 'url' | 'json' | 'key' | 'workspace'>('none')
+  const [dialog, setDialog] = useState<'none' | 'file' | 'url' | 'json' | 'basemap' | 'workspace'>('none')
   const [dialogError, setDialogError] = useState<string | null>(null)
   const [workspace, setWorkspace] = useState<{
     path: string
@@ -254,7 +260,7 @@ export function MapPanel(props: MapPanelProps) {
   // session recreation. A boolean can be batched (false->true in one commit)
   // and leave the new session without its layers.
   const [sessionVersion, setSessionVersion] = useState(0)
-  const [, setBasemapKind] = useState<'vec' | 'img'>('vec')
+  const [basemapId, setBasemapId] = useState('vec')
   const [theme, setTheme] = useState<'light' | 'dark'>(
     () => (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
   )
@@ -267,10 +273,25 @@ export function MapPanel(props: MapPanelProps) {
   const lastPendingRef = useRef(0)
   const descriptorsRef = useRef<GeoLayerDescriptor[]>([])
   const configRef = useRef<HostConfig | null>(null)
-  const basemapKindRef = useRef<'vec' | 'img'>('vec')
-  const basemapKindInitRef = useRef(false)
+  const basemapIdRef = useRef('vec')
+  const basemapItemsRef = useRef<BasemapItem[]>([])
+  const basemapInitRef = useRef(false)
 
   const viewType = useMemo(() => pickViewType(descriptors), [descriptors])
+
+  // 两个天地图默认底图始终存在；自定义底图随配置增删。
+  const basemapItems = useMemo<BasemapItem[]>(
+    () => [
+      { id: 'vec', label: '矢量底图' },
+      { id: 'img', label: '影像底图' },
+      ...(config?.basemaps ?? []).map(item => ({
+        id: `custom:${item.id}`,
+        label: item.name || item.type,
+      })),
+    ],
+    [config],
+  )
+  basemapItemsRef.current = basemapItems
 
   // 数据源分组：同一份数据（相同 ref 指纹）归为一组。
   const layerGroups = useMemo(() => {
@@ -311,11 +332,11 @@ export function MapPanel(props: MapPanelProps) {
 
   useEffect(() => {
     configRef.current = config
-    if (config && !basemapKindInitRef.current) {
-      basemapKindInitRef.current = true
-      const kind = config.tianditu.defaultLayer === 'img' ? 'img' : 'vec'
-      basemapKindRef.current = kind
-      setBasemapKind(kind)
+    if (config && !basemapInitRef.current) {
+      basemapInitRef.current = true
+      const id = config.tianditu.defaultLayer === 'img' ? 'img' : 'vec'
+      basemapIdRef.current = id
+      setBasemapId(id)
     }
   }, [config])
 
@@ -352,7 +373,7 @@ export function MapPanel(props: MapPanelProps) {
           setConfig(response.config)
           setKeyMasked(response.keyMasked)
           const hasKey = Boolean(response.config.tianditu.hasKey || response.config.tianditu.key)
-          if (!hasKey) setDialog('key')
+          if (!hasKey) setDialog('basemap')
         } else {
           setError(response.error?.message ?? '无法读取 Host 配置')
         }
@@ -366,19 +387,20 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [assetsBase, bridge, fontsBase, vendorBase])
 
-  const applyBasemap = useCallback((session: MapSession, kind: 'vec' | 'img' = basemapKindRef.current) => {
+  const applyBasemap = useCallback((session: MapSession, basemap: string = basemapIdRef.current) => {
     const arcgis = arcgisRef.current
     const cfg = configRef.current
-    const hasKey = Boolean(cfg?.tianditu.key || cfg?.tianditu.hasKey)
-    if (!arcgis || !cfg || !cfg.offline.allowOnlineBasemap || !cfg.tianditu.enabled || !hasKey) {
+    if (!arcgis || !cfg) {
       session.setBasemap(null, null)
       return
     }
-    const { base, annotation } = createTiandituLayers(arcgis, cfg.tianditu, {
-      tileBase: tiandituBase,
-      layer: kind,
-    })
-    session.setBasemap(base, annotation)
+    try {
+      const { base, annotation } = createBasemapLayers(arcgis, cfg, basemap, { tileBase: tiandituBase })
+      session.setBasemap(base, annotation)
+    } catch (cause) {
+      setError(`底图加载失败：${errorText(cause)}`)
+      session.setBasemap(null, null)
+    }
   }, [tiandituBase])
 
   // View lifecycle: a 3D layer promotes the whole panel to SceneView.
@@ -406,20 +428,22 @@ export function MapPanel(props: MapPanelProps) {
     void (async () => {
       try {
         const cfg = configRef.current
-        const useBasemap = Boolean(
-          cfg && cfg.offline.allowOnlineBasemap && cfg.tianditu.enabled && (cfg.tianditu.key || cfg.tianditu.hasKey),
-        )
-        const initialBasemap =
-          useBasemap && cfg
-            ? createTiandituLayers(arcgis, cfg.tianditu, { tileBase: tiandituBase, layer: basemapKindRef.current })
+        let initialBasemap: { base: unknown | null; annotation: unknown | null } | undefined
+        try {
+          initialBasemap = cfg
+            ? createBasemapLayers(arcgis, cfg, basemapIdRef.current, { tileBase: tiandituBase })
             : undefined
+        } catch {
+          initialBasemap = undefined
+        }
         const session = await createMapSession({
           arcgis,
           container,
           viewType: effective,
           initialBasemap,
-          basemapKind: basemapKindRef.current,
-          onBasemapSelect: kind => selectBasemap(kind),
+          basemapItems: basemapItemsRef.current,
+          basemapKind: basemapIdRef.current,
+          onBasemapSelect: id => selectBasemap(id),
           layerPanelElement: layerPanelRef.current ?? undefined,
         })
         if (cancelled) {
@@ -443,10 +467,21 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [ready, tiandituBase, viewType])
 
-  // Basemap follows config changes without recreating the view.
+  // Basemap menu follows config changes without recreating the view.
   useEffect(() => {
-    if (sessionVersion > 0 && sessionRef.current) applyBasemap(sessionRef.current)
-  }, [applyBasemap, config, sessionVersion])
+    if (!config) return
+    const items = basemapItems
+    const valid = items.some(item => item.id === basemapIdRef.current) ? basemapIdRef.current : 'vec'
+    if (valid !== basemapIdRef.current) {
+      basemapIdRef.current = valid
+      setBasemapId(valid)
+    }
+    const session = sessionRef.current
+    if (session && sessionVersion > 0) {
+      session.updateBasemapMenu(items, valid)
+      applyBasemap(session, valid)
+    }
+  }, [applyBasemap, basemapItems, config, sessionVersion])
 
   // Operational layers follow the descriptor list.
   useEffect(() => {
@@ -635,13 +670,15 @@ export function MapPanel(props: MapPanelProps) {
     return () => clearTimeout(timer)
   }, [bridge, descriptors, layersReady])
 
-  function selectBasemap(kind: 'vec' | 'img') {
-    basemapKindRef.current = kind
-    setBasemapKind(kind)
-    if (sessionRef.current) applyBasemap(sessionRef.current, kind)
+  function selectBasemap(id: string) {
+    if (!basemapItemsRef.current.some(item => item.id === id)) return
+    basemapIdRef.current = id
+    setBasemapId(id)
+    setError(null)
+    if (sessionRef.current) applyBasemap(sessionRef.current, id)
   }
 
-  function openDialog(kind: 'file' | 'url' | 'json' | 'key' | 'workspace') {
+  function openDialog(kind: 'file' | 'url' | 'json' | 'basemap' | 'workspace') {
     setDialogError(null)
     setAddValue('')
     setDragOver(false)
@@ -780,11 +817,14 @@ export function MapPanel(props: MapPanelProps) {
     })
   }
 
-  async function saveKey(key: string) {
+  async function saveBasemapConfig(input: { key?: string; basemaps: CustomBasemap[] }) {
     setSavingKey(true)
     setDialogError(null)
     try {
-      const response = await bridge.saveConfig({ tianditu: { key, enabled: true } })
+      const response = await bridge.saveConfig({
+        ...(input.key ? { tianditu: { key: input.key, enabled: true } } : {}),
+        basemaps: input.basemaps,
+      })
       if (!response.ok) throw new Error(response.error?.message ?? '保存失败')
       setConfig(response.config ?? null)
       setKeyMasked(response.keyMasked)
@@ -1299,12 +1339,14 @@ export function MapPanel(props: MapPanelProps) {
       )
     }
 
-    if (dialog === 'key') {
-      return createElement(TiandituKeyDialog, {
+    if (dialog === 'basemap') {
+      return createElement(BasemapDialog, {
         keyMasked,
+        hasKey,
         saving: savingKey,
         error: dialogError,
-        onSave: key => void saveKey(key),
+        basemaps: config?.basemaps ?? [],
+        onSave: input => void saveBasemapConfig(input),
         onClose: closeDialog,
       })
     }
@@ -1448,7 +1490,7 @@ export function MapPanel(props: MapPanelProps) {
 
   return createElement(
     'div',
-    { className: `dsh-geo-panel${theme === 'dark' ? ' calcite-mode-dark' : ''}` },
+    { className: `dsh-geo-panel${theme === 'dark' ? ' calcite-mode-dark' : ''}`, 'data-basemap': basemapId },
     createElement(
       'div',
       { className: 'dsh-geo-toolbar' },
@@ -1478,11 +1520,11 @@ export function MapPanel(props: MapPanelProps) {
       }),
       createElement('div', { className: 'dsh-geo-divider' }),
       toolButton({
-        title: '配置天地图 Key',
-        label: '配置 Key',
+        title: '底图配置：天地图 Key 与自定义底图',
+        label: '底图',
         paths: ICON_KEY,
         accent: !hasKey,
-        onClick: () => openDialog('key'),
+        onClick: () => openDialog('basemap'),
       }),
     ),
     error ? createElement('div', { className: 'dsh-geo-error' }, error) : null,

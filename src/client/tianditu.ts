@@ -1,5 +1,5 @@
 import type { ArcgisModule } from './arcgis'
-import type { TiandituConfig } from '@shared/protocol'
+import type { CustomBasemap, HostConfig, TiandituConfig } from '@shared/protocol'
 
 /**
  * Tianditu is an OGC WMTS service. We deliberately build WebTileLayer KVP URLs
@@ -91,4 +91,95 @@ export function createTiandituLayers(
     : null
 
   return { base, annotation }
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+/** TMS rows grow from the bottom, ArcGIS rows from the top. */
+function tmsTileLayer(arcgis: ArcgisModule, props: Record<string, unknown>): any {
+  const Base: any = arcgis.WebTileLayer
+  class TmsWebTileLayer extends Base {
+    constructor(args: Record<string, unknown>) {
+      super(args)
+    }
+
+    getTileUrl(level: number, row: number, col: number): string {
+      return Base.prototype.getTileUrl.call(this, level, 2 ** level - 1 - row, col)
+    }
+  }
+  return new TmsWebTileLayer(props)
+}
+
+function requireHttpUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '')
+  if (!/^https?:\/\//i.test(trimmed)) throw new Error('底图地址必须以 http:// 或 https:// 开头')
+  return trimmed
+}
+
+/** Build the single tile layer behind a user-configured basemap. */
+export function createCustomBasemapLayer(arcgis: ArcgisModule, basemap: CustomBasemap): any {
+  const url = requireHttpUrl(basemap.url)
+  const id = `dsh-geo-basemap-${basemap.id}`
+  const title = basemap.name || basemap.type
+  const subDomains = basemap.subdomains?.length ? basemap.subdomains : undefined
+
+  if (basemap.type === 'mapserver') {
+    return new arcgis.WebTileLayer({
+      id,
+      title,
+      urlTemplate: `${url}/tile/{level}/{row}/{col}`,
+      subDomains,
+    })
+  }
+
+  if (basemap.type === 'tms') {
+    const extension = (basemap.format || 'png').trim().replace(/^\./, '') || 'png'
+    return tmsTileLayer(arcgis, {
+      id,
+      title,
+      urlTemplate: `${url}/{level}/{col}/{row}.${extension}`,
+      subDomains,
+    })
+  }
+
+  // WMTS: a full template can be used verbatim.
+  if (/\{(level|col|row|z|x|y)\}/i.test(url)) {
+    return new arcgis.WebTileLayer({ id, title, urlTemplate: url, subDomains })
+  }
+  const layer = (basemap.layer ?? '').trim()
+  if (!layer) throw new Error('WMTS 底图需要填写 Layer 名称')
+  const params = new URLSearchParams({
+    SERVICE: 'WMTS',
+    REQUEST: 'GetTile',
+    VERSION: '1.0.0',
+    LAYER: layer,
+    STYLE: (basemap.style ?? '').trim() || 'default',
+    TILEMATRIXSET: (basemap.tileMatrixSet ?? '').trim() || 'GoogleMapsCompatible',
+    FORMAT: (basemap.format ?? '').trim() || 'image/png',
+    TILEMATRIX: '{level}',
+    TILEROW: '{row}',
+    TILECOL: '{col}',
+  })
+  const query = params.toString().replace(/%7B/g, '{').replace(/%7D/g, '}')
+  const separator = url.includes('?') ? '&' : '?'
+  return new arcgis.WebTileLayer({ id, title, urlTemplate: `${url}${separator}${query}`, subDomains })
+}
+
+/**
+ * Resolve a menu id (`vec`, `img`, or `custom:<id>`) into ArcGIS layers.
+ * Returns null layers when the basemap is unavailable so callers can fall back.
+ */
+export function createBasemapLayers(
+  arcgis: ArcgisModule,
+  config: HostConfig,
+  basemapId: string,
+  options: TiandituLayerOptions = {},
+): TiandituLayers {
+  if (basemapId === 'vec' || basemapId === 'img') {
+    if (!config.offline.allowOnlineBasemap) return { base: null, annotation: null }
+    return createTiandituLayers(arcgis, config.tianditu, { ...options, layer: basemapId })
+  }
+  const custom = config.basemaps.find(item => `custom:${item.id}` === basemapId)
+  if (!custom) return { base: null, annotation: null }
+  return { base: createCustomBasemapLayer(arcgis, custom), annotation: null }
 }
