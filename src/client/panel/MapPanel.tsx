@@ -1300,14 +1300,15 @@ export function MapPanel(props: MapPanelProps) {
     const entry = (
       label: string,
       action: () => void,
-      options?: { danger?: boolean; disabled?: boolean; title?: string },
+      options?: { danger?: boolean; disabled?: boolean; title?: string; active?: boolean },
     ) =>
       createElement(
         'button',
         {
-          className: `dsh-geo-layer-menu-item${options?.danger ? ' is-danger' : ''}`,
+          className: `dsh-geo-layer-menu-item${options?.danger ? ' is-danger' : ''}${options?.active ? ' is-active' : ''}`,
           disabled: options?.disabled,
           title: options?.title,
+          'aria-pressed': options?.active,
           onClick: () => {
             setLayerMenu(null)
             action()
@@ -1331,7 +1332,7 @@ export function MapPanel(props: MapPanelProps) {
             setExportMenuId(null)
             setStylingId(stylingId === item.id ? null : item.id)
           },
-          { title: '颜色、透明度与绘制顺序' },
+          { title: '颜色、透明度与绘制顺序', active: stylingId === item.id },
         ),
         entry(
           exportingId === item.id ? '导出中…' : '导出',
@@ -1341,6 +1342,7 @@ export function MapPanel(props: MapPanelProps) {
           },
           {
             disabled: !EXPORTABLE.has(item.sourceType) || exportingId === item.id,
+            active: exportMenuId === item.id,
             title: EXPORTABLE.has(item.sourceType)
               ? '导出 GeoJSON 或 Shapefile'
               : `${item.sourceType} 暂不支持导出`,
@@ -1348,7 +1350,7 @@ export function MapPanel(props: MapPanelProps) {
         ),
         entry('移除', () => removeDescriptorIds([item.id]), { danger: true, title: '移除图层' }),
       ),
-      document.body,
+      containerRef.current ?? document.body,
     )
   }
 

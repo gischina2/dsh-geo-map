@@ -4,6 +4,7 @@ export const PANEL_CSS = `
   --geo-fg:var(--vscode-foreground,#31353a);
   --geo-sidebar:var(--vscode-sideBar-background,#ffffff);
   --geo-widget:var(--vscode-editorWidget-background,#f3f3f3);
+  --geo-menu-bg:#ffffff;
   --geo-border:var(--vscode-panel-border,rgba(128,128,128,.35));
   --geo-btn-bg:var(--vscode-button-secondaryBackground,#e7eaf0);
   --geo-btn-fg:var(--vscode-button-secondaryForeground,#31353a);
@@ -29,6 +30,7 @@ export const PANEL_CSS = `
   --geo-fg:var(--vscode-foreground,#cccccc);
   --geo-sidebar:var(--vscode-sideBar-background,#181818);
   --geo-widget:var(--vscode-editorWidget-background,#202020);
+  --geo-menu-bg:#252526;
   --geo-border:var(--vscode-panel-border,#2b2b2b);
   --geo-btn-bg:var(--vscode-button-secondaryBackground,#313131);
   --geo-btn-fg:var(--vscode-button-secondaryForeground,#cccccc);
@@ -104,9 +106,10 @@ export const PANEL_CSS = `
 .dsh-geo-more{font-size:14px;letter-spacing:.5px}
 .dsh-geo-layer-item{display:flex;flex-direction:column}
 .dsh-geo-layer-item.is-hidden .dsh-geo-layer-row{opacity:.55}
-.dsh-geo-layer-menu{position:fixed;z-index:80;min-width:124px;padding:4px;background:var(--geo-widget);border:1px solid var(--geo-border);border-radius:8px;box-shadow:0 8px 22px rgba(0,0,0,.22)}
+.dsh-geo-layer-menu{position:fixed;z-index:9999;min-width:124px;padding:4px;background:var(--geo-menu-bg);border:1px solid var(--geo-border);border-radius:8px;box-shadow:0 8px 22px rgba(0,0,0,.22)}
 .dsh-geo-layer-menu-item{display:block;width:100%;padding:5px 9px;border:0;border-radius:5px;background:transparent;color:var(--geo-fg);font:inherit;font-size:12px;text-align:left;white-space:nowrap;cursor:pointer}
 .dsh-geo-layer-menu-item:hover:not(:disabled){background:var(--geo-hover)}
+.dsh-geo-layer-menu-item.is-active{background:var(--geo-active-bg);color:var(--geo-active-fg);font-weight:600}
 .dsh-geo-layer-menu-item:disabled{opacity:.45;cursor:not-allowed}
 .dsh-geo-layer-menu-item.is-danger{color:var(--geo-error-fg)}
 .dsh-geo-layer-menu-item.is-danger:hover:not(:disabled){background:var(--geo-error-bg)}
