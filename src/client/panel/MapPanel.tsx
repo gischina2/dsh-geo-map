@@ -1471,11 +1471,18 @@ export function MapPanel(props: MapPanelProps) {
       createElement(
         'p',
         { className: 'dsh-geo-hint' },
-        '粘贴 GeoLayerDescriptor JSON，需包含 id / sourceType / ref 字段。',
+        '用途：直接加载一段图层描述。可粘贴对话中 geo_probe 返回的 GeoLayerDescriptor，或按示例手写；id、sourceType、ref 为必填。',
       ),
       createElement('textarea', {
         className: 'dsh-geo-textarea',
-        placeholder: '{ "id": "...", "sourceType": "...", "ref": { ... } }',
+        placeholder: [
+          '{',
+          '  "id": "demo-geojson",',
+          '  "sourceType": "geojson",',
+          '  "title": "示例图层",',
+          '  "ref": { "kind": "url", "url": "https://example.com/points.geojson" }',
+          '}',
+        ].join('\n'),
         value: addValue,
         autoFocus: true,
         onChange: (event: { target: { value: string } }) => setAddValue(event.target.value),
