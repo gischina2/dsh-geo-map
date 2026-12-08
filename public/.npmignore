@@ -1,0 +1,3 @@
+# Demo-only copy of dist/arcgis.js (the DSH host serves the bundle from dist/).
+# Keep it out of the npm tarball to avoid shipping a duplicate 15 MB file.
+vendor/
