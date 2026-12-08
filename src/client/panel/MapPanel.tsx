@@ -75,6 +75,77 @@ const ICON_FOLDER = [
   'M2.4 4.3a1 1 0 0 1 1-1h3.1l1.5 1.7h4.6a1 1 0 0 1 1 1v5.7a1 1 0 0 1-1 1H3.4a1 1 0 0 1-1-1V4.3Z',
 ]
 
+type LayerGeometry = 'point' | 'line' | 'polygon' | 'raster'
+
+const GLYPH_POINT = ['M8 4.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z']
+const GLYPH_LINE = ['M2.5 12.5 6 7.5l3 3 4.5-7']
+const GLYPH_POLYGON = ['M3 5.5 8 3l5 2.5v5L8 13 3 10.5Z']
+const GLYPH_RASTER = ['M2.5 3.5h11v9h-11Z', 'M2.5 6.5h11', 'M6.3 3.5v9', 'M9.7 3.5v9']
+const GLYPH_TABLE = ['M2.5 3.5h11v9h-11Z', 'M2.5 6.5h11', 'M6.3 3.5v9']
+const GLYPH_SERVICE = [
+  'M8 2.2a5.8 5.8 0 1 0 0 11.6A5.8 5.8 0 0 0 8 2.2Z',
+  'M2.4 8h11.2',
+  'M8 2.2c2.2 1.8 2.2 9.8 0 11.6',
+  'M8 2.2c-2.2 1.8-2.2 9.8 0 11.6',
+]
+const GLYPH_VECTOR = ['M8 2.4 13.6 5.4 8 8.4 2.4 5.4Z', 'M2.4 8.6 8 11.6l5.6-3']
+
+const GEOMETRY_GLYPHS: Record<LayerGeometry, string[]> = {
+  point: GLYPH_POINT,
+  line: GLYPH_LINE,
+  polygon: GLYPH_POLYGON,
+  raster: GLYPH_RASTER,
+}
+
+function layerGlyph(descriptor: GeoLayerDescriptor, geometry?: LayerGeometry): string[] {
+  if (geometry) return GEOMETRY_GLYPHS[geometry]
+  switch (descriptor.sourceType) {
+    case 'geotiff':
+    case 'imageserver':
+      return GLYPH_RASTER
+    case 'csv':
+      return GLYPH_TABLE
+    case 'xyz':
+    case 'wms':
+    case 'wmts':
+    case 'mapserver':
+    case 'featureserver':
+    case 'tiles3d':
+    case 'sceneserver':
+      return GLYPH_SERVICE
+    default:
+      return GLYPH_VECTOR
+  }
+}
+
+function originGlyph(key: string): string[] {
+  switch (key) {
+    case 'chat':
+      return ['M3.2 3.6h9.6v6H7.2l-2.8 2.6V9.6H3.2Z']
+    case 'workspace':
+      return ICON_FOLDER
+    case 'upload':
+      return ICON_UPLOAD
+    case 'json':
+      return ICON_JSON
+    case 'url':
+      return GLYPH_SERVICE
+    case 'converted':
+      return ['M13 8a5 5 0 1 1-1.6-3.7', 'M13.2 2.6v3.2H10']
+    default:
+      return ['M8 2c3 0 5 .9 5 2s-2 2-5 2-5-.9-5-2 2-2 5-2Z', 'M3 4v8c0 1.1 2 2 5 2s5-.9 5-2V4']
+  }
+}
+
+function layerGeometryOf(layer: any): LayerGeometry | undefined {
+  const geometry = layer?.geometryType
+  if (geometry === 'point' || geometry === 'multipoint') return 'point'
+  if (geometry === 'polyline') return 'line'
+  if (geometry === 'polygon' || geometry === 'multipolygon') return 'polygon'
+  if (layer?.type === 'tile' || layer?.type === 'web-tile' || layer?.type === 'imagery') return 'raster'
+  return undefined
+}
+
 const ORIGIN_LABELS: Record<string, string> = {
   upload: '上传',
   workspace: '工作区',
@@ -248,7 +319,7 @@ export function MapPanel(props: MapPanelProps) {
   const layerMenuRef = useRef<HTMLDivElement | null>(null)
   const [reloadTokens, setReloadTokens] = useState<Record<string, number>>({})
   const [layerStates, setLayerStates] = useState<
-    Record<string, { state: 'loading' | 'loaded' | 'failed'; message?: string }>
+    Record<string, { state: 'loading' | 'loaded' | 'failed'; message?: string; geometry?: LayerGeometry }>
   >({})
   const layerPanelRef = useRef<HTMLDivElement | null>(null)
   if (!layerPanelRef.current && typeof document !== 'undefined') {
@@ -556,6 +627,13 @@ export function MapPanel(props: MapPanelProps) {
             layer?.destroy?.()
             return
           }
+          const geometry = layerGeometryOf(layer)
+          if (geometry) {
+            setLayerStates(previous => ({
+              ...previous,
+              [descriptor.id]: { ...(previous[descriptor.id] ?? { state: 'loading' }), geometry },
+            }))
+          }
           session.addLayer(layer)
           layer.visible = !hiddenRef.current.has(descriptor.id)
           layersRef.current.set(descriptor.id, { layer, sig })
@@ -570,13 +648,16 @@ export function MapPanel(props: MapPanelProps) {
           // 渲染回执：告知 Host 图层是否真的加载成功，geo_render 会等待该结果。
           void collectLayerReport(layer).then(report => {
             if (cancelled) return
-            setLayerStates(previous => ({
-              ...previous,
-              [descriptor.id]:
-                report.state === 'failed'
-                  ? { state: 'failed', message: report.error?.message ?? '图层加载失败' }
-                  : { state: 'loaded' },
-            }))
+            setLayerStates(previous => {
+              const current = previous[descriptor.id] ?? { state: 'loading' as const }
+              return {
+                ...previous,
+                [descriptor.id]:
+                  report.state === 'failed'
+                    ? { ...current, state: 'failed' as const, message: report.error?.message ?? '图层加载失败' }
+                    : { ...current, state: 'loaded' as const },
+              }
+            })
             reportRender({
               id: descriptor.id,
               state: report.state,
@@ -1206,6 +1287,11 @@ export function MapPanel(props: MapPanelProps) {
               title: state.state === 'failed' ? state.message ?? '图层加载失败' : '图层加载中',
             })
           : null,
+        createElement(
+          'span',
+          { className: 'dsh-geo-layer-icon', title: item.sourceType },
+          icon(layerGlyph(item, state?.geometry), 12),
+        ),
         renaming?.id === item.id
           ? createElement('input', {
               className: 'dsh-geo-rename',
@@ -1442,6 +1528,7 @@ export function MapPanel(props: MapPanelProps) {
                       'div',
                       { className: 'dsh-geo-group-head' },
                       createElement('span', { className: `dsh-geo-origin is-${group.origin.key}` }, group.origin.label),
+                      createElement('span', { className: 'dsh-geo-group-icon' }, icon(originGlyph(group.origin.key), 12)),
                       createElement('span', { className: 'dsh-geo-group-name', title: group.label }, group.label),
                       createElement('span', { className: 'dsh-geo-group-count' }, String(group.items.length)),
                       createElement(

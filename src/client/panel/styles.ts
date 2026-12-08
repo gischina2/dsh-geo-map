@@ -86,6 +86,7 @@ export const PANEL_CSS = `
 .dsh-geo-group{border:1px solid var(--geo-border);border-radius:8px;background:var(--geo-widget);overflow:hidden}
 .dsh-geo-group-head{display:flex;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid var(--geo-border)}
 .dsh-geo-origin{flex:none;font-size:10px;line-height:1;padding:3px 5px;border-radius:4px;background:var(--geo-active-bg);color:var(--geo-active-fg);white-space:nowrap}
+.dsh-geo-group-icon{flex:none;display:flex;align-items:center;color:var(--geo-desc)}
 .dsh-geo-group-name{flex:1;min-width:0;font-size:11px;color:var(--geo-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-geo-group-count{flex:none;font-size:10px;color:var(--geo-desc)}
 .dsh-geo-group-remove{flex:none;width:18px;height:18px;border:none;background:transparent;color:var(--geo-desc);cursor:pointer;font-size:14px;line-height:1;border-radius:4px;padding:0}
@@ -93,6 +94,7 @@ export const PANEL_CSS = `
 .dsh-geo-group-items{display:flex;flex-direction:column}
 .dsh-geo-layer-row{display:flex;align-items:center;gap:6px;min-height:28px;padding:5px 8px;border-bottom:1px solid var(--geo-border)}
 .dsh-geo-layer-list .dsh-geo-layer-row:last-child,.dsh-geo-group-items .dsh-geo-layer-row:last-child{border-bottom:none}
+.dsh-geo-layer-icon{flex:none;display:flex;align-items:center;color:var(--geo-desc)}
 .dsh-geo-layer-title{flex:1;min-width:0;font-size:11px;color:var(--geo-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-geo-state{flex:none;width:12px;height:12px;border-radius:50%;font-size:9px;line-height:12px;text-align:center;color:#fff}
 .dsh-geo-state.is-loading{background:var(--geo-primary-bg);animation:dsh-geo-pulse 1s ease-in-out infinite}
