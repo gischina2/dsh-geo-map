@@ -25,6 +25,9 @@
     "tianditu"
   ],
   "main": "index.js",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./dist/client.js",
