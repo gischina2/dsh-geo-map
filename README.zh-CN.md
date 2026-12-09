@@ -38,23 +38,29 @@
 - `dsh` >= 0.2.1-rc.2（开发环境 0.2.1-rc.5），Node.js >= 22。
 - 支持 **WebGL2** 的浏览器（ArcGIS SDK 的 2D / 3D 都依赖 WebGL2）。
 - 可选：`gdal-async`，用于 FileGDB 读取与 Shapefile 导出，安装方式见下文；未安装时其他格式不受影响。
-- 3D 文本标注需要 Esri 字体，安装脚本会下载到 `public/fonts/woff2`（约 19 MB，一次即可）；失败不影响安装，可执行 `npm run fetch:fonts` 补齐。2D 标注不受影响。
+- 3D 文本标注依赖 Esri 字体，npm 包已内置；从 Git 安装或开发环境由脚本下载到 `public/fonts/woff2`（约 19 MB，一次即可），失败不影响安装，可执行 `npm run fetch:fonts` 补齐。2D 标注不受影响。
 
 ## 安装
 
-从插件市场或按包名安装：
+插件已发布到 npm，推荐按包名安装（直接下载预构建产物，不触发本地构建）：
 
 ```sh
 dsh plugin add dsh-geo-map
 ```
 
-直接从 GitHub 安装：
+需要固定版本时：
+
+```sh
+dsh plugin add dsh-geo-map@0.3.6
+```
+
+也可以直接从 GitHub 安装：
 
 ```sh
 dsh plugin add https://github.com/gischina2/dsh-geo-map
 ```
 
-Git 地址安装会执行 `prepare`：构建宿主包、客户端包与 ArcGIS 离线资源，并下载 3D 字体，因此首次安装较慢；字体下载失败不影响安装成功。
+Git 地址安装会执行 `prepare`：构建宿主包、客户端包与 ArcGIS 离线资源，并下载 3D 字体，因此首次安装较慢；字体下载失败不影响安装成功。npm 包已包含这些产物。
 
 安装后重启 `dsh`，打开会话，点击右侧边栏按钮并选择地图面板。
 

@@ -38,23 +38,29 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - `dsh` >= 0.2.1-rc.2 (developed against 0.2.1-rc.5), Node.js >= 22.
 - A browser with **WebGL2** (both 2D and 3D views need it).
 - Optional: `gdal-async` for FileGDB reading and Shapefile export; everything else works without it.
-- 3D text labels need Esri fonts. The install script downloads them into `public/fonts/woff2` (about 19 MB, once); a failed download does not break installation and `npm run fetch:fonts` can retry. 2D labels are unaffected.
+- 3D text labels need Esri fonts. The npm package ships them; a git install or development checkout downloads them into `public/fonts/woff2` (about 19 MB, once); a failed download does not break installation and `npm run fetch:fonts` can retry. 2D labels are unaffected.
 
 ## Install
 
-From the plugin market or by package name:
+The plugin is published to npm. Installing by package name is recommended and downloads the prebuilt package without a local build:
 
 ```sh
 dsh plugin add dsh-geo-map
 ```
 
-Directly from GitHub:
+To pin a version:
+
+```sh
+dsh plugin add dsh-geo-map@0.3.6
+```
+
+Alternatively install directly from GitHub:
 
 ```sh
 dsh plugin add https://github.com/gischina2/dsh-geo-map
 ```
 
-Installing from a git URL runs `prepare`, which builds the host bundle, the client bundle and the vendored ArcGIS assets, and downloads the 3D fonts. The first install takes longer; a failed font download still succeeds.
+Installing from a git URL runs `prepare`, which builds the host bundle, the client bundle and the vendored ArcGIS assets, and downloads the 3D fonts. The first install takes longer; a failed font download still succeeds. The npm package already contains these artifacts.
 
 Restart `dsh`, open a session, click the right-sidebar button and pick the map panel.
 
