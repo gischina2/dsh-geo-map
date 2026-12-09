@@ -111,6 +111,20 @@ export interface GeoJsonOptions {
   sourceCrs?: string
 }
 
+/** 可选的符号样式：按几何类型选择点形状、线型或面填充图案。 */
+export type GeoSymbolSpec = {
+  /** 点符号形状 */
+  marker?: 'circle' | 'square' | 'triangle' | 'diamond' | 'cross'
+  /** 线符号样式 */
+  line?: 'solid' | 'dash' | 'dot' | 'dash-dot'
+  /** 面符号填充图案 */
+  fill?: 'solid' | 'diagonal' | 'cross' | 'horizontal'
+  /** 点符号大小（px） */
+  size?: number
+  /** 线符号宽度（px） */
+  width?: number
+}
+
 export type GeoRendererSpec =
   | {
       type: 'simple'
@@ -118,6 +132,7 @@ export type GeoRendererSpec =
       size?: number
       outlineColor?: string
       opacity?: number
+      symbol?: GeoSymbolSpec
     }
   | {
       type: 'unique-value'

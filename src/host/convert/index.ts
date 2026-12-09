@@ -73,7 +73,9 @@ async function extractGdb(zipPath: string, jobId: string): Promise<string> {
     throw geoError('CONVERT_FAILED', `gdb zip 解压失败: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  const gdbEntry = Object.keys(entries).find(name => /\.gdb\//i.test(name))
+  // Windows 自带压缩工具可能用反斜杠作为 zip 内路径分隔符。
+  const normalizeEntryName = (name: string) => name.replace(/\\/g, '/')
+  const gdbEntry = Object.keys(entries).map(normalizeEntryName).find(name => /\.gdb\//i.test(name))
   if (!gdbEntry) throw geoError('CONVERT_FAILED', 'zip 内未找到 .gdb 目录')
 
   const segments = gdbEntry.split('/')
@@ -86,7 +88,8 @@ async function extractGdb(zipPath: string, jobId: string): Promise<string> {
   const extractRoot = path.join(dir, 'gdb')
   await fs.mkdir(extractRoot, { recursive: true })
 
-  for (const [name, data] of Object.entries(entries)) {
+  for (const [rawName, data] of Object.entries(entries)) {
+    const name = normalizeEntryName(rawName)
     if (name.endsWith('/')) continue
     const target = safeJoin(extractRoot, name)
     await fs.mkdir(path.dirname(target), { recursive: true })

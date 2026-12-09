@@ -14,7 +14,7 @@ async function loadGdal(): Promise<any> {
     throw geoError(
       'GDAL_UNAVAILABLE',
       `导出 Shapefile 需要 gdal-async: ${error instanceof Error ? error.message : String(error)}`,
-      'npm install gdal-async（自带 GDAL 预编译包）',
+      '在 dsh profile 中安装 gdal-async（dsh plugin --profile <name> add gdal-async）',
     )
   }
 }

@@ -270,8 +270,8 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           sendJson(res, 200, { ok: true, ref: { kind: 'workspacePath', path: target } })
           return
         } catch (error) {
-          // Workspace not writable: fall back to the temp host asset below.
-          console.warn('[dsh-geo-map] 上传写入会话工作区失败，回退临时目录', error)
+          // 工作区不可写时，回退到插件配置旁的持久化上传目录。
+          console.warn('[dsh-geo-map] 上传写入会话工作区失败，回退插件持久化目录', error)
         }
 
         const sessionKey = (body.session ?? '_shared').replace(/[^\w-]/g, '_')

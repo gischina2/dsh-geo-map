@@ -1,6 +1,6 @@
 {
   "name": "dsh-geo-map",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "private": false,
   "type": "module",
   "description": "DeepSeek Harness geo visualization plugin: 13 spatial formats on ArcGIS Maps SDK for JavaScript 4.x, fully offline assets, Tianditu basemap, right sidebar map panel.",
@@ -70,26 +70,31 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.0"
+    "@deepseek-ai/cordis": ">=4.0.0",
+    "gdal-async": ">=3.12.0"
+  },
+  "peerDependenciesMeta": {
+    "gdal-async": {
+      "optional": true
+    }
   },
   "dependencies": {
     "fflate": "^0.8.2",
     "geotiff": "^2.1.3",
+    "pngjs": "^7.0.0",
     "proj4": "^2.15.0",
-    "sharp": "^0.33.5",
     "shpjs": "^6.1.0",
     "wellknown": "^0.5.0"
-  },
-  "optionalDependencies": {
-    "gdal-async": "^3.12.0"
   },
   "devDependencies": {
     "@arcgis/core": "^4.32.0",
     "@types/geojson": "^7946.0.14",
     "@types/node": "^22.10.0",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "esbuild": "^0.25.0",
+    "gdal-async": "^3.12.3",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "typescript": "^5.6.3",

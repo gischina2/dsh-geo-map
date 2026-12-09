@@ -1,22 +1,72 @@
 import type { ArcgisModule } from '../arcgis'
-import type { GeoRendererSpec } from '@shared/types'
+import type { GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-function symbolFor(arcgis: ArcgisModule, geometryType: string, color = '#2dd4bf', outline = '#0f172a'): any {
+/* 把面板的符号枚举映射到 ArcGIS 符号样式名称（取值需与 SDK 枚举一致） */
+function lineStyleOf(value?: GeoSymbolSpec['line']): string {
+  switch (value) {
+    case 'dash':
+      return 'dash'
+    case 'dot':
+      return 'dot'
+    case 'dash-dot':
+      return 'dash-dot'
+    default:
+      return 'solid'
+  }
+}
+
+function fillStyleOf(value?: GeoSymbolSpec['fill']): string {
+  switch (value) {
+    case 'diagonal':
+      return 'forward-diagonal'
+    case 'cross':
+      return 'cross'
+    case 'horizontal':
+      return 'horizontal'
+    default:
+      return 'solid'
+  }
+}
+
+function markerStyleOf(value?: GeoSymbolSpec['marker']): string {
+  switch (value) {
+    case 'square':
+    case 'triangle':
+    case 'diamond':
+    case 'cross':
+      return value
+    default:
+      return 'circle'
+  }
+}
+
+function symbolFor(
+  arcgis: ArcgisModule,
+  geometryType: string,
+  color = '#2dd4bf',
+  outline = '#0f172a',
+  symbol?: GeoSymbolSpec,
+): any {
   if (geometryType === 'polyline') {
-    return new arcgis.SimpleLineSymbol({ color, width: 2 })
+    return new arcgis.SimpleLineSymbol({
+      color,
+      width: symbol?.width ?? 2,
+      style: lineStyleOf(symbol?.line),
+    })
   }
   if (geometryType === 'polygon') {
     return new arcgis.SimpleFillSymbol({
+      style: fillStyleOf(symbol?.fill),
       color: [45, 212, 191, 0.25],
       outline: new arcgis.SimpleLineSymbol({ color, width: 1.5 }),
     })
   }
   return new arcgis.SimpleMarkerSymbol({
-    style: 'circle',
+    style: markerStyleOf(symbol?.marker),
     color,
-    size: 6,
+    size: symbol?.size ?? 6,
     outline: new arcgis.SimpleLineSymbol({ color: outline, width: 1 }),
   })
 }
@@ -41,7 +91,13 @@ export async function applyRenderer(arcgis: ArcgisModule, layer: any, spec?: Geo
 
   if (spec.type === 'simple') {
     layer.renderer = new arcgis.SimpleRenderer({
-      symbol: symbolFor(arcgis, geometryType, spec.color ?? '#2dd4bf', spec.outlineColor ?? '#0f172a'),
+      symbol: symbolFor(
+        arcgis,
+        geometryType,
+        spec.color ?? '#2dd4bf',
+        spec.outlineColor ?? '#0f172a',
+        spec.symbol,
+      ),
       ...(spec.opacity === undefined ? {} : { opacity: spec.opacity }),
     })
     return

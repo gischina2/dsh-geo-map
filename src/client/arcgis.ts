@@ -30,24 +30,16 @@ export interface ArcgisModule {
   ImageryLayer: any
   ImageryTileLayer: any
   SceneLayer: any
-  MediaLayer: any
-  GraphicsLayer: any
-  Graphic: any
   Extent: any
-  Point: any
   SimpleMarkerSymbol: any
   SimpleLineSymbol: any
   SimpleFillSymbol: any
   SimpleRenderer: any
   UniqueValueRenderer: any
   ClassBreaksRenderer: any
-  PopupTemplate: any
-  Legend: any
-  ScaleBar: any
   Zoom: any
   Home: any
   LayerList: any
-  BasemapToggle: any
   Expand: any
 }
 
@@ -62,7 +54,6 @@ export interface ArcgisRuntimeOptions {
 }
 
 const cache = new Map<string, Promise<ArcgisModule>>()
-let cssInstalled = false
 
 export function loadArcgis(vendorBase: string): Promise<ArcgisModule> {
   const normalized = vendorBase.replace(/\/+$/, '')
@@ -73,10 +64,6 @@ export function loadArcgis(vendorBase: string): Promise<ArcgisModule> {
   const promise = import(/* @vite-ignore */ url).then(mod => mod as unknown as ArcgisModule)
   cache.set(normalized, promise)
   return promise
-}
-
-export function resetArcgisCache(): void {
-  cache.clear()
 }
 
 let cssObserver: MutationObserver | null = null
@@ -104,7 +91,6 @@ export function ensureArcgisCss(assetsBase: string): void {
     document.head.appendChild(link)
   }
   applyHref(link)
-  cssInstalled = true
   if (!cssObserver) {
     const el = link
     cssObserver = new MutationObserver(() => applyHref(el))
@@ -120,7 +106,6 @@ export function removeArcgisCss(): void {
   cssObserver?.disconnect()
   cssObserver = null
   document.getElementById('dsh-geo-arcgis-theme')?.remove()
-  cssInstalled = false
 }
 
 /**

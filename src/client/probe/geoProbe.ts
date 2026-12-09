@@ -29,6 +29,11 @@ function isZip(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && ZIP_MAGIC.includes(bytes[0] ?? -1) && [3, 5, 7].includes(bytes[2] ?? -1)
 }
 
+/** Windows 自带压缩工具可能用反斜杠作为 zip 内路径分隔符，统一成斜杠再判断。 */
+function normalizeZipEntry(name: string): string {
+  return name.replace(/\\/g, '/')
+}
+
 function extOf(name: string): string {
   const clean = name.split('?')[0]?.split('#')[0] ?? name
   const dot = clean.lastIndexOf('.')
@@ -81,9 +86,12 @@ function detectBytes(bytes: Uint8Array): { sourceType: SourceType; zipEntries?: 
     try {
       const entries = Object.keys(
         unzipSync(bytes, {
-          filter: file => /\.(shp|dbf|prj|shx|cpg)$/i.test(file.name) || /\.gdb\//i.test(file.name),
+          filter: file => {
+            const name = normalizeZipEntry(file.name)
+            return /\.(shp|dbf|prj|shx|cpg)$/i.test(name) || /\.gdb\//i.test(name)
+          },
         }),
-      )
+      ).map(normalizeZipEntry)
       if (entries.some(name => /\.gdb\//i.test(name))) return { sourceType: 'filegdb', zipEntries: entries }
       if (entries.some(name => /\.shp$/i.test(name))) return { sourceType: 'shapefile', zipEntries: entries }
       return {

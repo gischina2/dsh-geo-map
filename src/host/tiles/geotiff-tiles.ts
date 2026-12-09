@@ -1,5 +1,5 @@
 import { fromFile } from 'geotiff'
-import sharp from 'sharp'
+import { PNG } from 'pngjs'
 import type { BBox } from '@shared/types'
 import { geoError } from '@shared/errors'
 
@@ -127,12 +127,15 @@ export async function openRasterJob(filePath: string, jobId: string, maxPixels: 
   }
 }
 
+/** Pure-JS PNG encoder (pngjs); keeps the plugin free of native build steps. */
+function encodePng(size: number, rgba: Buffer): Buffer {
+  const png = new PNG({ width: size, height: size })
+  rgba.copy(png.data)
+  return PNG.sync.write(png)
+}
+
 function transparentPng(size: number): Promise<Buffer> {
-  return sharp({
-    create: { width: size, height: size, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
-  })
-    .png()
-    .toBuffer()
+  return Promise.resolve(encodePng(size, Buffer.alloc(size * size * 4)))
 }
 
 export async function renderRasterTile(job: RasterJobInternal, level: number, col: number, row: number, size = 256): Promise<Buffer> {
@@ -202,19 +205,15 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
   let png: Buffer
 
   if (bands >= 3) {
-    const channels = bands >= 4 ? 4 : 3
-    let raw: Uint8Array
-    if (rasters instanceof Uint8Array && bands === channels) {
-      raw = rasters
-    } else {
-      raw = new Uint8Array(size * size * channels)
-      for (let index = 0; index < size * size; index += 1) {
-        for (let channel = 0; channel < channels; channel += 1) {
-          raw[index * channels + channel] = toUint8([Number(data[index * bands + channel])])[0] ?? 0
-        }
-      }
+    const rgba = Buffer.alloc(size * size * 4)
+    for (let index = 0; index < size * size; index += 1) {
+      const offset = index * bands
+      rgba[index * 4] = toUint8([Number(data[offset])])[0] ?? 0
+      rgba[index * 4 + 1] = toUint8([Number(data[offset + 1])])[0] ?? 0
+      rgba[index * 4 + 2] = toUint8([Number(data[offset + 2])])[0] ?? 0
+      rgba[index * 4 + 3] = bands >= 4 ? (toUint8([Number(data[offset + 3])])[0] ?? 255) : 255
     }
-    png = await sharp(Buffer.from(raw), { raw: { width: size, height: size, channels } }).png().toBuffer()
+    png = encodePng(size, rgba)
   } else {
     const gray = toUint8(data)
     const rgba = Buffer.alloc(size * size * 4)
@@ -225,7 +224,7 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
       rgba[index * 4 + 2] = value
       rgba[index * 4 + 3] = job.nodata !== undefined && Number(data[index]) === job.nodata ? 0 : 255
     }
-    png = await sharp(rgba, { raw: { width: size, height: size, channels: 4 } }).png().toBuffer()
+    png = encodePng(size, rgba)
   }
 
   if (job.cache.size > 512) {

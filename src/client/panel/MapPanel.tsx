@@ -1,6 +1,6 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { GeoError, GeoLayerDescriptor, GeoRef } from '@shared/types'
+import type { GeoError, GeoLayerDescriptor, GeoRef, GeoSymbolSpec } from '@shared/types'
 import type { CustomBasemap, HostConfig, RenderStatusRequest, WorkspaceEntry } from '@shared/protocol'
 import { toGeoError } from '@shared/errors'
 import { loadArcgis, configureArcgis, ensureArcgisCss, removeArcgisCss, type ArcgisModule } from '../arcgis'
@@ -41,6 +41,15 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** HTML5 拖拽事件的最小子集，避免在 createElement 场景里引入完整 React 事件类型。 */
+type DragEventLike = {
+  currentTarget: EventTarget & HTMLElement
+  clientY: number
+  dataTransfer: DataTransfer
+  preventDefault(): void
+  stopPropagation(): void
+}
+
 /* 工具条图标（16×16 轮廓图标，简洁线条） */
 const ICON_FILE = [
   'M8.6 2.5H5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V6.1L8.6 2.5Z',
@@ -74,6 +83,9 @@ const ICON_UPLOAD = [
 const ICON_FOLDER = [
   'M2.4 4.3a1 1 0 0 1 1-1h3.1l1.5 1.7h4.6a1 1 0 0 1 1 1v5.7a1 1 0 0 1-1 1H3.4a1 1 0 0 1-1-1V4.3Z',
 ]
+
+/* 拖拽手柄（三条竖线），仅绘制顺序视图可拖拽时显示 */
+const ICON_GRIP = ['M5 3v10', 'M8 3v10', 'M11 3v10']
 
 type LayerGeometry = 'point' | 'line' | 'polygon' | 'raster'
 
@@ -118,22 +130,14 @@ function layerGlyph(descriptor: GeoLayerDescriptor, geometry?: LayerGeometry): s
   }
 }
 
-function originGlyph(key: string): string[] {
-  switch (key) {
-    case 'chat':
-      return ['M3.2 3.6h9.6v6H7.2l-2.8 2.6V9.6H3.2Z']
-    case 'workspace':
-      return ICON_FOLDER
-    case 'upload':
-      return ICON_UPLOAD
-    case 'json':
-      return ICON_JSON
+/** 来源图标只区分本地资源与在线资源，不再标记具体添加入口。 */
+function sourceGlyph(descriptor: GeoLayerDescriptor): string[] {
+  switch (descriptor.ref.kind) {
     case 'url':
+    case 'hostAsset':
       return GLYPH_SERVICE
-    case 'converted':
-      return ['M13 8a5 5 0 1 1-1.6-3.7', 'M13.2 2.6v3.2H10']
     default:
-      return ['M8 2c3 0 5 .9 5 2s-2 2-5 2-5-.9-5-2 2-2 5-2Z', 'M3 4v8c0 1.1 2 2 5 2s5-.9 5-2V4']
+      return ICON_FOLDER
   }
 }
 
@@ -146,32 +150,28 @@ function layerGeometryOf(layer: any): LayerGeometry | undefined {
   return undefined
 }
 
-const ORIGIN_LABELS: Record<string, string> = {
-  upload: '上传',
-  workspace: '工作区',
-  chat: '对话',
-  url: '在线地址',
-  json: 'JSON',
-  converted: '转换结果',
+/** 数据源视图直接展示来源路径或地址，不暴露内部数据承载方式。 */
+function describeRef(descriptor: GeoLayerDescriptor): string {
+  const ref = descriptor.ref
+  switch (ref.kind) {
+    case 'workspacePath':
+      return ref.path
+    case 'attachment':
+      return ref.name ?? ref.attachmentId
+    case 'url':
+    case 'hostAsset':
+      return ref.url
+    case 'dataUri':
+      return ref.name ?? descriptor.title ?? descriptor.sourceType
+    default:
+      return ''
+  }
 }
 
-function inferOrigin(descriptor: GeoLayerDescriptor): { key: string; label: string } {
-  const known = descriptor.metadata?.origin
-  if (typeof known === 'string' && known) {
-    return { key: known, label: ORIGIN_LABELS[known] ?? known }
-  }
-  switch (descriptor.ref.kind) {
-    case 'attachment':
-      return { key: 'chat', label: ORIGIN_LABELS.chat! }
-    case 'workspacePath':
-      return { key: 'workspace', label: ORIGIN_LABELS.workspace! }
-    case 'url':
-      return { key: 'url', label: ORIGIN_LABELS.url! }
-    case 'dataUri':
-      return { key: 'chat', label: ORIGIN_LABELS.chat! }
-    default:
-      return { key: 'upload', label: ORIGIN_LABELS.upload! }
-  }
+/** 单行图层的悬停提示：名称、格式与具体来源。 */
+function layerTooltipOf(descriptor: GeoLayerDescriptor): string {
+  const name = descriptor.title ?? sourceNameOf(descriptor)
+  return [`${name}（${descriptor.sourceType}）`, describeRef(descriptor)].filter(Boolean).join('\n')
 }
 
 function sourceNameOf(descriptor: GeoLayerDescriptor): string {
@@ -202,19 +202,16 @@ function fingerprintOf(descriptor: GeoLayerDescriptor): string {
   if (ref.kind === 'url' || ref.kind === 'hostAsset') return `${ref.kind}:${ref.url}`
   if (ref.kind === 'workspacePath') return `path:${ref.path}`
   if (ref.kind === 'attachment') return `att:${ref.attachmentId}`
-  if (ref.kind === 'dataUri') return `uri:${ref.dataUri.slice(0, 80)}`
+  // 必须比较完整内容，避免不同文件仅因前缀相同而被误判为同一数据源。
+  if (ref.kind === 'dataUri') return `uri:${ref.dataUri}`
   return descriptor.id
 }
 
-function withSource(descriptor: GeoLayerDescriptor, originKey?: string): GeoLayerDescriptor {
-  const origin = originKey
-    ? { key: originKey, label: ORIGIN_LABELS[originKey] ?? originKey }
-    : inferOrigin(descriptor)
+function withSource(descriptor: GeoLayerDescriptor): GeoLayerDescriptor {
   const metadata = {
     sourceName: sourceNameOf(descriptor),
     sourceFingerprint: fingerprintOf(descriptor),
     ...(descriptor.metadata ?? {}),
-    origin: (descriptor.metadata?.origin as string) ?? origin.key,
   }
   return { ...descriptor, metadata }
 }
@@ -224,6 +221,108 @@ const EXPORTABLE = new Set(['geojson', 'csv', 'shapefile', 'filegdb'])
 
 /** Types whose color is driven by a simple renderer. */
 const STYLEABLE_COLOR = new Set(['geojson', 'csv', 'shapefile', 'filegdb', 'featureserver'])
+
+/* 常用符号备选：点选形状、线选线型、面选填充图案 */
+const SYMBOL_OPTIONS: Record<
+  'point' | 'line' | 'polygon',
+  { key: 'marker' | 'line' | 'fill'; options: Array<{ value: string; label: string }>; fallback: string }
+> = {
+  point: {
+    key: 'marker',
+    fallback: 'circle',
+    options: [
+      { value: 'circle', label: '圆点' },
+      { value: 'square', label: '方点' },
+      { value: 'triangle', label: '三角' },
+      { value: 'diamond', label: '菱形' },
+      { value: 'cross', label: '十字' },
+    ],
+  },
+  line: {
+    key: 'line',
+    fallback: 'solid',
+    options: [
+      { value: 'solid', label: '实线' },
+      { value: 'dash', label: '虚线' },
+      { value: 'dot', label: '点线' },
+      { value: 'dash-dot', label: '点划线' },
+    ],
+  },
+  polygon: {
+    key: 'fill',
+    fallback: 'solid',
+    options: [
+      { value: 'solid', label: '实心' },
+      { value: 'diagonal', label: '斜线' },
+      { value: 'cross', label: '网格' },
+      { value: 'horizontal', label: '横线' },
+    ],
+  },
+}
+
+/** 符号预览：下拉框内只显示形状本身，不显示文字。 */
+function symbolSwatch(geometry: 'point' | 'line' | 'polygon', value: string, color: string): any {
+  const svg = (...children: any[]) =>
+    createElement('svg', { viewBox: '0 0 16 16', width: 14, height: 14, 'aria-hidden': true }, ...children)
+  if (geometry === 'point') {
+    switch (value) {
+      case 'square':
+        return svg(createElement('rect', { x: 3.5, y: 3.5, width: 9, height: 9, fill: color }))
+      case 'triangle':
+        return svg(createElement('path', { d: 'M8 3 13 12.5H3Z', fill: color }))
+      case 'diamond':
+        return svg(createElement('path', { d: 'M8 2.5 13.5 8 8 13.5 2.5 8Z', fill: color }))
+      case 'cross':
+        return svg(createElement('path', { d: 'M6.5 3h3v3.5H13v3H9.5V13h-3V9.5H3v-3h3.5Z', fill: color }))
+      default:
+        return svg(createElement('circle', { cx: 8, cy: 8, r: 4.5, fill: color }))
+    }
+  }
+  if (geometry === 'line') {
+    const dasharray =
+      value === 'dash' ? '4 2.5' : value === 'dot' ? '1 2.5' : value === 'dash-dot' ? '4 2 1 2' : undefined
+    return svg(
+      createElement('path', {
+        d: 'M2 8h12',
+        fill: 'none',
+        stroke: color,
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        ...(dasharray ? { strokeDasharray: dasharray } : {}),
+      }),
+    )
+  }
+  const outline = createElement('rect', {
+    x: 2.5,
+    y: 2.5,
+    width: 11,
+    height: 11,
+    fill: 'none',
+    stroke: color,
+    strokeWidth: 1,
+  })
+  if (value === 'diagonal') {
+    return svg(outline, createElement('path', { d: 'M3 11 11 3M3 14 14 3M6 14 14 6', stroke: color, strokeWidth: 1 }))
+  }
+  if (value === 'cross') {
+    return svg(outline, createElement('path', { d: 'M8 2.5v11M2.5 8h11', stroke: color, strokeWidth: 1 }))
+  }
+  if (value === 'horizontal') {
+    return svg(outline, createElement('path', { d: 'M2.5 6h11M2.5 10h11', stroke: color, strokeWidth: 1 }))
+  }
+  return svg(
+    createElement('rect', {
+      x: 2.5,
+      y: 2.5,
+      width: 11,
+      height: 11,
+      fill: color,
+      fillOpacity: 0.45,
+      stroke: color,
+      strokeWidth: 1,
+    }),
+  )
+}
 
 type TimeoutResult<T> = { timedOut: true } | { timedOut: false; value?: T; error?: unknown }
 
@@ -316,6 +415,14 @@ export function MapPanel(props: MapPanelProps) {
   const [stylingId, setStylingId] = useState<string | null>(null)
   const [layerView, setLayerView] = useState<'drawing' | 'source'>('drawing')
   const [layerMenu, setLayerMenu] = useState<{ id: string; left: number; top: number } | null>(null)
+  // 符号下拉框：记录展开的图层与浮层位置（浮层为 portal，避免被面板滚动容器裁剪）。
+  const [symbolMenu, setSymbolMenu] = useState<{ id: string; left: number; top: number } | null>(null)
+  const symbolMenuRef = useRef<HTMLDivElement | null>(null)
+  // 数据源分组整组移除的二次确认：记录待移除的图层 id 与分组信息。
+  const [confirmRemove, setConfirmRemove] = useState<{ ids: string[]; label: string; count: number } | null>(null)
+  // 绘制顺序视图的拖拽排序：draggedId 为正在拖拽的图层，dragOverPos 为插入点（0..length，表示插到第 i 项之前）。
+  const [draggedId, setDraggedId] = useState<string | null>(null)
+  const [dragOverPos, setDragOverPos] = useState<number | null>(null)
   const layerMenuRef = useRef<HTMLDivElement | null>(null)
   const [reloadTokens, setReloadTokens] = useState<Record<string, number>>({})
   const [layerStates, setLayerStates] = useState<
@@ -345,6 +452,9 @@ export function MapPanel(props: MapPanelProps) {
   const layersRef = useRef<Map<string, { layer: any; sig: string }>>(new Map())
   const lastPendingRef = useRef(0)
   const descriptorsRef = useRef<GeoLayerDescriptor[]>([])
+  // 单调递增的添加序号：写入 descriptor.metadata.addedAt，供数据源视图按添加顺序排列，
+  // 与绘制顺序（descriptors 数组顺序）解耦——拖拽/置顶只改绘制顺序，不改添加顺序。
+  const addedOrderRef = useRef(0)
   const configRef = useRef<HostConfig | null>(null)
   const basemapIdRef = useRef('vec')
   const basemapItemsRef = useRef<BasemapItem[]>([])
@@ -366,20 +476,32 @@ export function MapPanel(props: MapPanelProps) {
   )
   basemapItemsRef.current = basemapItems
 
-  // 数据源分组：同一份数据（相同 ref 指纹）归为一组。
+  // 数据源分组：同一份数据（相同 ref 指纹）归为一组，组标题直接显示路径或地址。
   const layerGroups = useMemo(() => {
-    const map = new Map<
-      string,
-      { key: string; label: string; origin: { key: string; label: string }; items: GeoLayerDescriptor[] }
-    >()
+    const map = new Map<string, { key: string; label: string; source: string; items: GeoLayerDescriptor[] }>()
     for (const descriptor of descriptors) {
       const key = fingerprintOf(descriptor)
-      const origin = inferOrigin(descriptor)
-      const group = map.get(key) ?? { key, label: sourceNameOf(descriptor), origin, items: [] }
+      const group = map.get(key) ?? {
+        key,
+        label: sourceNameOf(descriptor),
+        source: describeRef(descriptor) || sourceNameOf(descriptor),
+        items: [],
+      }
       group.items.push(descriptor)
       map.set(key, group)
     }
-    return [...map.values()]
+    // 数据源视图按添加顺序排列：先添加的在前（底层在前），与绘制顺序视图（上层在前）相反。
+    // addedAt 缺失的旧数据排在末尾，保持相对稳定。
+    const orderOf = (descriptor: GeoLayerDescriptor) =>
+      typeof descriptor.metadata?.addedAt === 'number' ? (descriptor.metadata.addedAt as number) : Number.MAX_SAFE_INTEGER
+    const groups = [...map.values()]
+    for (const group of groups) {
+      group.items.sort((a, b) => orderOf(a) - orderOf(b))
+    }
+    // 组间同样按添加顺序（取组内最早添加图层的序号），使数据源视图整体与绘制顺序解耦：
+    // 拖拽/置顶只改绘制顺序，数据源视图始终保持稳定的添加顺序。
+    groups.sort((a, b) => Math.min(...a.items.map(orderOf)) - Math.min(...b.items.map(orderOf)))
+    return groups
   }, [descriptors])
 
   useEffect(() => {
@@ -410,6 +532,28 @@ export function MapPanel(props: MapPanelProps) {
       window.removeEventListener('resize', onScrollOrResize)
     }
   }, [layerMenu])
+
+  // 符号下拉框：点击外部、Esc、滚动或窗口缩放时关闭。
+  useEffect(() => {
+    if (!symbolMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!symbolMenuRef.current?.contains(event.target as Node)) setSymbolMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSymbolMenu(null)
+    }
+    const onScrollOrResize = () => setSymbolMenu(null)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [symbolMenu])
 
   // 右侧边栏按会话渲染，祖先节点上带有当前会话 id；工作区与图层都按它隔离。
   function currentSessionId(): string | undefined {
@@ -812,18 +956,29 @@ export function MapPanel(props: MapPanelProps) {
     setWorkspace(null)
   }
 
-  /** 追加图层并去重：同一数据源（相同指纹）只保留一份。 */
-  function appendDescriptors(incoming: GeoLayerDescriptor[], originKey?: string) {
+  /** 追加图层并去重：同一数据源（相同指纹）只保留一份；新图层写入添加序号 addedAt。 */
+  function appendDescriptors(incoming: GeoLayerDescriptor[]) {
     setDescriptors(previous => {
       const seen = new Set(previous.map(fingerprintOf))
       const next = [...previous]
+      let seq = addedOrderRef.current
+      // 恢复历史图层后继续递增，避免新图层与已有 addedAt 重号。
+      for (const item of previous) {
+        const value = item.metadata?.addedAt
+        if (typeof value === 'number') seq = Math.max(seq, value)
+      }
       for (const raw of incoming) {
-        const descriptor = withSource(raw, originKey)
+        const descriptor = withSource(raw)
         const fingerprint = fingerprintOf(descriptor)
         if (seen.has(fingerprint)) continue
         seen.add(fingerprint)
-        next.push(descriptor)
+        // 已持久化的 addedAt 直接保留（刷新恢复时保持原添加顺序），否则分配新序号。
+        const existingSeq = descriptor.metadata?.addedAt
+        const addedAt = typeof existingSeq === 'number' ? existingSeq : ++seq
+        seq = Math.max(seq, addedAt)
+        next.push({ ...descriptor, metadata: { ...(descriptor.metadata ?? {}), addedAt } })
       }
+      addedOrderRef.current = seq
       return next
     })
   }
@@ -898,33 +1053,70 @@ export function MapPanel(props: MapPanelProps) {
     setReloadTokens(previous => ({ ...previous, [id]: (previous[id] ?? 0) + 1 }))
   }
 
-  function updateLayerStyle(id: string, patch: { color?: string; opacity?: number }) {
+  function updateLayerStyle(id: string, patch: { color?: string; opacity?: number; symbol?: GeoSymbolSpec }) {
     setDescriptors(previous =>
       previous.map(descriptor => {
         if (descriptor.id !== id) return descriptor
         const next: GeoLayerDescriptor = { ...descriptor }
         if (patch.opacity !== undefined) next.opacity = patch.opacity
-        if (patch.color !== undefined) {
+        if (patch.color !== undefined || patch.symbol !== undefined) {
           const simple = descriptor.renderer?.type === 'simple' ? descriptor.renderer : null
-          next.renderer = { ...(simple ?? { type: 'simple' as const }), color: patch.color }
+          next.renderer = {
+            ...(simple ?? { type: 'simple' as const }),
+            ...(patch.color === undefined ? {} : { color: patch.color }),
+            ...(patch.symbol === undefined ? {} : { symbol: patch.symbol }),
+          }
         }
         return next
       }),
     )
   }
 
-  function moveLayer(id: string, position: 'top' | 'bottom') {
-    setDescriptors(previous => {
-      if (previous.length < 2) return previous
-      const index = previous.findIndex(item => item.id === id)
-      if (index < 0) return previous
-      const next = [...previous]
-      const [item] = next.splice(index, 1)
-      if (!item) return previous
-      if (position === 'top') next.push(item)
-      else next.unshift(item)
-      return next
-    })
+  // —— 绘制顺序视图拖拽排序 ——
+  function handleDragStart(event: DragEventLike, id: string) {
+    setDraggedId(id)
+    setDragOverPos(null)
+    event.dataTransfer.effectAllowed = 'move'
+    try {
+      event.dataTransfer.setData('text/plain', id)
+    } catch {
+      // 部分浏览器在跨域/严格场景下 setData 会抛错，draggedId 已记录来源，可忽略。
+    }
+  }
+
+  function handleDragOver(event: DragEventLike, index: number) {
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    const rect = event.currentTarget.getBoundingClientRect()
+    // 鼠标位于行上半 → 插入到该行之前；下半 → 插入到该行之后（即下一行之前）。
+    setDragOverPos(event.clientY < rect.top + rect.height / 2 ? index : index + 1)
+  }
+
+  function handleDrop(event: DragEventLike) {
+    event.preventDefault()
+    const id = draggedId
+    const pos = dragOverPos
+    setDraggedId(null)
+    setDragOverPos(null)
+    if (!id || pos === null) return
+    // descriptors 顺序为底层在前；绘制顺序视图展示的是其 reverse（上层在前）。
+    const order = [...descriptorsRef.current].reverse()
+    const from = order.findIndex(item => item.id === id)
+    if (from < 0) return
+    const moved = order[from]!
+    let to = pos
+    order.splice(from, 1)
+    // 先移除来源项，若原位置在目标之前，插入点需前移一位。
+    if (from < to) to -= 1
+    to = Math.max(0, Math.min(to, order.length))
+    order.splice(to, 0, moved)
+    // order 为上层在前，reverse 回底层在前的 descriptors 顺序，触发 reorderLayers 应用到地图。
+    setDescriptors([...order].reverse())
+  }
+
+  function handleDragEnd() {
+    setDraggedId(null)
+    setDragOverPos(null)
   }
 
   async function saveBasemapConfig(input: { key?: string; basemaps: CustomBasemap[] }) {
@@ -959,9 +1151,11 @@ export function MapPanel(props: MapPanelProps) {
         if (upload.ok && upload.ref) {
           ref = upload.ref
         } else if (
+          upload.error?.code === 'HOST_UNAVAILABLE' &&
           buffer.byteLength <= 2 * 1024 * 1024 &&
           /\.(geojson|json|csv|txt)$/i.test(file.name)
         ) {
+          // 仅演示模式没有 Host 时直接在浏览器读取小型文本文件；真实上传失败必须提示。
           ref = {
             kind: 'dataUri',
             dataUri: `data:${file.type || 'text/plain'};base64,${bytesToBase64(buffer)}`,
@@ -979,8 +1173,6 @@ export function MapPanel(props: MapPanelProps) {
           metadata: {
             ...(probe.descriptor.metadata ?? {}),
             sourceName: file.name,
-            sourceFingerprint: `file:${file.name}:${file.size}`,
-            origin: 'upload',
           },
         }
 
@@ -995,7 +1187,7 @@ export function MapPanel(props: MapPanelProps) {
           }
         }
 
-        appendDescriptors([descriptor], 'upload')
+        appendDescriptors([descriptor])
         if (probe.warnings.length > 0) setError(probe.warnings.join('；'))
       }
       setDialog('none')
@@ -1018,7 +1210,7 @@ export function MapPanel(props: MapPanelProps) {
     } else {
       descriptor.filegdb = { ...(descriptor.filegdb ?? {}), layerName: pickedLayer }
     }
-    appendDescriptors([descriptor], (descriptor.metadata?.origin as string) ?? 'upload')
+    appendDescriptors([descriptor])
     setLayerPick(null)
     setPickedLayer('')
     setDialog('none')
@@ -1046,7 +1238,6 @@ export function MapPanel(props: MapPanelProps) {
           ...(probe.descriptor.metadata ?? {}),
           sourceName,
           sourceFingerprint: `url:${url}`,
-          origin: 'url',
         },
       }
       if (probe.options && probe.options.layers.length > 1) {
@@ -1054,7 +1245,7 @@ export function MapPanel(props: MapPanelProps) {
         setPickedLayer(probe.options.layers[0]!)
         return
       }
-      appendDescriptors([descriptor], 'url')
+      appendDescriptors([descriptor])
       setDialog('none')
       setAddValue('')
       if (probe.warnings.length > 0) setError(probe.warnings.join('；'))
@@ -1070,7 +1261,7 @@ export function MapPanel(props: MapPanelProps) {
     try {
       const parsed = JSON.parse(addValue) as GeoLayerDescriptor
       if (!parsed.id || !parsed.sourceType || !parsed.ref) throw new Error('descriptor 需要 id / sourceType / ref')
-      appendDescriptors([parsed], 'json')
+      appendDescriptors([parsed])
       setDialog('none')
       setAddValue('')
     } catch (cause) {
@@ -1115,7 +1306,6 @@ export function MapPanel(props: MapPanelProps) {
           ...(probe.descriptor.metadata ?? {}),
           sourceName: entry.name,
           sourceFingerprint: `path:${entry.absolutePath}`,
-          origin: 'workspace',
         },
       }
       // FileGDB 可能包含多个要素图层，先让用户选择。
@@ -1127,7 +1317,7 @@ export function MapPanel(props: MapPanelProps) {
           return
         }
       }
-      appendDescriptors([descriptor], 'workspace')
+      appendDescriptors([descriptor])
       setDialog('none')
       setWorkspace(null)
       if ((probe.warnings?.length ?? 0) > 0) setError(probe.warnings!.join('；'))
@@ -1225,9 +1415,48 @@ export function MapPanel(props: MapPanelProps) {
     const simpleColor = !renderer || renderer.type === 'simple'
     const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
     const opacity = Math.round((item.opacity ?? 1) * 100)
+    // 符号选择：按已加载图层的几何类型给出点/线/面常用符号。
+    const geometry = layerStates[item.id]?.geometry
+    const symbolConfig = geometry === 'raster' || !geometry ? null : SYMBOL_OPTIONS[geometry]
+    const symbolEnabled = Boolean(symbolConfig) && STYLEABLE_COLOR.has(item.sourceType) && simpleColor
+    const currentSymbol =
+      (renderer?.type === 'simple' ? renderer.symbol?.[symbolConfig?.key ?? 'marker'] : undefined) ??
+      symbolConfig?.fallback
+    const openSymbolMenu = (event: { currentTarget: HTMLElement }) => {
+      if (!symbolConfig) return
+      if (symbolMenu?.id === item.id) {
+        setSymbolMenu(null)
+        return
+      }
+      const rect = event.currentTarget.getBoundingClientRect()
+      const width = symbolConfig.options.length * 28 + 10
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+      setSymbolMenu({ id: item.id, left, top: rect.bottom + 4 })
+    }
+    const symbolPicker =
+      symbolConfig && STYLEABLE_COLOR.has(item.sourceType)
+        ? [
+            createElement('span', { className: 'dsh-geo-style-label', key: 'label' }, '符号'),
+            createElement(
+              'button',
+              {
+                key: 'btn',
+                className: 'dsh-geo-symbol-btn',
+                disabled: !symbolEnabled,
+                title: !symbolEnabled
+                  ? '当前使用分类/分级渲染'
+                  : `当前符号：${symbolConfig.options.find(option => option.value === currentSymbol)?.label ?? ''}，点击更换`,
+                onClick: openSymbolMenu,
+              },
+              symbolSwatch(geometry as 'point' | 'line' | 'polygon', String(currentSymbol), color),
+              createElement('span', { className: 'dsh-geo-symbol-caret', 'aria-hidden': true }, '▾'),
+            ),
+          ]
+        : []
     return createElement(
       'div',
       { className: 'dsh-geo-style' },
+      ...symbolPicker,
       createElement('span', { className: 'dsh-geo-style-label' }, '颜色'),
       createElement('input', {
         type: 'color',
@@ -1255,16 +1484,6 @@ export function MapPanel(props: MapPanelProps) {
           updateLayerStyle(item.id, { opacity: Number(event.target.value) / 100 }),
       }),
       createElement('span', { className: 'dsh-geo-style-value' }, `${opacity}%`),
-      createElement(
-        'button',
-        { className: 'dsh-geo-mini', title: '绘制在最上层', onClick: () => moveLayer(item.id, 'top') },
-        '置顶',
-      ),
-      createElement(
-        'button',
-        { className: 'dsh-geo-mini', title: '绘制在最下层', onClick: () => moveLayer(item.id, 'bottom') },
-        '置底',
-      ),
     )
   }
 
@@ -1282,16 +1501,44 @@ export function MapPanel(props: MapPanelProps) {
     setLayerMenu({ id, left, top })
   }
 
-  const renderLayerRow = (item: GeoLayerDescriptor) => {
+  const renderLayerRow = (
+    item: GeoLayerDescriptor,
+    options?: { draggable?: boolean; index?: number },
+  ) => {
     const state = layerStates[item.id]
     const hidden = hiddenIds.has(item.id)
     const title = item.title ?? sourceNameOf(item)
+    const rowClasses = [
+      'dsh-geo-layer-item',
+      hidden ? 'is-hidden' : '',
+      options?.draggable && draggedId === item.id ? 'is-dragging' : '',
+      options?.draggable && dragOverPos === options.index ? 'is-drop-before' : '',
+      options?.draggable && dragOverPos === (options.index ?? -1) + 1 ? 'is-drop-after' : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    const dragProps = options?.draggable
+      ? {
+          draggable: true,
+          onDragStart: (event: DragEventLike) => handleDragStart(event, item.id),
+          onDragOver: (event: DragEventLike) => handleDragOver(event, options.index ?? 0),
+          onDrop: (event: DragEventLike) => handleDrop(event),
+          onDragEnd: handleDragEnd,
+        }
+      : {}
     return createElement(
       'div',
-      { className: `dsh-geo-layer-item${hidden ? ' is-hidden' : ''}`, key: item.id },
+      { ...dragProps, className: rowClasses, key: item.id, title: layerTooltipOf(item) },
       createElement(
         'div',
         { className: 'dsh-geo-layer-row' },
+        options?.draggable
+          ? createElement(
+              'span',
+              { className: 'dsh-geo-grip', title: '拖拽调整绘制顺序', 'aria-hidden': true },
+              icon(ICON_GRIP, 12),
+            )
+          : null,
         state && state.state !== 'loaded'
           ? createElement('span', {
               className: `dsh-geo-state is-${state.state}`,
@@ -1445,7 +1692,7 @@ export function MapPanel(props: MapPanelProps) {
             setExportMenuId(null)
             setStylingId(stylingId === item.id ? null : item.id)
           },
-          { title: '颜色、透明度与绘制顺序', active: stylingId === item.id },
+          { title: '颜色、透明度与符号', active: stylingId === item.id },
         ),
         entry(
           exportingId === item.id ? '导出中…' : '导出',
@@ -1473,6 +1720,52 @@ export function MapPanel(props: MapPanelProps) {
     )
   }
 
+  const renderSymbolMenu = () => {
+    if (!symbolMenu) return null
+    const item = descriptors.find(descriptor => descriptor.id === symbolMenu.id)
+    if (!item) return null
+    const geometry = layerStates[item.id]?.geometry
+    const config = geometry === 'raster' || !geometry ? null : SYMBOL_OPTIONS[geometry]
+    if (!config) return null
+    const renderer = item.renderer
+    const simpleColor = !renderer || renderer.type === 'simple'
+    const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
+    const current = (renderer?.type === 'simple' ? renderer.symbol?.[config.key] : undefined) ?? config.fallback
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-symbol-menu',
+          ref: symbolMenuRef,
+          style: { left: symbolMenu.left, top: symbolMenu.top },
+        },
+        ...config.options.map(option =>
+          createElement(
+            'button',
+            {
+              key: option.value,
+              className: `dsh-geo-symbol-option${current === option.value ? ' is-active' : ''}`,
+              title: option.label,
+              disabled: !simpleColor,
+              onClick: () => {
+                // 保留已有符号字段（如 size/width），只替换当前几何类型对应的键。
+                updateLayerStyle(item.id, {
+                  symbol: {
+                    ...(renderer?.type === 'simple' ? renderer.symbol : undefined),
+                    [config.key]: option.value,
+                  } as GeoSymbolSpec,
+                })
+                setSymbolMenu(null)
+              },
+            },
+            symbolSwatch(geometry as 'point' | 'line' | 'polygon', option.value, color),
+          ),
+        ),
+      ),
+      containerRef.current ?? document.body,
+    )
+  }
+
   const renderLayerPanel = () => {
     const drawingOrder = [...descriptors].reverse()
     return createElement(
@@ -1485,7 +1778,7 @@ export function MapPanel(props: MapPanelProps) {
           'button',
           {
             className: `dsh-geo-view-btn${layerView === 'drawing' ? ' is-active' : ''}`,
-            title: '按绘制顺序列出（上层在前）',
+            title: '按绘制顺序列出',
             'aria-pressed': layerView === 'drawing',
             onClick: () => setLayerView('drawing'),
           },
@@ -1525,40 +1818,105 @@ export function MapPanel(props: MapPanelProps) {
         descriptors.length === 0
           ? createElement('p', { className: 'dsh-geo-layer-empty' }, '暂无图层，可通过对话或工具条添加空间数据。')
           : layerView === 'drawing'
-            ? createElement('div', { className: 'dsh-geo-layer-list' }, drawingOrder.map(renderLayerRow))
+            ? createElement(
+                'div',
+                { className: 'dsh-geo-layer-list' },
+                [
+                  createElement(
+                    'p',
+                    { className: 'dsh-geo-layer-hint', key: 'hint' },
+                    '拖拽左侧手柄调整绘制顺序：上方图层覆盖下方。',
+                  ),
+                  ...drawingOrder.map((item, index) => renderLayerRow(item, { draggable: true, index })),
+                ],
+              )
             : createElement(
                 'div',
                 { className: 'dsh-geo-groups' },
-                layerGroups.map(group =>
+                [
                   createElement(
-                    'div',
-                    { className: 'dsh-geo-group', key: group.key },
+                    'p',
+                    { className: 'dsh-geo-layer-hint', key: 'hint' },
+                    '同一数据源归为一组，标题直接显示数据源路径；悬停可查看完整内容。',
+                  ),
+                  ...layerGroups.map(group =>
                     createElement(
                       'div',
-                      { className: 'dsh-geo-group-head' },
-                      createElement('span', { className: `dsh-geo-origin is-${group.origin.key}` }, group.origin.label),
-                      createElement('span', { className: 'dsh-geo-group-icon' }, icon(originGlyph(group.origin.key), 12)),
-                      createElement('span', { className: 'dsh-geo-group-name', title: group.label }, group.label),
-                      createElement('span', { className: 'dsh-geo-group-count' }, String(group.items.length)),
+                      { className: 'dsh-geo-group', key: group.key },
                       createElement(
-                        'button',
+                        'div',
                         {
-                          className: 'dsh-geo-group-remove',
-                          title: '移除该数据源的全部图层',
-                          onClick: () => removeDescriptorIds(group.items.map(item => item.id)),
+                          className: 'dsh-geo-group-head',
+                          title: group.source,
                         },
-                        '×',
+                        createElement(
+                          'span',
+                          { className: 'dsh-geo-group-icon' },
+                          icon(sourceGlyph(group.items[0]!), 12),
+                        ),
+                        createElement('span', { className: 'dsh-geo-group-name', title: group.source }, group.source),
+                        createElement('span', { className: 'dsh-geo-group-count' }, String(group.items.length)),
+                        createElement(
+                          'button',
+                          {
+                            className: 'dsh-geo-group-remove',
+                            title: '移除该数据源的全部图层',
+                            onClick: () =>
+                              setConfirmRemove({
+                                ids: group.items.map(item => item.id),
+                                label: group.label,
+                                count: group.items.length,
+                              }),
+                          },
+                          '×',
+                        ),
+                      ),
+                      createElement(
+                        'div',
+                        { className: 'dsh-geo-group-items' },
+                        group.items.map(item => renderLayerRow(item)),
                       ),
                     ),
-                    createElement('div', { className: 'dsh-geo-group-items' }, group.items.map(renderLayerRow)),
                   ),
-                ),
+                ],
               ),
       ),
     )
   }
 
   const renderDialog = () => {
+    // 数据源分组整组移除的二次确认：优先于其它对话框展示。
+    if (confirmRemove) {
+      return mask(
+        dialogHead('移除数据源'),
+        createElement(
+          'p',
+          { className: 'dsh-geo-hint' },
+          `确定移除数据源「${confirmRemove.label}」及其 ${confirmRemove.count} 个图层吗？此操作不可撤销。`,
+        ),
+        createElement(
+          'div',
+          { className: 'dsh-geo-row' },
+          createElement(
+            'button',
+            { className: 'dsh-geo-btn', onClick: () => setConfirmRemove(null) },
+            '取消',
+          ),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-btn dsh-geo-btn-danger',
+              onClick: () => {
+                removeDescriptorIds(confirmRemove.ids)
+                setConfirmRemove(null)
+              },
+            },
+            '移除',
+          ),
+        ),
+      )
+    }
+
     if (dialog === 'none') return null
 
     if (layerPick) {
@@ -1794,6 +2152,7 @@ export function MapPanel(props: MapPanelProps) {
     }),
     renderDialog(),
     renderLayerMenu(),
+    renderSymbolMenu(),
     layerPanelRef.current ? createPortal(renderLayerPanel(), layerPanelRef.current) : null,
   )
 }

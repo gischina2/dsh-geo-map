@@ -21,3 +21,12 @@ declare module 'shpjs' {
   const shp: (input: ArrayBuffer | Uint8Array) => Promise<any>
   export default shp
 }
+
+/**
+ * Optional native dependency, intentionally not installed with the plugin.
+ * Declared as `any` so typecheck does not require it on every machine.
+ */
+declare module 'gdal-async' {
+  const gdal: any
+  export default gdal
+}

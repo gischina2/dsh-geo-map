@@ -97,10 +97,6 @@ export interface UploadResponse {
   error?: GeoError
 }
 
-export interface ProbePathRequest {
-  path: string
-}
-
 export interface ProbePathResponse {
   ok: boolean
   fileName?: string
@@ -112,17 +108,6 @@ export interface ProbePathResponse {
   warnings?: string[]
   /** Full descriptor produced by geoProbe, ready to render. */
   descriptor?: GeoLayerDescriptor
-  error?: GeoError
-}
-
-export interface ConvertRequest {
-  descriptor: GeoLayerDescriptor
-}
-
-export interface ConvertResponse {
-  ok: boolean
-  descriptor?: GeoLayerDescriptor
-  warnings?: string[]
   error?: GeoError
 }
 
@@ -149,10 +134,6 @@ export interface RenderStatusRequest {
   wkid?: number
   error?: GeoError
   note?: string
-}
-
-export interface ExportRequest {
-  descriptor: GeoLayerDescriptor
 }
 
 /** GeoJSON written to the host temp dir and served through /dsh-geo/files/. */
@@ -198,21 +179,4 @@ export interface WorkspaceListingResponse {
   entries?: WorkspaceEntry[]
   truncated?: boolean
   error?: GeoError
-}
-
-export interface RasterJob {
-  id: string
-  cogPath: string
-  extent: BBox
-  minZoom: number
-  maxZoom: number
-  width: number
-  height: number
-  bands: number
-  nodata?: number
-  createdAt: number
-}
-
-export interface TileRouterContext {
-  jobs: Map<string, RasterJob>
 }

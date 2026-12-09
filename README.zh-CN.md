@@ -2,31 +2,29 @@
 
 [English](README.md) | **简体中文**
 
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的空间数据可视化插件。它在右侧边栏增加地图面板，基于 ArcGIS Maps SDK for JavaScript 4.x 渲染 **13 类空间数据**，SDK 资源完全离线，并内置开箱可用的天地图底图。
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的空间数据可视化插件。它在右侧边栏提供基于 ArcGIS Maps SDK for JavaScript 4.x 的地图面板，支持 **13 类空间数据**，SDK 资源完全离线，内置天地图底图。
 
-## 功能特性
+## 功能
 
-- **13 类格式与服务**：GeoJSON、Shapefile、FileGDB、CSV（经纬度）、GeoTIFF、XYZ、WMS、WMTS、3D Tiles、MapServer、FeatureServer、ImageServer、SceneServer。
-- **四种数据入口**：上传文件、工作区选择、远程 URL、粘贴 JSON。
-- **图层管理**：按数据源分组，支持去重、显隐、透明度、颜色、绘制顺序、重命名、重新加载、定位与移除。
-- **要素属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）。
-- **导出**：内置 GeoJSON 与 CSV 导出；安装可选原生依赖 `gdal-async` 后支持 Shapefile 与 FileGDB 导出。
-- **会话隔离**：每个对话维护独立图层列表，刷新页面后自动恢复。
-- **离线优先**：ArcGIS SDK、资源与字体全部由插件自身提供，只有数据源与底图需要联网。
-- **底图**：内置天地图矢量/影像两个不可移除底图，tk 可替换；支持自定义 WMTS / XYZ / TMS / ArcGIS MapServer 缓存切片底图。
-- **智能体工具（无界面）**：`geo_probe` 将文件路径、附件或 URL 解析为图层描述；`geo_render` 将描述推送到面板并等待渲染回执。
-- **渲染回执**：宿主回传图层是否真正加载成功，以及要素数、范围和 WKID。
+- **13 类数据**：GeoJSON、Shapefile、FileGDB、CSV、GeoTIFF、XYZ、WMS、WMTS、3D Tiles、MapServer、FeatureServer、ImageServer、SceneServer。
+- **四种入口**：添加文件（上传 / 拖拽）、从工作区选择、远程 URL、粘贴 JSON。
+- **图层管理**：同一数据源分组；绘制顺序视图可拖拽排序，数据源视图按添加顺序显示；支持去重、显隐、透明度、颜色、点/线/面符号、重命名、刷新、定位、移除；悬停查看完整来源。
+- **属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）。
+- **导出**：矢量图层可导出 GeoJSON；安装可选依赖 `gdal-async` 后支持 Shapefile（`.zip`）。
+- **会话隔离与离线**：图层列表按会话保存并在刷新后恢复；ArcGIS SDK、资源与字体均由插件自身提供。
+- **底图**：内置天地图矢量 / 影像两个不可移除底图，tk 可替换；支持自定义 WMTS / XYZ / TMS / ArcGIS MapServer 缓存底图。
+- **智能体工具**：`geo_probe` 识别数据并返回描述，`geo_render` 推送到面板并等待渲染回执（状态、要素数、范围、WKID）。
 
 ## 支持的数据
 
-| 类型 | 常见输入 | 说明 |
+| 类型 | 输入 | 说明 |
 | --- | --- | --- |
 | GeoJSON | `.geojson`、`.json` | 矢量图层，支持属性弹窗 |
-| Shapefile | `.zip`、`.shp` | 压缩包或单个 shp |
-| File Geodatabase | `.gdb` | 需要可选依赖 `gdal-async`；支持多图层选择 |
-| CSV | `.csv` | 由经度 / 纬度列生成点数据 |
-| GeoTIFF | `.tif`、`.tiff` | 宿主切片，可加载大栅格 |
-| XYZ 切片 | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
+| Shapefile | `.zip` | 需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；单个 `.shp` 不支持 |
+| File Geodatabase | `.gdb` 目录或 `.zip` | 需要 `gdal-async`；上传需打包成 zip，工作区可直接选目录；支持多图层选择 |
+| CSV | `.csv`、`.txt` | 由经纬度列或 WKT 列生成 |
+| GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片，可加载大栅格 |
+| XYZ | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
 | WMS | 服务地址 | 通过 getCapabilities 选择图层 |
 | WMTS | 服务地址或 `{level}/{col}/{row}` 模板 | 支持 Layer / Style / TileMatrixSet / Format |
 | 3D Tiles | `tileset.json` 地址 | 需要 WebGL2 |
@@ -37,12 +35,10 @@
 
 ## 环境要求
 
-- `dsh` >= 0.2.1-rc.2（开发环境为 0.2.1-rc.5）
-- Node.js >= 22
-- 支持 **WebGL2** 的浏览器（ArcGIS Maps SDK 的 2D / 3D 视图都要求 WebGL2）
-- 可选：原生依赖 `gdal-async`，用于 FileGDB 读取与 Shapefile / FileGDB **导出**。它是可选依赖，安装失败不会影响插件整体运行——其他格式仍可用，只有相关操作会返回明确错误。
-
-完全离线的 **3D 文本标注** 需要 Esri SDK 字体，而 `@arcgis/core` 包不包含这些字体。安装脚本会把它们下载到 `public/fonts/woff2`（约 19 MB，只需一次）；下载失败不会导致安装失败，3D 标注会降级，重新执行 `npm run fetch:fonts` 即可补齐。2D 标注不受影响。
+- `dsh` >= 0.2.1-rc.2（开发环境 0.2.1-rc.5），Node.js >= 22。
+- 支持 **WebGL2** 的浏览器（ArcGIS SDK 的 2D / 3D 都依赖 WebGL2）。
+- 可选：`gdal-async`，用于 FileGDB 读取与 Shapefile 导出，安装方式见下文；未安装时其他格式不受影响。
+- 3D 文本标注需要 Esri 字体，安装脚本会下载到 `public/fonts/woff2`（约 19 MB，一次即可）；失败不影响安装，可执行 `npm run fetch:fonts` 补齐。2D 标注不受影响。
 
 ## 安装
 
@@ -58,141 +54,167 @@ dsh plugin add dsh-geo-map
 dsh plugin add https://github.com/gischina2/dsh-geo-map
 ```
 
-从 Git 地址安装会执行 `prepare`：构建宿主包、客户端包与 ArcGIS SDK 离线包，复制离线资源，并下载 3D 标注字体（约 19 MB，只需一次）。因此首次安装比发布包慢；字体下载失败不影响安装成功。
+Git 地址安装会执行 `prepare`：构建宿主包、客户端包与 ArcGIS 离线资源，并下载 3D 字体，因此首次安装较慢；字体下载失败不影响安装成功。
 
-安装完成后重启 `dsh`，打开会话，点击右侧边栏按钮并选择地图面板。
+安装后重启 `dsh`，打开会话，点击右侧边栏按钮并选择地图面板。
+
+### 可选：安装 gdal-async（复用预编译二进制）
+
+`gdal-async` 是可选 peer 依赖，不随插件安装。**优先复用预编译二进制，不要在本机源码编译**；无法访问 GitHub Releases 或缺少 Python / C++ 工具链时，直接把匹配 ABI 的 `gdal.node` 复制进 profile。
+
+1. 在 profile 中登记依赖（构建脚本被 pnpm 拦截属预期）：
+
+```sh
+dsh plugin --profile <name> add gdal-async
+```
+
+2. 放行安装脚本，编辑 `<DSH_HOME>/profiles/<name>/pnpm-workspace.yaml`：
+
+```yaml
+allowBuilds:
+  koffi: false
+  gdal-async: true
+```
+
+> pnpm 12 不再读取 `package.json` 中的 `pnpm` 字段，`allowBuilds` 必须写在 `pnpm-workspace.yaml`。
+
+3. 确认 ABI 目录：`process.versions.modules` 即 ABI 号，目录为 `node-v<ABI>-<platform>-<arch>`：
+
+```sh
+node -p "process.versions.modules"
+# 例如 137 → node-v137-win32-x64
+```
+
+4. 复制预编译二进制到 profile（Windows PowerShell）：
+
+```powershell
+$abi = node -p "process.versions.modules"
+$dst = "$env:DSH_HOME\profiles\<name>\node_modules\gdal-async\lib\binding\node-v$abi-win32-x64"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item "D:\path\to\gdal.node" "$dst\gdal.node" -Force
+```
+
+源文件可取自另一台已装好 `gdal-async` 的机器，或官方 Releases 的 `node-v<ABI>-win32-x64.tar.gz` 解压结果；版本需与 profile 中的 `gdal-async` 一致（例如 3.12.3）。
+
+5. 再次安装，node-pre-gyp 会识别到二进制已存在：
+
+```sh
+dsh plugin --profile <name> install
+# ... gdal.node already installed
+```
+
+6. 验证并重启 `dsh`：
+
+```sh
+cd <DSH_HOME>/profiles/<name>
+node -e "const g=require('gdal-async');console.log(g.version,g.drivers.count())"
+# 3.12.3 139
+```
+
+Linux / macOS 将目录替换为 `node-v<ABI>-linux-x64`、`node-v<ABI>-darwin-arm64`，步骤相同。不要复制 ABI 或平台不匹配的二进制。
+
+## 服务器 / 局域网部署
+
+插件不依赖 `localhost`：面板请求、离线资源、天地图代理与导出下载都使用相对路径。
+
+1. 绑定**具体网卡地址**启动（dsh 拒绝 `0.0.0.0` 这类通配地址）：
+
+```sh
+dsh --profile geo --host 192.168.0.99 --port 5181
+```
+
+2. 在服务器防火墙放行该端口（Windows 用 `New-NetFirewallRule`，Linux 用 `firewall-cmd` / `ufw`）。
+3. 客户端打开启动日志中的地址：`http://192.168.0.99:5181/?token=...`。同一 token 可多客户端使用；不要暴露到不可信网络。
+
+注意事项：
+
+- 每台客户端都需要支持 WebGL2 的浏览器与显卡驱动。
+- 数据 URL 由客户端浏览器直接访问；仅服务器可达的数据源请先上传，或让 `geo_probe` 通过 `path` / `attachmentId` 由宿主读取。
+- 天地图切片由服务器代理，服务器需能访问 `tianditu.gov.cn`。
+- `/dsh-geo/tianditu/*`、`/dsh-geo/tiles/*` 为兼容 ArcGIS 切片加载器不校验会话，其余 `/dsh-geo/api/*` 需要会话；请仅在可信局域网使用，或在前置反向代理上加认证。
+- 多用户共享时图层列表按会话隔离，底图配置与 tk 全服务器共享。
 
 ## 使用
 
-1. 在右侧边栏打开地图面板。
-2. 通过底部工具条上传文件、浏览工作区、添加 URL 或粘贴 JSON。
-3. 通过地图右上角的 **图层管理** 按钮（堆叠图层图标）管理图层：每行支持定位、重新加载、导出、样式、显隐与移除。
-4. 点击要素打开属性弹窗。
+### 加载数据
+
+- **添加文件**：支持 GeoJSON、Shapefile zip、CSV、GeoTIFF、FileGDB zip；按内容识别格式。Shapefile 必须打包，单个 `.shp` 不支持；FileGDB 必须打包上传（浏览器不能选文件夹）。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
+- **从工作区选择**：支持 `.geojson`、`.json`、`.zip`、`.csv`、`.txt`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
+- **远程 URL**：按扩展名、切片模板或服务元数据识别；WMS / WMTS 会读取图层列表。
+- **粘贴 JSON**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
+
+### 图层管理
+
+地图右上角的图层管理按钮提供两种视图：
+
+- **绘制顺序**：拖拽左侧手柄排序，上方图层覆盖下方。
+- **数据源**：按添加顺序（底层在前），同源分组，直接显示路径或地址，不受排序影响。
+
+行内操作：显隐、定位、刷新、样式（颜色、透明度、点/线/面符号）、导出、移除；双击名称重命名；分组 `×` 整组移除需二次确认。
+
+### 导出
+
+图层行「···」菜单 →「导出」：
+
+- **GeoJSON**：GeoJSON、CSV、Shapefile 可直接导出；FileGDB 仍需 `gdal-async` 读取。
+- **Shapefile (.zip)**：需要 `gdal-async`，缺失时返回 `GDAL_UNAVAILABLE`。
+
+导出由宿主读取原始数据源，因此 URL 添加的 GeoJSON / CSV 也能导出（要求宿主可访问）；WMS、WMTS、XYZ、MapServer、FeatureServer、ImageServer、SceneServer、3D Tiles、GeoTIFF 会置灰不可导出。
 
 ### 底图
 
-点击工具条中的 **底图** 打开底图配置弹窗：
+点击工具条 **底图**：
 
-- **天地图 tk**：内置 tk 开箱可用，粘贴新 tk 即可替换。tk 保存在宿主，由宿主代理注入切片请求，浏览器不会拿到明文。
-- **自定义底图**：选择 WMTS、XYZ、TMS 或 ArcGIS MapServer 缓存切片，填写服务地址并加入列表。保存后底图切换器立即出现，移除后立即消失。
-- **固定项**：天地图矢量 / 影像两个底图不可移除。
-- **地址规则**：
-  - WMTS：服务地址 + Layer，或直接填写包含 `{level}/{col}/{row}` 的模板地址。
-  - XYZ：切片根地址（插件自动拼接 `{level}/{col}/{row}`），或 `{z}/{x}/{y}` 模板。
-  - TMS：切片根地址，行号自动翻转。
-  - MapServer：缓存 MapServer 根地址，插件自动拼接 `/tile/{level}/{row}/{col}`。
+- **天地图 tk**：内置可用，粘贴新 tk 即可替换；tk 保存在宿主，代理注入，浏览器不接触明文。
+- **自定义底图**：WMTS、XYZ、TMS 或缓存 ArcGIS MapServer，填写地址加入列表，保存后立即生效。
+- **固定项**：天地图矢量 / 影像不可移除。
+- **地址规则**：WMTS 填服务地址 + Layer 或含 `{level}/{col}/{row}` 的模板；XYZ 填切片根地址或 `{z}/{x}/{y}` 模板；TMS 填切片根地址（行号自动翻转）；MapServer 填缓存服务根地址。
 
 ### 智能体工具
 
-这两个工具内置在宿主中，**没有界面**，只在问答对话中由智能体调用，不需要在面板里点击任何按钮。
-
-| 工具 | 用途 |
+| 工具 | 说明 |
 | --- | --- |
-| `geo_probe` | 识别文件路径、对话附件或 URL，返回 `GeoLayerDescriptor`。相对路径按会话工作区解析，越界会被拒绝。 |
-| `geo_render` | 把描述推送到侧边栏地图渲染，并等待渲染回执（状态、要素数、范围、WKID）。 |
+| `geo_probe` | 将文件路径、对话附件或 URL 解析为 `GeoLayerDescriptor`；相对路径按会话工作区解析，越界拒绝。 |
+| `geo_render` | 将描述入队并渲染，地图面板未打开时自动打开；最多等待 12 秒返回回执（状态、要素数、范围、WKID），无面板连接时返回 `pending`，下次打开面板自动消费。 |
 
-## 交互方式
-
-部分功能需要在地图面板中手动操作，另一部分会在问答对话过程中由智能体自动完成。
-
-### 手动交互（面板 UI）
-
-- 从右侧边栏打开地图面板。
-- 通过工具条加载数据：上传 / 拖拽、工作区选择、远程 URL、粘贴 JSON。
-  - **粘贴 JSON** 用于直接加载一个 `GeoLayerDescriptor`（需包含 `id`、`sourceType`、`ref`）。适合把对话中 `geo_probe` 输出的描述复制过来加载，或手写服务描述；日常加载数据不需要它。
-- 管理图层：按绘制顺序或按数据源切换视图，行内显隐；通过行尾「···」菜单刷新、定位、样式、导出、移除；双击名称重命名。
-- 将图层导出为 GeoJSON、CSV、Shapefile 或 FileGDB。
-- 点击要素查看属性弹窗。
-- 配置底图：替换天地图 tk、增删自定义底图、切换当前底图。
-
-### 对话中自动交互
-
-- 智能体调用 `geo_probe`，把文件路径、对话附件或 URL 解析为图层描述。此步骤只做识别，不会改变地图。
-- 智能体调用 `geo_render`，描述会按会话入队；如果地图面板未打开，插件会自动打开面板。面板渲染图层并回传回执，`geo_render` 最多等待 12 秒，返回 `state`、要素数、范围与 WKID。若当前没有面板连接则返回 `pending`，待面板下次打开时自动消费并渲染。
-- 相同数据源会自动识别并跳过，避免重复添加。
-- 图层列表按会话持久化，刷新页面后自动恢复。
-- 底图配置保存后立即生效，无需额外操作。
+两个工具都没有界面，只在对话中由智能体调用；相同数据源会自动跳过。
 
 ## 配置
 
-配置写入 `~/.dsh/dsh-geo-map/config.json`（可用环境变量 `DSH_GEO_CONFIG` 覆盖）。通常通过 **底图** 弹窗管理，也可以手工编辑：
+配置写入 `~/.dsh/dsh-geo-map/config.json`，可用 `DSH_GEO_CONFIG` 覆盖；通常通过 **底图** 弹窗管理。
 
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `tianditu.key` | 内置 tk | 天地图 tk，仅宿主可见，不会下发明文 |
-| `tianditu.enabled` | `true` | 设为 `false` 关闭两个内置底图 |
-| `tianditu.defaultLayer` | `vec` | `vec`、`img` 或 `ter` |
-| `tianditu.withAnnotation` | `true` | 叠加注记图层 |
-| `tianditu.protocol` | `https` | 纯内网可改为 `http` |
-| `tianditu.proxy` | `true` | 宿主代理切片并注入 tk |
-| `tianditu.referer` | — | tk 白名单校验时可选的 Referer |
-| `offline.allowOnlineBasemap` | `true` | 内网离线环境可设为 `false` |
-| `offline.fallbackBasemap` | `none` | `none` 或本地 `grid` |
-| `basemaps` | `[]` | 自定义底图，最多 30 条 |
-| `limits.maxUploadBytes` | 512 MB | 上传 / 转换大小上限 |
-| `limits.maxFeatures` | 200000 | 矢量要素数上限 |
-| `limits.maxRasterPixels` | 500000000 | 栅格像素上限 |
-| `limits.conversionTimeoutMs` | 300000 | 转换超时 |
+- `tianditu.*`：`key`（内置）、`enabled`（`true`）、`defaultLayer`（`vec` / `img` / `ter`）、`withAnnotation`（`true`）、`protocol`（`https`）、`proxy`（`true`）、`referer`（可选）。
+- `offline.*`：`allowOnlineBasemap`（`true`）、`fallbackBasemap`（`none` 或 `grid`）。
+- `basemaps`：自定义底图数组，最多 30 条。
+- `limits.*`：`maxUploadBytes`（512 MB）、`maxFeatures`（200000）、`maxRasterPixels`（500000000）、`conversionTimeoutMs`（300000）。
 
-删除该文件后，下次启动会恢复默认配置。
-
-## 离线行为
-
-- ArcGIS SDK、资源、字体以及插件包全部由插件 / dsh 宿主提供，不会从 `js.arcgis.com` 加载。
-- 只有数据地址与当前底图服务需要联网。当 `offline.allowOnlineBasemap: false` 且没有自定义底图时，地图回退到本地网格（`fallbackBasemap: none` 时为空画布）。
-- `npm run verify:offline` 会静态检查构建产物中是否残留 ArcGIS CDN 硬引用。
-
-## 安全说明
-
-- 天地图 tk 保存在宿主配置中；代理模式下浏览器只看到 `/dsh-geo/tianditu/...` 地址。
-- 地图 API 需要 dsh 会话；只有静态资源、字体、vendor 包、切片端点与显式开放给地图的文件是公开的。
-- 工作区路径会按会话工作区解析校验，越界路径直接拒绝。
-- 自定义底图输入会做清洗：仅允许 `http(s)` 地址、四种类型，且最多 30 条。
+删除配置文件后，下次启动恢复默认。
 
 ## 常见问题
 
-**底图空白。** 宿主代理天地图切片，请确认 dsh 宿主可以访问 `tianditu.gov.cn`（HTTPS），且 tk 有效、未超配额。上游 403 会以 502 形式出现在地图中。
-
-**提示“当前浏览器不支持 WebGL2”。** ArcGIS SDK 的 2D / 3D 都需要 WebGL2，请开启硬件加速或使用新版 Chromium / Edge / Firefox。
-
-**FileGDB 加载失败。** `gdal-async` 是可选原生依赖；平台或 Node 版本没有预编译包时，需要按匹配的工具链手动安装：`npm install gdal-async`。
-
-**3D 标注缺失。** 执行 `npm run fetch:fonts` 下载 Esri 标注字体到 `public/fonts/woff2`，然后重启 `dsh`。
-
-**图层被判定为工作区外。** 请使用工作区选择器或上传文件；会话工作区之外的绝对路径会被主动拦截。
-
-**大文件上传失败。** 宿主内存充足时可调大 `limits.maxUploadBytes`，或改用服务 URL 加载。
+- **底图空白**：确认宿主可访问 `tianditu.gov.cn`，tk 有效且未超配额。
+- **提示不支持 WebGL2**：开启硬件加速或更换新版 Chromium / Edge / Firefox。
+- **FileGDB 加载失败**：按“可选：安装 gdal-async”复制预编译二进制并重启。
+- **3D 标注缺失**：执行 `npm run fetch:fonts` 后重启。
+- **远程 URL 403 / CORS**：矢量数据由浏览器直接请求，请改用支持 CORS 的地址，或先下载到工作区再加载。
+- **GeoJSON 只显示部分要素**：同一文件的点、线、面混合时，ArcGIS GeoJSONLayer 只渲染第一个几何类型（回执的要素数与范围也只统计该类型）。请按几何类型拆分后分别加载；Shapefile 导出同样要求单一几何类型。
 
 ## 开发
 
 ```sh
 npm install
 npm run typecheck
-npm run build        # 宿主 + ArcGIS SDK 离线包 + 客户端
+npm run build        # 宿主 + ArcGIS 离线包 + 客户端
 npm run verify:offline
 npm test             # 宿主冒烟测试：路由、回执、导出、上传、引用
-npm run dev          # 独立演示页，127.0.0.1:5173
+npm run dev          # 独立演示页 127.0.0.1:5173
 ```
 
-构建产物（`lib/`、`dist/`、`dist-demo/`、`public/vendor/`、`public/assets/`、`public/fonts/`）为生成文件，已被 git 忽略；`npm run prepare` 会在安装时生成。
+`lib/`、`dist/`、`dist-demo/`、`public/vendor/`、`public/assets/`、`public/fonts/` 为生成目录，已被 git 忽略。
 
-### 目录结构
+## 市场
 
-```text
-src/
-  client/            浏览器端：面板 UI、地图会话、ArcGIS 图层构建
-  host/              dsh 宿主：路由、配置、转换、切片、安全、存储
-  shared/            两端共享的协议、类型与错误码
-  demo/              独立 Vite 演示页
-scripts/             构建、资源复制、字体下载与离线校验
-test/                宿主冒烟测试（路由、回执、导出、上传、引用）
-marketplace/         待提交的市场条目
-public/              生成的离线 SDK 资源、字体与 vendor 包
-```
-
-## 市场收录
-
-插件自带必需的 `dsh.bundle` 清单（`cordis.patch.yml`）。用于 [dsh-market](https://github.com/dsh-market/dsh-market) 索引的待提交条目位于 [marketplace/gischina2__dsh-geo-map.yml](marketplace/gischina2__dsh-geo-map.yml)，在该仓库 `data/plugins/` 目录下提交 PR 即可。同一个索引同时驱动社区插件市场。
+`cordis.patch.yml` 为必需的 bundle 清单；市场条目见 [marketplace/gischina2__dsh-geo-map.yml](marketplace/gischina2__dsh-geo-map.yml)。
 
 ## 许可证
 

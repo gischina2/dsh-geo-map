@@ -106,7 +106,10 @@ export function BasemapDialog(props: BasemapDialogProps) {
       ),
       createElement(
         'div',
-        { className: 'dsh-geo-bm-box' },
+        { className: 'dsh-geo-dialog-body' },
+        createElement(
+          'div',
+          { className: 'dsh-geo-bm-box' },
         createElement(
           'div',
           { className: 'dsh-geo-bm-head' },
@@ -233,6 +236,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
             '添加到底图列表',
           ),
         ),
+      ),
       ),
       errorNode,
       createElement(
