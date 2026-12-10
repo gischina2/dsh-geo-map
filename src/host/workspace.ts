@@ -39,6 +39,8 @@ export async function listWorkspace(root: string, relative: string): Promise<Wor
     const isDirectory = dirent.isDirectory()
     const absolutePath = path.join(target, dirent.name)
     const spatial = isSpatial(dirent.name, isDirectory)
+    // 文件只列出可加载的格式；目录保留用于继续向下浏览。
+    if (!isDirectory && !spatial) continue
     let size: number | undefined
     if (spatial && !isDirectory) {
       size = await fs.stat(absolutePath).then(item => item.size).catch(() => undefined)
