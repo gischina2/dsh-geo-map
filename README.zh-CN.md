@@ -19,10 +19,10 @@
 
 | 类型 | 输入 | 说明 |
 | --- | --- | --- |
-| GeoJSON | `.geojson`、`.json` | 矢量图层，支持属性弹窗 |
+| GeoJSON | `.geojson` | 矢量图层，支持属性弹窗 |
 | Shapefile | `.zip` | 需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；单个 `.shp` 不支持 |
 | File Geodatabase | `.gdb` 目录或 `.zip` | 需要 `gdal-async`；上传需打包成 zip，工作区可直接选目录；支持多图层选择 |
-| CSV | `.csv`、`.txt` | 由经纬度列或 WKT 列生成 |
+| CSV | `.csv` | 由经纬度列或 WKT 列生成 |
 | GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片，可加载大栅格 |
 | XYZ | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
 | WMS | 服务地址 | 通过 getCapabilities 选择图层 |
@@ -145,7 +145,7 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 ### 加载数据
 
 - **添加文件**：支持 GeoJSON、Shapefile zip、CSV、GeoTIFF、FileGDB zip；按内容识别格式。Shapefile 必须打包，单个 `.shp` 不支持；FileGDB 必须打包上传（浏览器不能选文件夹）。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
-- **从工作区选择**：支持 `.geojson`、`.json`、`.zip`、`.csv`、`.txt`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
+- **从工作区选择**：支持 `.geojson`、`.zip`、`.csv`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
 - **远程 URL**：按扩展名、切片模板或服务元数据识别；WMS / WMTS 会读取图层列表。
 - **粘贴 JSON**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
 

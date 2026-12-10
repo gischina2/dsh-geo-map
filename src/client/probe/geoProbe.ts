@@ -166,8 +166,7 @@ function detectUrl(raw: string): UrlDetection | null {
 
   const ext = extOf(parsed.pathname)
   if (ext === 'geojson') return { sourceType: 'geojson', confidence: 0.95, query: parsed.searchParams }
-  if (ext === 'json') return { sourceType: 'geojson', confidence: 0.6, query: parsed.searchParams, warning: '.json 不一定是 GeoJSON，需校验 type 字段' }
-  if (ext === 'csv' || ext === 'txt') return { sourceType: 'csv', confidence: 0.85, query: parsed.searchParams }
+  if (ext === 'csv') return { sourceType: 'csv', confidence: 0.85, query: parsed.searchParams }
   if (ext === 'zip') return { sourceType: 'shapefile', confidence: 0.6, query: parsed.searchParams, warning: 'zip 可能是 Shapefile 或 FileGDB，需要 Host 检查内部结构' }
   if (ext === 'tif' || ext === 'tiff' || ext === 'cog') return { sourceType: 'geotiff', confidence: 0.9, query: parsed.searchParams }
 
@@ -444,11 +443,9 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
       const ext = extOf(name)
       const map: Record<string, SourceType> = {
         geojson: 'geojson',
-        json: 'geojson',
         zip: 'shapefile',
         gdb: 'filegdb',
         csv: 'csv',
-        txt: 'csv',
         tif: 'geotiff',
         tiff: 'geotiff',
         cog: 'geotiff',
@@ -456,7 +453,6 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
       const sourceType = input.hint?.sourceType ?? map[ext]
       if (sourceType) {
         if (ext === 'zip') warnings.push('zip 内是 Shapefile 还是 FileGDB 需要 Host 解压确认')
-        if (ext === 'json') warnings.push('.json 不一定是 GeoJSON，需校验 type 字段')
         const descriptor = buildDescriptor(input, sourceType, name, {})
         return {
           ok: true,

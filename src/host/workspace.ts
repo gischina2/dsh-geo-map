@@ -3,7 +3,7 @@ import path from 'node:path'
 import type { WorkspaceEntry, WorkspaceListingResponse } from '@shared/protocol'
 import { geoError } from '@shared/errors'
 
-const SPATIAL_EXTENSIONS = new Set(['.geojson', '.json', '.zip', '.csv', '.txt', '.tif', '.tiff', '.cog'])
+const SPATIAL_EXTENSIONS = new Set(['.geojson', '.zip', '.csv', '.tif', '.tiff', '.cog'])
 const MAX_ENTRIES = 1000
 
 function isSpatial(name: string, isDirectory: boolean): boolean {

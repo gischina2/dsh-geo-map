@@ -19,10 +19,10 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 
 | Type | Input | Notes |
 | --- | --- | --- |
-| GeoJSON | `.geojson`, `.json` | Vector layers with attribute popups |
+| GeoJSON | `.geojson` | Vector layers with attribute popups |
 | Shapefile | `.zip` | Must contain `.shp` and `.dbf`, preferably `.prj` and `.shx`; a single `.shp` is not supported |
 | File Geodatabase | `.gdb` folder or `.zip` | Requires `gdal-async`; uploads must be zipped, the workspace picker accepts a folder; multi-layer picker |
-| CSV | `.csv`, `.txt` | Points from lon/lat columns or geometry from a WKT column |
+| CSV | `.csv` | Points from lon/lat columns or geometry from a WKT column |
 | GeoTIFF | `.tif`, `.tiff`, `.cog` | Tiled on the host; supports large rasters |
 | XYZ | tile URL or `{z}/{x}/{y}` template | Raster tile service |
 | WMS | service URL | Layer picker from getCapabilities |
@@ -145,7 +145,7 @@ Notes:
 ### Loading data
 
 - **File upload**: GeoJSON, Shapefile zip, CSV, GeoTIFF and FileGDB zip; the format is detected from content. Shapefile must be zipped; a single `.shp` is not supported. FileGDB must be zipped for upload (browsers cannot pick a folder). Files are stored in the workspace under `.dsh-geo/uploads` (falling back to the plugin data directory when unwritable) and survive reloads.
-- **Workspace picker**: `.geojson`, `.json`, `.zip`, `.csv`, `.txt`, `.tif`, `.tiff`, `.cog` and `.gdb` folders. A zip larger than 64 MB is treated as Shapefile by extension, which can misclassify FileGDB; use file upload instead.
+- **Workspace picker**: `.geojson`, `.zip`, `.csv`, `.tif`, `.tiff`, `.cog` and `.gdb` folders. A zip larger than 64 MB is treated as Shapefile by extension, which can misclassify FileGDB; use file upload instead.
 - **Remote URL**: detected from the extension, tile template or service metadata; WMS / WMTS read the layer list.
 - **Paste JSON**: load a `GeoLayerDescriptor` directly (`id`, `sourceType`, `ref` are required), useful for reusing `geo_probe` output.
 

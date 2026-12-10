@@ -2147,7 +2147,7 @@ export function MapPanel(props: MapPanelProps) {
       type: 'file',
       multiple: true,
       style: { display: 'none' },
-      accept: '.geojson,.json,.zip,.csv,.txt,.tif,.tiff,.cog',
+      accept: '.geojson,.zip,.csv,.tif,.tiff,.cog',
       onChange: (event: { target: HTMLInputElement }) => void handleFiles(event.target.files),
     }),
     renderDialog(),
