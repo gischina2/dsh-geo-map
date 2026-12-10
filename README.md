@@ -20,8 +20,8 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 | Type | Input | Notes |
 | --- | --- | --- |
 | GeoJSON | `.geojson` | Vector layers with attribute popups |
-| Shapefile | `.zip` | Must contain `.shp` and `.dbf`, preferably `.prj` and `.shx`; a single `.shp` is not supported |
-| File Geodatabase | `.gdb` folder or `.zip` | Requires `gdal-async`; uploads must be zipped, the workspace picker accepts a folder; multi-layer picker |
+| Shapefile | `.zip` (upload); `.shp` (workspace) | Must contain `.shp` and `.dbf`, preferably `.prj` and `.shx`; the workspace picker accepts an extracted `.shp` and fills in sibling `.shx/.dbf/.prj/.cpg` |
+| File Geodatabase | `.zip` (upload); `.gdb` folder (workspace) | Requires `gdal-async`; multi-layer picker |
 | CSV | `.csv` | Points from lon/lat columns or geometry from a WKT column |
 | GeoTIFF | `.tif`, `.tiff`, `.cog` | Tiled on the host; requires EPSG:3857/4326/4490/4214, rejected when the spatial reference is missing or another projection is used |
 | XYZ | tile URL or `{z}/{x}/{y}` template | Raster tile service |
@@ -32,6 +32,14 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 | FeatureServer | ArcGIS REST URL | Vector layers with attribute popups |
 | ImageServer | ArcGIS REST URL | Raster image service |
 | SceneServer | ArcGIS REST URL | Scene layer, requires WebGL2 |
+
+### Coordinate systems
+
+- Shapefile uses its `.prj`, FileGDB uses the dataset CRS; both are reprojected to WGS84.
+- GeoJSON with a legacy `crs` member (e.g. `EPSG:4547`) is reprojected to WGS84 by the host with `proj4`; without it, WGS84 is assumed per the GeoJSON spec.
+- CSV lon/lat columns are treated as WGS84; a WKT column can use the `crs` tool argument.
+- GeoTIFF is reprojected while tiling; only EPSG:3857/4326/4490/4214 are supported.
+- XYZ / WMTS follow their own tile grid (usually Web Mercator) and cannot be reprojected in the browser; WMS and ArcGIS services render in the view CRS on the server.
 
 ## Requirements
 
@@ -144,8 +152,8 @@ Notes:
 
 ### Loading data
 
-- **File upload**: GeoJSON, Shapefile zip, CSV, GeoTIFF and FileGDB zip; the format is detected from content. Shapefile must be zipped; a single `.shp` is not supported. FileGDB must be zipped for upload (browsers cannot pick a folder). Files are stored in the workspace under `.dsh-geo/uploads` (falling back to the plugin data directory when unwritable) and survive reloads.
-- **Workspace picker**: `.geojson`, `.zip`, `.csv`, `.tif`, `.tiff`, `.cog` and `.gdb` folders. A zip larger than 64 MB is treated as Shapefile by extension, which can misclassify FileGDB; use file upload instead.
+- **File upload**: GeoJSON, Shapefile zip, CSV, GeoTIFF and FileGDB zip; the format is detected from content. Shapefile and FileGDB must be zipped for upload (browsers cannot pick a folder); the workspace picker accepts an extracted `.shp` or `.gdb` folder. Files are stored in the workspace under `.dsh-geo/uploads` (falling back to the plugin data directory when unwritable) and survive reloads.
+- **Workspace picker**: `.geojson`, `.zip`, `.csv`, `.shp`, `.tif`, `.tiff`, `.cog` and `.gdb` folders; only loadable files are listed. A zip larger than 64 MB is treated as Shapefile by extension, which can misclassify FileGDB; use file upload instead.
 - **Remote URL**: detected from the extension, tile template or service metadata; WMS / WMTS read the layer list.
 - **Paste JSON**: load a `GeoLayerDescriptor` directly (`id`, `sourceType`, `ref` are required), useful for reusing `geo_probe` output.
 

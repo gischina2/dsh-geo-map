@@ -365,7 +365,12 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
 
     let detected: { sourceType: SourceType; csv?: CsvOptions; zipEntries?: string[]; warning?: string } | null = null
 
-    if (input.bytes && input.bytes.length > 0) {
+    // 解压后的 .shp 是二进制，先按扩展名识别，避免被误判为 CSV；
+    // 上传仍只接受 zip，因此只对工作区/附件生效。
+    const nameExt = extOf(name)
+    if (nameExt === 'shp' && (ref.kind === 'workspacePath' || ref.kind === 'attachment')) {
+      detected = { sourceType: 'shapefile' }
+    } else if (input.bytes && input.bytes.length > 0) {
       detected = detectBytes(input.bytes)
     }
 
@@ -446,11 +451,15 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
         zip: 'shapefile',
         gdb: 'filegdb',
         csv: 'csv',
+        shp: 'shapefile',
         tif: 'geotiff',
         tiff: 'geotiff',
         cog: 'geotiff',
       }
-      const sourceType = input.hint?.sourceType ?? map[ext]
+      // 单独的 .shp 只在工作区/附件中加载，上传仍要求 zip（同名 .dbf/.prj 由宿主补齐）。
+      const sourceType =
+        input.hint?.sourceType ??
+        (ext === 'shp' && ref.kind !== 'workspacePath' && ref.kind !== 'attachment' ? undefined : map[ext])
       if (sourceType) {
         if (ext === 'zip') warnings.push('zip 内是 Shapefile 还是 FileGDB 需要 Host 解压确认')
         const descriptor = buildDescriptor(input, sourceType, name, {})

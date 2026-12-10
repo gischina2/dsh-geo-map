@@ -20,8 +20,8 @@
 | 类型 | 输入 | 说明 |
 | --- | --- | --- |
 | GeoJSON | `.geojson` | 矢量图层，支持属性弹窗 |
-| Shapefile | `.zip` | 需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；单个 `.shp` 不支持 |
-| File Geodatabase | `.gdb` 目录或 `.zip` | 需要 `gdal-async`；上传需打包成 zip，工作区可直接选目录；支持多图层选择 |
+| Shapefile | `.zip`（上传）；`.shp`（工作区） | 上传需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；工作区可直接选解压后的 `.shp`，同名 `.shx/.dbf/.prj/.cpg` 自动补齐 |
+| File Geodatabase | `.zip`（上传）；`.gdb` 目录（工作区） | 需要 `gdal-async`；支持多图层选择 |
 | CSV | `.csv` | 由经纬度列或 WKT 列生成 |
 | GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片；需 EPSG:3857/4326/4490/4214，缺少空间参考或其他投影会拒绝加载 |
 | XYZ | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
@@ -32,6 +32,14 @@
 | FeatureServer | ArcGIS REST 地址 | 矢量图层，支持属性弹窗 |
 | ImageServer | ArcGIS REST 地址 | 栅格影像服务 |
 | SceneServer | ArcGIS REST 地址 | 场景图层，需要 WebGL2 |
+
+### 坐标系
+
+- Shapefile 按 `.prj`、FileGDB 按数据集坐标系自动转换到 WGS84。
+- GeoJSON 若带旧版 `crs` 成员（如 `EPSG:4547`），宿主会用 `proj4` 动态投影到 WGS84；未声明时按 GeoJSON 规范视为 WGS84。
+- CSV 的经纬度列按 WGS84 处理；WKT 列可通过工具参数 `crs` 指定源坐标系。
+- GeoTIFF 在宿主切片时转换，仅支持 EPSG:3857/4326/4490/4214。
+- XYZ / WMTS 使用服务自身瓦片网格（通常为 Web Mercator），无法在浏览器端重投影；WMS 与 ArcGIS 服务由服务端按视图坐标系出图。
 
 ## 环境要求
 
@@ -144,8 +152,8 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 
 ### 加载数据
 
-- **添加文件**：支持 GeoJSON、Shapefile zip、CSV、GeoTIFF、FileGDB zip；按内容识别格式。Shapefile 必须打包，单个 `.shp` 不支持；FileGDB 必须打包上传（浏览器不能选文件夹）。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
-- **从工作区选择**：支持 `.geojson`、`.zip`、`.csv`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
+- **添加文件**：支持 GeoJSON、Shapefile zip、CSV、GeoTIFF、FileGDB zip；按内容识别格式。Shapefile 和 FileGDB 必须打包上传（浏览器不能选文件夹），工作区中可直接选解压后的 `.shp` 或 `.gdb` 目录。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
+- **从工作区选择**：支持 `.geojson`、`.zip`、`.csv`、`.shp`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录；只列出可加载的文件。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
 - **远程 URL**：按扩展名、切片模板或服务元数据识别；WMS / WMTS 会读取图层列表。
 - **粘贴 JSON**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
 

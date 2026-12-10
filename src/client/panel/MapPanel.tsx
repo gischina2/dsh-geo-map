@@ -455,6 +455,8 @@ export function MapPanel(props: MapPanelProps) {
   // 单调递增的添加序号：写入 descriptor.metadata.addedAt，供数据源视图按添加顺序排列，
   // 与绘制顺序（descriptors 数组顺序）解耦——拖拽/置顶只改绘制顺序，不改添加顺序。
   const addedOrderRef = useRef(0)
+  // 本次会话新加的图层：首次加载失败时从列表移除，避免无效数据残留在图层管理里。
+  const freshIdsRef = useRef<Set<string>>(new Set())
   const configRef = useRef<HostConfig | null>(null)
   const basemapIdRef = useRef('vec')
   const basemapItemsRef = useRef<BasemapItem[]>([])
@@ -819,6 +821,9 @@ export function MapPanel(props: MapPanelProps) {
             })
             if (report.state === 'failed') {
               setError(`${descriptor.title ?? sourceNameOf(descriptor)}: ${report.error?.message ?? '图层加载失败'}`)
+              if (freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
+            } else {
+              freshIdsRef.current.delete(descriptor.id)
             }
           })
         } catch (cause) {
@@ -828,6 +833,7 @@ export function MapPanel(props: MapPanelProps) {
           }))
           setError(`${descriptor.title ?? descriptor.id}: ${errorText(cause)}`)
           reportRender({ id: descriptor.id, state: 'failed', error: toGeoError(cause) })
+          if (freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
         }
       }
       if (!cancelled && pendingZoom) {
@@ -976,6 +982,7 @@ export function MapPanel(props: MapPanelProps) {
         const existingSeq = descriptor.metadata?.addedAt
         const addedAt = typeof existingSeq === 'number' ? existingSeq : ++seq
         seq = Math.max(seq, addedAt)
+        if (typeof existingSeq !== 'number') freshIdsRef.current.add(descriptor.id)
         next.push({ ...descriptor, metadata: { ...(descriptor.metadata ?? {}), addedAt } })
       }
       addedOrderRef.current = seq

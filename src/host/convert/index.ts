@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { unzipSync } from 'fflate'
+import proj4 from 'proj4'
+import { unzipSync, zipSync } from 'fflate'
 import { writeShapefileZip } from './shapefileExport'
 import type { Feature, FeatureCollection } from 'geojson'
 import type { BBox, GeoError, GeoLayerDescriptor } from '@shared/types'
@@ -117,6 +118,108 @@ export async function listGdbLayers(
   return listFileGdbLayers(gdbPath)
 }
 
+/**
+ * 工作区里可能是解压后的 .shp，需要把同目录的 .shx/.dbf/.prj/.cpg 一起打包，
+ * 再交给 shpjs 解析；上传仍只接收 zip。
+ */
+async function readShapefile(inputPath: string): Promise<{ buffer: Uint8Array; warnings: string[] }> {
+  if (!/\.shp$/i.test(inputPath)) {
+    return { buffer: new Uint8Array(await fs.readFile(inputPath)), warnings: [] }
+  }
+
+  const dir = path.dirname(inputPath)
+  const base = path.basename(inputPath, path.extname(inputPath)).toLowerCase()
+  const names = await fs.readdir(dir)
+  const byExtension = new Map(names.map(name => [name.toLowerCase(), name]))
+  const files: Record<string, Uint8Array> = {}
+  const missing: string[] = []
+
+  for (const ext of ['.shp', '.shx', '.dbf', '.prj', '.cpg']) {
+    const actual = byExtension.get(base + ext)
+    if (!actual) {
+      if (ext === '.dbf' || ext === '.prj') missing.push(ext)
+      continue
+    }
+    files[actual] = new Uint8Array(await fs.readFile(path.join(dir, actual)))
+  }
+
+  const warnings: string[] = []
+  if (missing.includes('.dbf')) warnings.push('Shapefile 缺少 .dbf，属性表为空')
+  if (missing.includes('.prj')) warnings.push('Shapefile 缺少 .prj，无法做坐标系转换，坐标按原值加载')
+  return { buffer: zipSync(files), warnings }
+}
+
+/** 从 GeoJSON 2008 的 crs 成员或 descriptor.crs 中取出坐标系名称。 */
+function geojsonCrsName(value: any): string | undefined {
+  const crs = value?.crs
+  const name = crs?.properties?.name ?? (typeof crs === 'string' ? crs : undefined)
+  return typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+}
+
+function isWgs84(crs?: string): boolean {
+  if (!crs) return true
+  const normalized = crs.trim().toLowerCase()
+  return /(^|[^0-9])4326([^0-9]|$)/.test(normalized) || /crs:?84/.test(normalized)
+}
+
+/** proj4 内置定义有限，遇到 EPSG:4547 这类坐标系时借用 GDAL 生成 proj4 串。 */
+async function registerProj4(crs: string): Promise<void> {
+  try {
+    proj4(crs, 'EPSG:4326', [0, 0])
+    return
+  } catch {
+    // 继续尝试通过 GDAL 补充定义
+  }
+
+  const epsg = crs.match(/(\d{4,6})/)?.[1]
+  let gdal: any = null
+  try {
+    const mod = await import('gdal-async')
+    gdal = (mod as any).default ?? mod
+  } catch {
+    gdal = null
+  }
+
+  try {
+    if (!gdal || !epsg) throw new Error('缺少 GDAL 或 EPSG 编号')
+    const definition = gdal.SpatialReference.fromEPSG(Number(epsg)).toProj4?.()
+    if (!definition) throw new Error('GDAL 未返回 proj4 定义')
+    proj4.defs(`EPSG:${epsg}`, definition)
+    proj4(crs, 'EPSG:4326', [0, 0])
+  } catch (error) {
+    throw geoError(
+      'CONVERT_FAILED',
+      `无法识别的坐标系 ${crs}：${error instanceof Error ? error.message : String(error)}`,
+      '请把数据转换为 EPSG:4326，或安装 gdal-async 以支持该坐标系',
+    )
+  }
+}
+
+function reprojectGeometry(geometry: any, source: string): any {
+  if (!geometry || typeof geometry !== 'object') return geometry
+  if (geometry.type === 'GeometryCollection') {
+    return { ...geometry, geometries: (geometry.geometries ?? []).map((item: any) => reprojectGeometry(item, source)) }
+  }
+  const transform = (coordinates: any): any => {
+    if (!Array.isArray(coordinates)) return coordinates
+    if (typeof coordinates[0] === 'number' && typeof coordinates[1] === 'number') {
+      const [x, y] = proj4(source, 'EPSG:4326', [coordinates[0], coordinates[1]]) as [number, number]
+      return [x, y, ...coordinates.slice(2)]
+    }
+    return coordinates.map(transform)
+  }
+  return { ...geometry, coordinates: transform(geometry.coordinates) }
+}
+
+function asFeatureCollection(value: any): FeatureCollection {
+  if (value?.type === 'FeatureCollection' && Array.isArray(value.features)) return value
+  if (value?.type === 'Feature') return { type: 'FeatureCollection', features: [value] }
+  if (value?.type && value?.coordinates) {
+    return { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: value }] }
+  }
+  throw geoError('CONVERT_FAILED', 'GeoJSON 结构无效')
+}
+
 async function prepareWithHost(
   descriptor: GeoLayerDescriptor,
   deps: PrepareDeps,
@@ -125,8 +228,8 @@ async function prepareWithHost(
 
   if (descriptor.sourceType === 'shapefile') {
     const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-    const buffer = await fs.readFile(materialized.path)
-    const collection = await convertShapefileZip(new Uint8Array(buffer), limits.maxFeatures)
+    const { buffer, warnings } = await readShapefile(materialized.path)
+    const collection = await convertShapefileZip(buffer, limits.maxFeatures)
     const output = await writeGeoJson(collection)
     return {
       ok: true,
@@ -137,7 +240,7 @@ async function prepareWithHost(
         bbox: output.bbox ?? descriptor.bbox,
         metadata: { ...descriptor.metadata, convertedFrom: 'shapefile' },
       },
-      warnings: [],
+      warnings,
     }
   }
 
@@ -215,11 +318,50 @@ async function prepareWithHost(
     }
   }
 
-  // Local GeoJSON / CSV: expose through the host file route so the browser can fetch it.
+  // 本地 GeoJSON：识别 crs 成员并动态投影到 WGS84，再通过 Host 文件路由提供。
   if (
-    (descriptor.sourceType === 'geojson' || descriptor.sourceType === 'csv') &&
+    descriptor.sourceType === 'geojson' &&
     (descriptor.ref.kind === 'workspacePath' || descriptor.ref.kind === 'attachment')
   ) {
+    const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+    const text = await fs.readFile(materialized.path, 'utf8')
+    let parsed: any
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw geoError('CONVERT_FAILED', 'GeoJSON 解析失败', '请检查文件是否为合法 JSON')
+    }
+
+    const sourceCrs = descriptor.crs ?? geojsonCrsName(parsed)
+    const warnings: string[] = []
+    let collection = asFeatureCollection(parsed)
+
+    if (!isWgs84(sourceCrs)) {
+      await registerProj4(sourceCrs!)
+      collection = {
+        ...collection,
+        features: collection.features.map((feature: Feature) => ({
+          ...feature,
+          geometry: reprojectGeometry(feature.geometry, sourceCrs!),
+        })),
+      }
+      warnings.push(`已从 ${sourceCrs} 动态投影到 WGS84`)
+    }
+
+    const output = await writeGeoJson(collection)
+    return {
+      ok: true,
+      descriptor: {
+        ...descriptor,
+        ref: { kind: 'hostAsset', url: output.url },
+        bbox: output.bbox ?? descriptor.bbox,
+      },
+      warnings,
+    }
+  }
+
+  // 本地坐标 CSV：原样提供给浏览器，由 CSVLayer 读取。
+  if (descriptor.sourceType === 'csv' && (descriptor.ref.kind === 'workspacePath' || descriptor.ref.kind === 'attachment')) {
     const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
     const jobId = newJobId()
     const dir = await ensureJobDir(jobId)
