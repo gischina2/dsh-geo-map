@@ -8,7 +8,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 
 - **13 data types**: GeoJSON, Shapefile, FileGDB, CSV, GeoTIFF, XYZ, WMS, WMTS, 3D Tiles, MapServer, FeatureServer, ImageServer, SceneServer.
 - **Four input channels**: file upload / drag-and-drop, workspace picker, remote URL, pasted JSON.
-- **Layer management**: group layers by data source; drag to reorder in draw order, inspect addition order in source view; deduplication, visibility, opacity, color, point/line/polygon symbols, rename, reload, zoom-to and removal; hover to see the full source.
+- **Layer management**: group layers by data source; drag to reorder in draw order, inspect addition order in source view; deduplication, visibility, opacity, color, point/line/polygon symbols, rename, reload, zoom-to and removal; hover to see the full source. Grouping rules: FileGDB internal layers share one group; workspace files group by parent folder (mixed GeoJSON / Shapefile / CSV / GeoTIFF in the same folder all land in one group); URL and upload sources are one-group-per-source.
 - **Feature popups** for GeoJSON, CSV, Shapefile, FileGDB and FeatureServer.
 - **Export**: GeoJSON for vector layers; Shapefile (`.zip`) when the optional `gdal-async` is installed.
 - **Session scoped and offline**: the layer list persists per chat session; SDK assets, assets and fonts are served by the plugin.
@@ -23,7 +23,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 | Shapefile | `.zip` (upload); `.shp` (workspace) | Must contain `.shp` and `.dbf`, preferably `.prj` and `.shx`; the workspace picker accepts an extracted `.shp` and fills in sibling `.shx/.dbf/.prj/.cpg` |
 | File Geodatabase | `.zip` (upload); `.gdb` folder (workspace) | Requires `gdal-async`; multi-layer picker |
 | CSV | `.csv` | Points from lon/lat columns or geometry from a WKT column |
-| GeoTIFF | `.tif`, `.tiff`, `.cog` | Tiled on the host; requires EPSG:3857/4326/4490/4214, rejected when the spatial reference is missing or another projection is used |
+| GeoTIFF | `.tif`, `.tiff`, `.cog` | On-demand tiled on the host; reads embedded GeoKeys first (EPSG + affine transform), falls back to sibling sidecar files in the same folder (`.tfw`/`.wld` for affine, `.prj` for projection). Missing sidecars are reported explicitly. Supports EPSG:3857/4326/4490/4214 |
 | XYZ | tile URL or `{z}/{x}/{y}` template | Raster tile service |
 | WMS | service URL | Layer picker from getCapabilities |
 | WMTS | service URL or `{level}/{col}/{row}` template | Layer / Style / TileMatrixSet / Format |
@@ -38,7 +38,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - Shapefile uses its `.prj`, FileGDB uses the dataset CRS; both are reprojected to WGS84.
 - GeoJSON with a legacy `crs` member (e.g. `EPSG:4547`) is reprojected to WGS84 by the host with `proj4`; without it, WGS84 is assumed per the GeoJSON spec.
 - CSV lon/lat columns are treated as WGS84; a WKT column can use the `crs` tool argument.
-- GeoTIFF is reprojected while tiling; only EPSG:3857/4326/4490/4214 are supported.
+- GeoTIFF is reprojected while tiling; only EPSG:3857/4326/4490/4214 are supported; a sidecar `.prj` projection is resolved back to EPSG via proj4 / gdal-async.
 - XYZ / WMTS follow their own tile grid (usually Web Mercator) and cannot be reprojected in the browser; WMS and ArcGIS services render in the view CRS on the server.
 
 ## Requirements

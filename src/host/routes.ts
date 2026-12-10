@@ -10,7 +10,7 @@ import type { LayerStore } from './layers'
 import type { PendingQueue } from './pending'
 import { prepareDescriptor, exportDescriptor, listGdbLayers } from './convert'
 import { listWorkspace } from './workspace'
-import { renderRasterTile, type RasterJobInternal } from './tiles/geotiff-tiles'
+import { renderRasterTile, transparentPng, type RasterJobInternal } from './tiles/geotiff-tiles'
 import { serveFile } from './static'
 import { configPath } from './config'
 import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from './temp'
@@ -140,8 +140,11 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       if (tileMatch) {
         const job = deps.jobs.get(tileMatch[1]!)
         if (!job) {
-          res.statusCode = 404
-          res.end('Unknown raster job')
+          // job 不存在（可能被用户移除了或 Host 重启了）——返回透明 PNG，
+          // ArcGIS WebTileLayer 收到透明瓦片会静默忽略，而不是显示红色破损图标。
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'image/png')
+          res.end(await transparentPng(256))
           return
         }
         const png = await renderRasterTile(job, Number(tileMatch[2]), Number(tileMatch[3]), Number(tileMatch[4]))
@@ -381,6 +384,29 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         }
         deps.pending.setStatus(body.id, body)
         sendJson(res, 200, { ok: true })
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/jobs/clean' && req.method === 'POST') {
+        // 移除图层时，前端告知 Host 释放对应的 GeoTIFF 渲染任务。
+        // jobId 来自 prepare 后 descriptor.ref.url 中的路径段（如 /dsh-geo/tiles/{jobId}/...）。
+        const body = await readJson<{ jobIds?: string[] }>(req, 1024 * 1024)
+        const ids = Array.isArray(body.jobIds) ? body.jobIds : []
+        let cleaned = 0
+        for (const id of ids) {
+          const job = deps.jobs.get(id)
+          if (!job) continue
+          try {
+            if (typeof job.image?.getCurrentSource === 'function') {
+              job.image.getCurrentSource()?.close?.()
+            }
+          } catch {
+            // 忽略关闭错误
+          }
+          deps.jobs.delete(id)
+          cleaned++
+        }
+        sendJson(res, 200, { ok: true, cleaned })
         return
       }
 

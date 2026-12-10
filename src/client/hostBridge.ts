@@ -29,6 +29,8 @@ export interface HostBridge {
   saveLayers(layers: GeoLayerDescriptor[], sessionId?: string): Promise<LayersResponse>
   /** Browse one directory of the current session workspace. */
   workspace(path: string, sessionId?: string): Promise<WorkspaceListingResponse>
+  /** 移除图层时，清理 Host 端对应的 GeoTIFF 渲染任务，释放内存。 */
+  cleanJobs(jobIds: string[]): Promise<{ ok: boolean; cleaned: number }>
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -91,6 +93,7 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
       request<WorkspaceListingResponse>(
         `${root}/workspace?path=${encodeURIComponent(path)}${session ? `&session=${encodeURIComponent(session)}` : ''}`,
       ),
+    cleanJobs: jobIds => request<{ ok: boolean; cleaned: number }>(`${root}/jobs/clean`, { method: 'POST', body: JSON.stringify({ jobIds }) }),
   }
 }
 
@@ -187,6 +190,9 @@ export function createDemoBridge(): HostBridge {
     },
     async workspace() {
       return { ok: false, error: { code: 'HOST_UNAVAILABLE', message: '演示模式不支持浏览工作区' } }
+    },
+    async cleanJobs() {
+      return { ok: false, cleaned: 0 }
     },
   }
 }

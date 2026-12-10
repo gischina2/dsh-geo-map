@@ -23,7 +23,7 @@
 | Shapefile | `.zip`（上传）；`.shp`（工作区） | 上传需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；工作区可直接选解压后的 `.shp`，同名 `.shx/.dbf/.prj/.cpg` 自动补齐 |
 | File Geodatabase | `.zip`（上传）；`.gdb` 目录（工作区） | 需要 `gdal-async`；支持多图层选择 |
 | CSV | `.csv` | 由经纬度列或 WKT 列生成 |
-| GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片；需 EPSG:3857/4326/4490/4214，缺少空间参考或其他投影会拒绝加载 |
+| GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主按需切片；优先读内嵌 GeoKeys（EPSG + 仿射变换），缺失时回退同目录侧车文件（`.tfw`/`.wld` 提供仿射，`.prj` 提供投影）。侧车不全时会明确告知缺什么。支持 EPSG:3857/4326/4490/4214 |
 | XYZ | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
 | WMS | 服务地址 | 通过 getCapabilities 选择图层 |
 | WMTS | 服务地址或 `{level}/{col}/{row}` 模板 | 支持 Layer / Style / TileMatrixSet / Format |
@@ -38,7 +38,7 @@
 - Shapefile 按 `.prj`、FileGDB 按数据集坐标系自动转换到 WGS84。
 - GeoJSON 若带旧版 `crs` 成员（如 `EPSG:4547`），宿主会用 `proj4` 动态投影到 WGS84；未声明时按 GeoJSON 规范视为 WGS84。
 - CSV 的经纬度列按 WGS84 处理；WKT 列可通过工具参数 `crs` 指定源坐标系。
-- GeoTIFF 在宿主切片时转换，仅支持 EPSG:3857/4326/4490/4214。
+- GeoTIFF 在宿主切片时转换，仅支持 EPSG:3857/4326/4490/4214；侧车 `.prj` 中的投影通过 proj4 / gdal-async 反查 EPSG。
 - XYZ / WMTS 使用服务自身瓦片网格（通常为 Web Mercator），无法在浏览器端重投影；WMS 与 ArcGIS 服务由服务端按视图坐标系出图。
 
 ## 环境要求
@@ -162,7 +162,7 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 地图右上角的图层管理按钮提供两种视图：
 
 - **绘制顺序**：拖拽左侧手柄排序，上方图层覆盖下方。
-- **数据源**：按添加顺序（底层在前），同源分组，直接显示路径或地址，不受排序影响。
+- **数据源**：按添加顺序（底层在前），同源分组，直接显示路径或地址，不受排序影响。分组规则：FileGDB 内部多图层共享一个组；工作区文件按父目录分组（同目录下 GeoJSON / Shapefile / CSV / GeoTIFF 混合也归一组）；URL 与上传源一源一组；不受排序影响。
 
 行内操作：显隐、定位、刷新、样式（颜色、透明度、点/线/面符号）、导出、移除；双击名称重命名；分组 `×` 整组移除需二次确认。
 

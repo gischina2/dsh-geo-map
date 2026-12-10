@@ -141,7 +141,10 @@ export const PANEL_CSS = `
 .dsh-geo-symbol-option:disabled{opacity:.45;cursor:not-allowed}
 .dsh-geo-symbol-option.is-active{border-color:var(--geo-primary-bg);background:var(--geo-active-bg);color:var(--geo-active-fg)}
 .dsh-geo-rename{flex:1;min-width:0;font-size:11px;padding:2px 4px;border:1px solid var(--geo-primary-bg);border-radius:4px;background:var(--geo-input-bg);color:var(--geo-input-fg)}
-.dsh-geo-error{margin:0;padding:6px 9px;background:var(--geo-error-bg);color:var(--geo-error-fg);font-size:12px;border-bottom:1px solid var(--geo-error-border)}
+.dsh-geo-error{margin:0;padding:6px 9px;background:var(--geo-error-bg);color:var(--geo-error-fg);font-size:12px;border-bottom:1px solid var(--geo-error-border);display:flex;align-items:center;gap:8px}
+.dsh-geo-error>span{flex:1;min-width:0}
+.dsh-geo-error-close{margin:0;padding:0 4px;border:none;background:transparent;color:inherit;font-size:16px;line-height:1;cursor:pointer;opacity:.6;transition:opacity .15s}
+.dsh-geo-error-close:hover{opacity:1}
 .dsh-geo-dialog.dsh-geo-basemap-dialog{width:min(520px,100%);padding:12px;gap:7px;overflow:hidden}
 .dsh-geo-basemap-dialog .dsh-geo-dialog-body{flex:1;min-height:0;display:flex;flex-direction:column;gap:7px;
   overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:var(--geo-border) transparent}

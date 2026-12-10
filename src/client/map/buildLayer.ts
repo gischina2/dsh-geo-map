@@ -322,14 +322,29 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         throw geoError('CONVERT_FAILED', 'Shapefile / FileGDB 必须由 Host 转换为 GeoJSON')
 
       case 'geotiff': {
-        const template = (d.metadata?.tileTemplate as string | undefined) ?? url
-        return new arcgis.WebTileLayer({
+        const rawTemplate = (d.metadata?.tileTemplate as string | undefined) ?? url
+        // ArcGIS WebTileLayer urlTemplate 要求完整 URL，相对路径基于当前页面 origin 解析。
+        const template = rawTemplate.startsWith('http')
+          ? rawTemplate
+          : `${typeof window !== 'undefined' ? window.location.origin : ''}${rawTemplate.startsWith('/') ? '' : '/'}${rawTemplate}`
+        const extentWgs84 = d.bbox
+          ? new arcgis.Extent({
+              xmin: d.bbox[0],
+              ymin: d.bbox[1],
+              xmax: d.bbox[2],
+              ymax: d.bbox[3],
+              spatialReference: { wkid: 4326 },
+            })
+          : undefined
+        const layer = new arcgis.WebTileLayer({
           urlTemplate: template,
           title,
           opacity: d.opacity,
           visible: d.visible,
           copyright: d.metadata?.attribution as string | undefined,
+          fullExtent: extentWgs84,
         })
+        return layer
       }
 
       case 'xyz': {

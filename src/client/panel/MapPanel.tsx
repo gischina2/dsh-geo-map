@@ -199,12 +199,82 @@ function fingerprintOf(descriptor: GeoLayerDescriptor): string {
   const known = descriptor.metadata?.sourceFingerprint
   if (typeof known === 'string' && known) return known
   const ref = descriptor.ref
+  // FileGDB: 多个图层来自同一个 .gdb 路径但 layerName 不同，必须区分，否则 appendDescriptors 去重会吞掉后续图层。
+  if (descriptor.sourceType === 'filegdb' && descriptor.filegdb?.layerName) {
+    const base = ref.kind === 'workspacePath' ? `path:${ref.path}` : ref.kind === 'attachment' ? `att:${ref.attachmentId}` : ''
+    return `${base}|layer:${descriptor.filegdb.layerName}`
+  }
+  // Shapefile: 同上，未来若 shpjs 支持多图层也需要保留扩展点。
+  if (descriptor.sourceType === 'shapefile' && descriptor.shapefile?.layerName) {
+    const base = ref.kind === 'workspacePath' ? `path:${ref.path}` : ref.kind === 'attachment' ? `att:${ref.attachmentId}` : ''
+    return `${base}|layer:${descriptor.shapefile.layerName}`
+  }
   if (ref.kind === 'url' || ref.kind === 'hostAsset') return `${ref.kind}:${ref.url}`
   if (ref.kind === 'workspacePath') return `path:${ref.path}`
   if (ref.kind === 'attachment') return `att:${ref.attachmentId}`
   // 必须比较完整内容，避免不同文件仅因前缀相同而被误判为同一数据源。
   if (ref.kind === 'dataUri') return `uri:${ref.dataUri}`
   return descriptor.id
+}
+
+/** 取路径的父目录（纯 JS，兼容 Win/Mac 斜杠）。 */
+function parentDir(fullPath: string): string {
+  const normalized = fullPath.replace(/[\\/]/g, '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  return lastSlash <= 0 ? '' : normalized.slice(0, lastSlash)
+}
+
+/**
+ * 父目录的"显示友好名"：
+ *   - 非根目录 → 最后一个 segment（如 `C:/data/river.geojson` → `data`）
+ *   - 根目录（Windows `C:` 或 空字符串） → 显示 "工作区根目录"
+ */
+function displayNameOfDir(dirKey: string): string {
+  if (!dirKey) return '工作区根目录'
+  const normalized = dirKey.replace(/[\\/]/g, '/')
+  // 根目录形态：空串、"/"、"C:" 或 Windows "C:/\\"
+  if (/^[A-Za-z]:$/i.test(normalized)) return '工作区根目录'
+  if (/^[A-Za-z]:[\\/]*$/i.test(normalized)) return '工作区根目录'
+  if (normalized === '/') return '工作区根目录'
+  const lastSlash = normalized.lastIndexOf('/')
+  return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized
+}
+
+/**
+ * 数据源分组 key。
+ *
+ * 规则：
+ *   1. FileGDB 特例：同一个 .gdb 目录（内部可能多个图层）→ 一组。
+ *      优先判定，不参与"父目录归组"。
+ *   2. workspacePath（工作区文件）：取父目录 → 一组。
+ *      不管里面是什么类型（geojson / csv / shp / tif 全混）。
+ *   3. 其它（url / attachment / hostAsset / dataUri）：一源一组，fallback 到 fingerprintOf。
+ *      attachment（上传）天然是一个上传单元就是一组，不做额外归并。
+ */
+function groupKeyOf(descriptor: GeoLayerDescriptor): string {
+  const ref = descriptor.ref
+
+  // 规则 1：FileGDB 特例，优先判定。
+  if (descriptor.sourceType === 'filegdb') {
+    const base =
+      ref.kind === 'workspacePath'
+        ? `path:${ref.path}`
+        : ref.kind === 'attachment'
+          ? `att:${ref.attachmentId}`
+          : ref.kind === 'hostAsset'
+            ? `asset:${ref.url}`
+            : ''
+    return `filegdb:${base}`
+  }
+
+  // 规则 2：workspacePath → 父目录归组（大小写/斜杠归一化）。
+  if (ref.kind === 'workspacePath') {
+    const dir = parentDir(ref.path).toLowerCase()
+    return `dir:${dir}`
+  }
+
+  // 规则 3：其它类型 → 一源一组。
+  return fingerprintOf(descriptor)
 }
 
 function withSource(descriptor: GeoLayerDescriptor): GeoLayerDescriptor {
@@ -407,7 +477,7 @@ export function MapPanel(props: MapPanelProps) {
     kind: 'wms' | 'wmts' | 'filegdb'
     layers: string[]
   } | null>(null)
-  const [pickedLayer, setPickedLayer] = useState('')
+  const [pickedLayers, setPickedLayers] = useState<string[]>([])
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set())
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null)
   const [exportingId, setExportingId] = useState<string | null>(null)
@@ -478,19 +548,39 @@ export function MapPanel(props: MapPanelProps) {
   )
   basemapItemsRef.current = basemapItems
 
-  // 数据源分组：同一份数据（相同 ref 指纹）归为一组，组标题直接显示路径或地址。
+  // 数据源分组：按 groupKeyOf 规则归组。
+  //   - FileGDB 特例：同一个 .gdb 内部多图层 → 一组（优先判定）
+  //   - workspacePath：按父目录归组（不管里面是什么类型，全混为一组）
+  //   - 其它：一源一组
   const layerGroups = useMemo(() => {
-    const map = new Map<string, { key: string; label: string; source: string; items: GeoLayerDescriptor[] }>()
+    const map = new Map<
+      string,
+      { key: string; label: string; source: string; items: GeoLayerDescriptor[] }
+    >()
     for (const descriptor of descriptors) {
-      const key = fingerprintOf(descriptor)
-      const group = map.get(key) ?? {
-        key,
-        label: sourceNameOf(descriptor),
-        source: describeRef(descriptor) || sourceNameOf(descriptor),
-        items: [],
+      const key = groupKeyOf(descriptor)
+      if (!map.has(key)) {
+        // 首次创建分组，根据 key 前缀决定 label / source 的来源
+        let label: string
+        let source: string
+        if (key.startsWith('dir:')) {
+          // 父目录分组：label 显示目录名（根目录友好提示），source 存完整路径
+          const dir = key.slice(4)
+          label = displayNameOfDir(dir)
+          source = dir || '(工作区根目录)'
+        } else if (key.startsWith('filegdb:')) {
+          // FileGDB：label 用 gdb 目录名
+          label = sourceNameOf(descriptor)
+          source = describeRef(descriptor) || sourceNameOf(descriptor)
+        } else {
+          // 单一源分组（url / attachment / hostAsset 等）
+          label = sourceNameOf(descriptor)
+          source = describeRef(descriptor) || sourceNameOf(descriptor)
+        }
+        map.set(key, { key, label, source, items: [] })
       }
+      const group = map.get(key)!
       group.items.push(descriptor)
-      map.set(key, group)
     }
     // 数据源视图按添加顺序排列：先添加的在前（底层在前），与绘制顺序视图（上层在前）相反。
     // addedAt 缺失的旧数据排在末尾，保持相对稳定。
@@ -732,7 +822,8 @@ export function MapPanel(props: MapPanelProps) {
 
     let cancelled = false
     void (async () => {
-      setError(null)
+      // 注意：不在此无条件清 error，buildLayer catch 里设的错误提示需要保留给用户看，
+      // 错误只在用户主动操作时（openDialog / selectBasemap / reloadLayer / exportLayer）才会清。
 
       // 增量更新：只删除已移除的图层、只重建发生变化的图层，
       // 避免每次新增都销毁全部图层造成闪烁。
@@ -740,6 +831,7 @@ export function MapPanel(props: MapPanelProps) {
       for (const [id, entry] of [...layersRef.current]) {
         if (!alive.has(id)) {
           session.removeLayer(entry.layer)
+          entry.layer.destroy?.()
           layersRef.current.delete(id)
         }
       }
@@ -751,7 +843,6 @@ export function MapPanel(props: MapPanelProps) {
           sourceType: descriptor.sourceType,
           ref: descriptor.ref,
           crs: descriptor.crs,
-          bbox: descriptor.bbox,
           renderer: descriptor.renderer,
           visible: descriptor.visible,
           csv: descriptor.csv,
@@ -765,11 +856,14 @@ export function MapPanel(props: MapPanelProps) {
           filegdb: descriptor.filegdb,
           // 手动刷新计数：改变签名以强制重建同一数据源。
           reload: reloadTokens[descriptor.id] ?? 0,
+          // 注意：bbox 不进 sig——bbox 是元数据（渲染后可能从 layer.fullExtent 回填），
+          // 不应该因为 bbox 变化就重建 ArcGIS layer。
         })
         const existing = layersRef.current.get(descriptor.id)
         if (existing?.sig === sig) continue
         if (existing) {
           session.removeLayer(existing.layer)
+          existing.layer.destroy?.()
           layersRef.current.delete(descriptor.id)
         }
         setLayerStates(previous => ({ ...previous, [descriptor.id]: { state: 'loading' } }))
@@ -824,6 +918,38 @@ export function MapPanel(props: MapPanelProps) {
               if (freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
             } else {
               freshIdsRef.current.delete(descriptor.id)
+              // 加载成功：从 ArcGIS layer 回填 bbox + GeoTIFF jobId。
+              // sig 不包含这些字段，所以这次 setDescriptors 不会触发不必要的重建。
+              const patches: Partial<GeoLayerDescriptor> = {}
+              if (report.extent) {
+                let bbox = report.extent
+                const isMercator = [3857, 102100, 102113, 900913].includes(report.wkid ?? 0)
+                if (isMercator) {
+                  const ORIGIN = 20037508.342789244
+                  const m2 = (x: number) => (x / ORIGIN) * 180
+                  const m3 = (y: number) => ((2 * Math.atan(Math.exp((y / ORIGIN) * Math.PI)) - Math.PI / 2) * 180) / Math.PI
+                  bbox = [m2(bbox[0]!), m3(bbox[1]!), m2(bbox[2]!), m3(bbox[3]!)]
+                }
+                const current = descriptor.bbox
+                const differs =
+                  !current || current.length !== 4 || current.some((value, index) => Math.abs((report.extent![index] ?? 0) - value) > 0.0001)
+                if (differs) patches.bbox = bbox as [number, number, number, number]
+              }
+              // GeoTIFF：从 ArcGIS WebTileLayer.urlTemplate 提取 jobId，存到 metadata 里供后续移除时清理。
+              if (descriptor.sourceType === 'geotiff' && typeof layer?.urlTemplate === 'string') {
+                const match = layer.urlTemplate.match(/\/dsh-geo\/tiles\/([a-f0-9-]+)\//i)
+                if (match) {
+                  const existing = descriptor.metadata?.hostJobId
+                  if (existing !== match[1]) {
+                    patches.metadata = { ...(descriptor.metadata ?? {}), hostJobId: match[1] }
+                  }
+                }
+              }
+              if (Object.keys(patches).length > 0) {
+                setDescriptors(previous =>
+                  previous.map(item => (item.id === descriptor.id ? { ...item, ...patches, metadata: patches.metadata ?? item.metadata } : item)),
+                )
+              }
             }
           })
         } catch (cause) {
@@ -943,7 +1069,7 @@ export function MapPanel(props: MapPanelProps) {
     setAddValue('')
     setDragOver(false)
     setLayerPick(null)
-    setPickedLayer('')
+    setPickedLayers([])
     setDialog(kind)
     if (kind === 'workspace') {
       setWorkspace(null)
@@ -958,7 +1084,7 @@ export function MapPanel(props: MapPanelProps) {
     setAddValue('')
     setDragOver(false)
     setLayerPick(null)
-    setPickedLayer('')
+    setPickedLayers([])
     setWorkspace(null)
   }
 
@@ -992,7 +1118,20 @@ export function MapPanel(props: MapPanelProps) {
 
   function removeDescriptorIds(ids: string[]) {
     if (ids.length === 0) return
-    setDescriptors(previous => previous.filter(descriptor => !ids.includes(descriptor.id)))
+    setDescriptors(previous => {
+      // 收集被移除图层里 GeoTIFF 的 jobId，通知 Host 释放内存。
+      const jobIds: string[] = []
+      for (const item of previous) {
+        const jobId = item.metadata?.hostJobId
+        if (ids.includes(item.id) && item.sourceType === 'geotiff' && typeof jobId === 'string') {
+          jobIds.push(jobId)
+        }
+      }
+      if (jobIds.length > 0) {
+        void bridge.cleanJobs(jobIds).catch(() => undefined)
+      }
+      return previous.filter(descriptor => !ids.includes(descriptor.id))
+    })
     setHiddenIds(previous => {
       const next = new Set(previous)
       for (const id of ids) next.delete(id)
@@ -1054,9 +1193,13 @@ export function MapPanel(props: MapPanelProps) {
     }
   }
 
-  /** 重建同一数据源（重新探测/转换并替换图层），保留当前视图范围。 */
+  /**
+   * 重建同一数据源（重新探测/转换并替换图层），保留当前视图范围。
+   * 重要：reload 触发时把 id 加入 freshIdsRef，让重建失败也能触发自动清理。
+   */
   function reloadLayer(id: string) {
     setError(null)
+    freshIdsRef.current.add(id)
     setReloadTokens(previous => ({ ...previous, [id]: (previous[id] ?? 0) + 1 }))
   }
 
@@ -1188,7 +1331,7 @@ export function MapPanel(props: MapPanelProps) {
           const listing = await bridge.gdbLayers(ref).catch(() => null)
           if (listing?.ok && (listing.layers?.length ?? 0) > 1) {
             setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
-            setPickedLayer(listing.layers![0]!)
+            setPickedLayers([...listing.layers!])
             setDialogError(null)
             return
           }
@@ -1208,20 +1351,23 @@ export function MapPanel(props: MapPanelProps) {
 
   function confirmLayerPick() {
     const pick = layerPick
-    if (!pick || !pickedLayer) return
-    const descriptor: GeoLayerDescriptor = { ...pick.descriptor }
-    if (pick.kind === 'wms') {
-      descriptor.wms = { ...(descriptor.wms ?? { layers: [] }), layers: [pickedLayer] }
-    } else if (pick.kind === 'wmts') {
-      descriptor.wmts = { ...(descriptor.wmts ?? { layer: '' }), layer: pickedLayer }
-    } else {
-      descriptor.filegdb = { ...(descriptor.filegdb ?? {}), layerName: pickedLayer }
+    if (!pick || pickedLayers.length === 0) return
+    const descriptors: GeoLayerDescriptor[] = []
+    for (const layerName of pickedLayers) {
+      const descriptor: GeoLayerDescriptor = { ...pick.descriptor, title: layerName }
+      if (pick.kind === 'wms') {
+        descriptor.wms = { ...(descriptor.wms ?? { layers: [] }), layers: [layerName] }
+      } else if (pick.kind === 'wmts') {
+        descriptor.wmts = { ...(descriptor.wmts ?? { layer: '' }), layer: layerName }
+      } else {
+        descriptor.filegdb = { ...(descriptor.filegdb ?? {}), layerName }
+      }
+      descriptors.push(descriptor)
     }
-    appendDescriptors([descriptor])
+    appendDescriptors(descriptors)
+    // 清空 layerPick 状态，但不关闭弹框——用户可能还想继续浏览工作区加载更多数据
     setLayerPick(null)
-    setPickedLayer('')
-    setDialog('none')
-    setAddValue('')
+    setPickedLayers([])
   }
 
   async function addUrl() {
@@ -1249,7 +1395,7 @@ export function MapPanel(props: MapPanelProps) {
       }
       if (probe.options && probe.options.layers.length > 1) {
         setLayerPick({ descriptor, kind: probe.options.kind, layers: probe.options.layers })
-        setPickedLayer(probe.options.layers[0]!)
+        setPickedLayers([probe.options.layers[0]!])
         return
       }
       appendDescriptors([descriptor])
@@ -1320,13 +1466,12 @@ export function MapPanel(props: MapPanelProps) {
         const listing = await bridge.gdbLayers(descriptor.ref).catch(() => null)
         if (listing?.ok && (listing.layers?.length ?? 0) > 1) {
           setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
-          setPickedLayer(listing.layers![0]!)
+          setPickedLayers([...listing.layers!])
           return
         }
       }
       appendDescriptors([descriptor])
-      setDialog('none')
-      setWorkspace(null)
+      // 加载成功后不关闭弹框——用户可能还想继续浏览工作区加载更多数据
       if ((probe.warnings?.length ?? 0) > 0) setError(probe.warnings!.join('；'))
     } catch (cause) {
       setDialogError(errorText(cause))
@@ -1927,24 +2072,72 @@ export function MapPanel(props: MapPanelProps) {
     if (dialog === 'none') return null
 
     if (layerPick) {
+      const allPicked = pickedLayers.length === layerPick.layers.length
+      const toggleLayer = (name: string) => {
+        setPickedLayers(previous =>
+          previous.includes(name) ? previous.filter(item => item !== name) : [...previous, name],
+        )
+      }
+      const toggleAll = () => {
+        setPickedLayers(allPicked ? [] : [...layerPick.layers])
+      }
       return mask(
         dialogHead('选择图层'),
         createElement(
           'p',
           { className: 'dsh-geo-hint' },
-          `该数据源包含 ${layerPick.layers.length} 个图层，请选择要加载的图层：`,
+          `该数据源包含 ${layerPick.layers.length} 个图层，可多选批量添加：`,
         ),
         createElement(
-          'select',
+          'div',
+          { className: 'dsh-geo-row', style: { marginBottom: 8 } },
+          createElement('button', { className: 'dsh-geo-btn', onClick: toggleAll }, allPicked ? '全部取消' : '全部选中'),
+          createElement('span', { className: 'dsh-geo-style-value' }, `已选 ${pickedLayers.length} / ${layerPick.layers.length}`),
+        ),
+        createElement(
+          'div',
           {
-            className: 'dsh-geo-input dsh-geo-select',
-            value: pickedLayer,
-            onChange: (event: { target: { value: string } }) => setPickedLayer(event.target.value),
+            className: 'dsh-geo-layer-pick-list',
+            style: { maxHeight: 240, overflowY: 'auto', border: '1px solid var(--dsh-border, #ddd)', borderRadius: 4, padding: '4px 8px' },
           },
-          layerPick.layers.map(name => createElement('option', { value: name, key: name }, name)),
+          layerPick.layers.map(name =>
+            createElement(
+              'label',
+              {
+                key: name,
+                style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 0', cursor: 'pointer' },
+              },
+              createElement('input', {
+                type: 'checkbox',
+                checked: pickedLayers.includes(name),
+                onChange: () => toggleLayer(name),
+              }),
+              createElement('span', null, name),
+            ),
+          ),
         ),
         dialogErrorNode,
-        submitRow('添加', confirmLayerPick, busy || pickedLayer === ''),
+        createElement(
+          'div',
+          { className: 'dsh-geo-row' },
+          createElement('button', {
+            className: 'dsh-geo-btn',
+            onClick: () => {
+              // 返回工作区浏览，不关闭整个弹框
+              setLayerPick(null)
+              setPickedLayers([])
+            },
+          }, '返回工作区'),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-btn dsh-geo-btn-primary',
+              disabled: busy || pickedLayers.length === 0,
+              onClick: confirmLayerPick,
+            },
+            busy ? '处理中…' : '添加',
+          ),
+        ),
       )
     }
 
@@ -2143,7 +2336,19 @@ export function MapPanel(props: MapPanelProps) {
         onClick: () => openDialog('basemap'),
       }),
     ),
-    error ? createElement('div', { className: 'dsh-geo-error' }, error) : null,
+    error
+      ? createElement(
+          'div',
+          { className: 'dsh-geo-error' },
+          createElement('span', null, error),
+          createElement('button', {
+            type: 'button',
+            className: 'dsh-geo-error-close',
+            title: '关闭此提示',
+            onClick: () => setError(null),
+          }, '×'),
+        )
+      : null,
     createElement(
       'div',
       { className: 'dsh-geo-map-wrap' },
