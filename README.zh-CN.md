@@ -59,7 +59,7 @@ dsh plugin add dsh-geo-map
 需要固定版本时：
 
 ```sh
-dsh plugin add dsh-geo-map@0.3.7
+dsh plugin add dsh-geo-map@0.3.8
 ```
 
 也可以直接从 GitHub 安装：
