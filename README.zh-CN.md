@@ -23,7 +23,7 @@
 | Shapefile | `.zip` | 需包含 `.shp`、`.dbf`，建议带 `.prj`、`.shx`；单个 `.shp` 不支持 |
 | File Geodatabase | `.gdb` 目录或 `.zip` | 需要 `gdal-async`；上传需打包成 zip，工作区可直接选目录；支持多图层选择 |
 | CSV | `.csv` | 由经纬度列或 WKT 列生成 |
-| GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片，可加载大栅格 |
+| GeoTIFF | `.tif`、`.tiff`、`.cog` | 宿主切片；需 EPSG:3857/4326/4490/4214，缺少空间参考或其他投影会拒绝加载 |
 | XYZ | 切片地址或 `{z}/{x}/{y}` 模板 | 栅格切片服务 |
 | WMS | 服务地址 | 通过 getCapabilities 选择图层 |
 | WMTS | 服务地址或 `{level}/{col}/{row}` 模板 | 支持 Layer / Style / TileMatrixSet / Format |

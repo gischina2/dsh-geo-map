@@ -77,21 +77,51 @@ export async function openRasterJob(filePath: string, jobId: string, maxPixels: 
     throw geoError('LIMIT_EXCEEDED', `栅格像素数超过限制: ${width * height} > ${maxPixels}`)
   }
 
-  const bbox = image.getBoundingBox() as number[]
   const geoKeys = (image.getGeoKeys?.() ?? {}) as Record<string, number>
-  const epsg = Number(geoKeys.ProjectedCSTypeGeoKey ?? geoKeys.GeographicTypeGeoKey ?? 0) || 4326
+  const epsg = Number(geoKeys.ProjectedCSTypeGeoKey ?? geoKeys.GeographicTypeGeoKey ?? 0)
+  const missingReference = () =>
+    geoError(
+      'CONVERT_FAILED',
+      '缺少空间参考，无法定位到地图',
+      '请提供带 GeoTIFF 地理标签的 TIFF，或先转换为 EPSG:3857 的 COG 后重新加载',
+    )
+
+  if (!Number.isFinite(epsg) || epsg <= 0) throw missingReference()
+
+  try {
+    const origin = image.getOrigin() as number[]
+    const resolution = image.getResolution() as number[]
+    if (!origin.every(Number.isFinite) || !resolution.every(Number.isFinite)) throw new Error('invalid affine')
+  } catch {
+    throw missingReference()
+  }
+
   const is3857 = [3857, 900913, 102100, 102113].includes(epsg)
   const is4326 = [4326, 4490, 4214].includes(epsg)
 
   if (!is3857 && !is4326) {
     throw geoError(
       'CONVERT_FAILED',
-      `暂不支持 EPSG:${epsg} 的 GeoTIFF 直接切片`,
-      '请先在 Host 用 GDAL 转为 EPSG:3857 的 COG，再重新加载',
+      `不支持的空间参考 EPSG:${epsg}`,
+      '请先转换为 EPSG:3857 的 COG 后重新加载',
     )
   }
 
-  const sourceBbox: BBox = [bbox[0]!, bbox[1]!, bbox[2]!, bbox[3]!]
+  const bbox = image.getBoundingBox() as number[]
+  if (!Array.isArray(bbox) || bbox.length < 4 || !bbox.every(Number.isFinite)) {
+    throw missingReference()
+  }
+  const [bx0, by0, bx1, by1] = bbox as [number, number, number, number]
+  if (
+    bx1 <= bx0 ||
+    by1 <= by0 ||
+    (is4326 && (bx0 < -180.001 || bx1 > 180.001 || by0 < -90.001 || by1 > 90.001)) ||
+    (is3857 && Math.max(Math.abs(bx0), Math.abs(bx1), Math.abs(by0), Math.abs(by1)) > ORIGIN * 1.01)
+  ) {
+    throw missingReference()
+  }
+
+  const sourceBbox: BBox = [bx0, by0, bx1, by1]
   const extentWgs84: BBox = is3857
     ? (() => {
         const [lon0, lat0] = mercatorToLonLat(sourceBbox[0], sourceBbox[1])

@@ -23,7 +23,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 | Shapefile | `.zip` | Must contain `.shp` and `.dbf`, preferably `.prj` and `.shx`; a single `.shp` is not supported |
 | File Geodatabase | `.gdb` folder or `.zip` | Requires `gdal-async`; uploads must be zipped, the workspace picker accepts a folder; multi-layer picker |
 | CSV | `.csv` | Points from lon/lat columns or geometry from a WKT column |
-| GeoTIFF | `.tif`, `.tiff`, `.cog` | Tiled on the host; supports large rasters |
+| GeoTIFF | `.tif`, `.tiff`, `.cog` | Tiled on the host; requires EPSG:3857/4326/4490/4214, rejected when the spatial reference is missing or another projection is used |
 | XYZ | tile URL or `{z}/{x}/{y}` template | Raster tile service |
 | WMS | service URL | Layer picker from getCapabilities |
 | WMTS | service URL or `{level}/{col}/{row}` template | Layer / Style / TileMatrixSet / Format |
