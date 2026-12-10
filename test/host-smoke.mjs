@@ -175,7 +175,7 @@ check(
   wsRoot.ok &&
     wsRoot.entries?.some(e => e.name === 'points.geojson' && e.spatial) &&
     wsRoot.entries?.some(e => e.name === 'old.gdb' && e.spatial) &&
-    wsRoot.entries?.some(e => e.name === 'note.md' && !e.spatial) &&
+    !wsRoot.entries?.some(e => e.name === 'note.md') &&
     wsSub.ok,
   '工作区浏览与空间类型识别',
 )
