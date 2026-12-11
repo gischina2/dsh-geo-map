@@ -31,6 +31,9 @@ export interface ArcgisModule {
   ImageryTileLayer: any
   SceneLayer: any
   Extent: any
+  TileInfo: any
+  ElevationLayer: any
+  BaseElevationLayer: any
   SimpleMarkerSymbol: any
   SimpleLineSymbol: any
   SimpleFillSymbol: any
@@ -41,6 +44,8 @@ export interface ArcgisModule {
   Home: any
   LayerList: any
   Expand: any
+  NavigationToggle: any
+  Compass: any
 }
 
 export interface ArcgisRuntimeOptions {
@@ -55,12 +60,23 @@ export interface ArcgisRuntimeOptions {
 
 const cache = new Map<string, Promise<ArcgisModule>>()
 
+/** 构建期注入的 ArcGIS bundle 哈希，用于让插件升级后绕过旧缓存。 */
+declare const __DSH_GEO_ARCGIS_VERSION__: string
+
+function arcgisVersion(): string {
+  try {
+    return typeof __DSH_GEO_ARCGIS_VERSION__ === 'string' ? __DSH_GEO_ARCGIS_VERSION__ : 'dev'
+  } catch {
+    return 'dev'
+  }
+}
+
 export function loadArcgis(vendorBase: string): Promise<ArcgisModule> {
   const normalized = vendorBase.replace(/\/+$/, '')
   const existing = cache.get(normalized)
   if (existing) return existing
 
-  const url = `${normalized}/arcgis.js`
+  const url = `${normalized}/arcgis.js?v=${encodeURIComponent(arcgisVersion())}`
   const promise = import(/* @vite-ignore */ url).then(mod => mod as unknown as ArcgisModule)
   cache.set(normalized, promise)
   return promise

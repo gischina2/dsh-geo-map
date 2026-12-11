@@ -63,25 +63,54 @@ function safeEffect(ctx: any, label: string, body: () => unknown): void {
 let watcherStarted = false
 
 /**
- * Always-on pending watcher: opens the map tab when geo_render queues a
- * descriptor. Descriptors are consumed by the panel itself, which knows its
- * session and only pulls items belonging to that conversation.
+ * Session that owns the visible right sidebar. The host renders this attribute,
+ * so it is the reliable way to avoid opening another session's tab. When
+ * several sidebars are mounted, prefer the one with a non-zero layout box.
+ */
+function activeSidebarSession(): string | undefined {
+  if (typeof document === 'undefined') return undefined
+  const owners = document.querySelectorAll('[data-sidebar-right-session]')
+  let fallback: string | undefined
+  for (const owner of owners) {
+    const id = owner.getAttribute('data-sidebar-right-session')
+    if (!id) continue
+    if (!fallback) fallback = id
+    const rect = owner.getBoundingClientRect()
+    if (rect.width > 0 && rect.height > 0) return id
+  }
+  // A single collapsed sidebar is still unambiguous.
+  return owners.length === 1 ? fallback : undefined
+}
+
+/**
+ * Always-on pending watcher: opens the map tab when the current session has a
+ * new queued descriptor. It never consumes descriptors; the panel consumes and
+ * acknowledges them, so this stays a cheap session-scoped count probe.
  */
 function startPendingWatcher(openTab: () => void): () => void {
   if (watcherStarted) return () => {}
   watcherStarted = true
 
   const bridge = createHostBridge()
-  let since = 0
+  let lastSession: string | undefined
+  let lastSeq = 0
   let stopped = false
 
   const timer = setInterval(() => {
     if (stopped) return
     void (async () => {
       try {
-        const response = await bridge.pending(since)
-        if (response.items.length === 0) return
-        since = response.items[response.items.length - 1]!.ts
+        const session = activeSidebarSession()
+        // 无法确定会话归属时不开页签，避免把别的会话的任务弹到当前会话。
+        if (!session) return
+        if (session !== lastSession) {
+          lastSession = session
+          lastSeq = 0
+        }
+        const head = await bridge.pendingHead(session)
+        if (!head.ok || head.count === 0) return
+        if (head.latestSeq === lastSeq) return
+        lastSeq = head.latestSeq
         openTab()
       } catch {
         // Host may still be starting; retry on the next tick.

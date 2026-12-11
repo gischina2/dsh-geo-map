@@ -7,12 +7,12 @@
 ## 功能
 
 - **13 类数据**：GeoJSON、Shapefile、FileGDB、CSV、GeoTIFF、XYZ、WMS、WMTS、3D Tiles、MapServer、FeatureServer、ImageServer、SceneServer。
-- **四种入口**：添加文件（上传 / 拖拽）、从工作区选择、远程 URL、粘贴 JSON。
+- **四种入口**：从文件添加（上传 / 拖拽）、从URL添加、从工作区添加、从JSON添加；另有**底图配置**。
 - **图层管理**：同一数据源分组；绘制顺序视图可拖拽排序，数据源视图按添加顺序显示；支持去重、显隐、透明度、颜色、点/线/面符号、重命名、刷新、定位、移除；悬停查看完整来源。
 - **属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）。
 - **导出**：矢量图层可导出 GeoJSON；安装可选依赖 `gdal-async` 后支持 Shapefile（`.zip`）。
 - **会话隔离与离线**：图层列表按会话保存并在刷新后恢复；ArcGIS SDK、资源与字体均由插件自身提供。
-- **底图**：内置天地图矢量 / 影像两个不可移除底图，tk 可替换；支持自定义 WMTS / XYZ / TMS / ArcGIS MapServer 缓存底图。
+- **底图**：内置天地图矢量 / 影像两个不可移除底图，tk 可替换；支持自定义 GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS 缓存底图。
 - **智能体工具**：`geo_probe` 识别数据并返回描述，`geo_render` 推送到面板并等待渲染回执（状态、要素数、范围、WKID）。
 
 ## 支持的数据
@@ -35,11 +35,22 @@
 
 ### 坐标系
 
+- 二维 `MapView` 始终固定为 Web Mercator（EPSG:3857），初始是否有底图不影响视图坐标系。工具条支持“自动 / 2D / 3D”：自动模式下 SceneServer、3D Tiles 或启用地形的 DEM 触发 `SceneView`，也可手动强制二维或三维。
 - Shapefile 按 `.prj`、FileGDB 按数据集坐标系自动转换到 WGS84。
-- GeoJSON 若带旧版 `crs` 成员（如 `EPSG:4547`），宿主会用 `proj4` 动态投影到 WGS84；未声明时按 GeoJSON 规范视为 WGS84。
-- CSV 的经纬度列按 WGS84 处理；WKT 列可通过工具参数 `crs` 指定源坐标系。
-- GeoTIFF 在宿主切片时转换，仅支持 EPSG:3857/4326/4490/4214；侧车 `.prj` 中的投影通过 proj4 / gdal-async 反查 EPSG。
-- XYZ / WMTS 使用服务自身瓦片网格（通常为 Web Mercator），无法在浏览器端重投影；WMS 与 ArcGIS 服务由服务端按视图坐标系出图。
+- 本地和 URL GeoJSON 若带旧版 `crs` 成员（如 `EPSG:4547`），宿主会用 `proj4` 动态投影到 WGS84；未声明时按 GeoJSON 规范视为 WGS84，不猜测坐标系。
+- CSV 的坐标列和 WKT 列都可通过 `crs` 指定源坐标系；声明非 WGS84 时由宿主转换为 GeoJSON，未声明时按 WGS84 处理。
+- GeoTIFF 在宿主切片时转换，仅支持 EPSG:3857/4326/4490/4214；侧车 `.prj` 中的投影通过 proj4 / gdal-async 反查 EPSG。前端使用显式的 3857 `TileInfo` 和范围，descriptor bbox 始终保存 WGS84 供定位。
+- XYZ / WMTS / 缓存 MapServer 使用固定瓦片网格，无法动态重投影，加载前会校验 Web Mercator 兼容性；WMS、FeatureServer 与动态 ArcGIS 服务由服务端或 ArcGIS 按视图坐标系处理。
+- SceneServer / 3D Tiles 保留服务自身的空间参考、原点和变换矩阵，不经过普通矢量重投影。
+
+### DEM 影像与三维地形
+
+- 在 GeoTIFF / ImageServer 图层的样式设置中选择“数据用途”：普通影像或高程数据（DEM）。不会仅凭单波段自动认定为 DEM。
+- 二维 DEM 使用全图采样统计、2%–98% 拉伸范围和统一高程色带；NoData 透明，不再按每张瓦片单独归一化。
+- 三维 DEM 可同时显示高程色带和启用“作为地形高程”。本地 GeoTIFF 通过 `BaseElevationLayer` 请求 `/dsh-geo/elevation/{jobId}/{level}/{row}/{col}.bin`，返回 Float32 数值而非 PNG，并加入 `map.ground.layers`，因此会产生真实地形起伏。
+- 高程 ImageServer 在三维中使用原生 `ElevationLayer`；同一个服务在二维仍只能作为影像显示，没有地形。
+- 高度单位支持米和英尺（英尺自动乘以 0.3048）；高程瓦片使用最近邻，避免 NoData 被普通双线性混插成有效高度。垂直基准不会被猜测或自动转换。
+- 第一版只允许一个活动地形源，启用新地形会替换旧地形；图层管理显示当前地形。删除图层或重载会复用稳定 jobId 并关闭旧 GeoTIFF 文件句柄，不使用定时清理。
 
 ## 环境要求
 
@@ -59,7 +70,7 @@ dsh plugin add dsh-geo-map
 需要固定版本时：
 
 ```sh
-dsh plugin add dsh-geo-map@0.3.8
+dsh plugin add dsh-geo-map@0.4.0
 ```
 
 也可以直接从 GitHub 安装：
@@ -145,17 +156,24 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 - 每台客户端都需要支持 WebGL2 的浏览器与显卡驱动。
 - 数据 URL 由客户端浏览器直接访问；仅服务器可达的数据源请先上传，或让 `geo_probe` 通过 `path` / `attachmentId` 由宿主读取。
 - 天地图切片由服务器代理，服务器需能访问 `tianditu.gov.cn`。
-- `/dsh-geo/tianditu/*`、`/dsh-geo/tiles/*` 为兼容 ArcGIS 切片加载器不校验会话，其余 `/dsh-geo/api/*` 需要会话；请仅在可信局域网使用，或在前置反向代理上加认证。
+- `/dsh-geo/tianditu/*`、`/dsh-geo/tiles/*`、`/dsh-geo/elevation/*` 为兼容 ArcGIS 切片加载器不校验会话，其余 `/dsh-geo/api/*` 需要会话；请仅在可信局域网使用，或在前置反向代理上加认证。
 - 多用户共享时图层列表按会话隔离，底图配置与 tk 全服务器共享。
 
 ## 使用
 
 ### 加载数据
 
-- **添加文件**：支持 GeoJSON、Shapefile zip、CSV、GeoTIFF、FileGDB zip；按内容识别格式。Shapefile 和 FileGDB 必须打包上传（浏览器不能选文件夹），工作区中可直接选解压后的 `.shp` 或 `.gdb` 目录。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
-- **从工作区选择**：支持 `.geojson`、`.zip`、`.csv`、`.shp`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录；只列出可加载的文件。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用添加文件。
-- **远程 URL**：按扩展名、切片模板或服务元数据识别；WMS / WMTS 会读取图层列表。
-- **粘贴 JSON**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
+- **从文件添加**：支持 FileGDB(zip)、Shapefile(zip)、GeoTIFF、GeoJSON、CSV；按内容识别格式。Shapefile 和 FileGDB 必须打包上传（浏览器不能选文件夹），工作区中可直接选解压后的 `.shp` 或 `.gdb` 目录。文件保存在工作区 `.dsh-geo/uploads`（不可写时回退插件持久化目录），刷新或重启后仍可恢复。
+- **从工作区添加**：支持 `.geojson`、`.zip`、`.csv`、`.shp`、`.tif`、`.tiff`、`.cog` 以及 `.gdb` 目录；只列出可加载的文件。超过 64 MB 的 zip 只按扩展名当作 Shapefile，FileGDB 压缩包可能误判，建议改用从文件添加。
+- **从URL添加**：先选择数据类型（自动识别 / GeoScene MapServer / GeoScene FeatureServer / GeoScene ImageServer / GeoScene SceneServer / 3D Tiles / OGC WMS / OGC WMTS / 切片图层（XYZ、TMS） / GeoJSON / CSV），再填写该类型参数；自动识别按扩展名、切片模板或服务元数据判断，WMS / WMTS 会读取图层列表。手动指定类型时即使探测失败也可按填写参数加载。Shapefile、FileGDB、GeoTIFF 不支持 URL 加载，请使用“从文件添加”。
+  - GeoScene Server：Layer ID、Token。
+  - 3D Tiles：tileset.json 地址。
+  - OGC WMS：图层、版本、样式、格式、透明背景。
+  - OGC WMTS：Layer、Style、TileMatrixSet、Format、KVP / RESTful。
+  - 切片图层（XYZ、TMS）：瓦片方案、瓦片大小、最小 / 最大层级、子域名。
+  - GeoScene ImageServer：用途、是否作为三维地形。
+  - 通用：CRS 与请求头（每行 `Key: Value` 或 JSON）。
+- **从JSON添加**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
 
 ### 图层管理
 
@@ -175,14 +193,15 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 
 导出由宿主读取原始数据源，因此 URL 添加的 GeoJSON / CSV 也能导出（要求宿主可访问）；WMS、WMTS、XYZ、MapServer、FeatureServer、ImageServer、SceneServer、3D Tiles、GeoTIFF 会置灰不可导出。
 
-### 底图
+### 底图配置
 
-点击工具条 **底图**：
+点击工具条 **底图配置**：
 
 - **天地图 tk**：内置可用，粘贴新 tk 即可替换；tk 保存在宿主，代理注入，浏览器不接触明文。
-- **自定义底图**：WMTS、XYZ、TMS 或缓存 ArcGIS MapServer，填写地址加入列表，保存后立即生效。
-- **固定项**：天地图矢量 / 影像不可移除。
-- **地址规则**：WMTS 填服务地址 + Layer 或含 `{level}/{col}/{row}` 的模板；XYZ 填切片根地址或 `{z}/{x}/{y}` 模板；TMS 填切片根地址（行号自动翻转）；MapServer 填缓存服务根地址。
+- **自定义底图**：GeoScene MapServer、GeoScene ImageServer、XYZ/TMS 或 OGC WMTS，填写地址加入列表，保存后立即生效。仅支持 Web Mercator（EPSG:3857）；XYZ/TMS 按 3857 处理，WMTS 读取 Capabilities 校验 TileMatrixSet，MapServer 校验缓存标记与 `tileInfo.spatialReference`，ImageServer 校验缓存 `tileInfo` 与坐标系，不兼容时保存前直接报错。
+- **固定项**：天地图矢量 / 影像不可移除；使用 `_w` Web Mercator 服务，`_c` 经纬度服务不适用于当前视图。
+- **地址规则**：WMTS 填服务地址 + Layer 或含 `{level}/{col}/{row}` 的模板；XYZ/TMS 填切片根地址或 `{z}/{x}/{y}` 模板（TMS 行号自动翻转）；GeoScene MapServer / ImageServer 填缓存服务根地址。
+- **离线与内网**：检测到无网络、或天地图服务不可达（例如已接入局域网但未连接互联网）、或在配置中设置了 `offline.allowOnlineBasemap: false` 时，底图切换器中的“天地图矢量”“天地图影像”会自动置灰不可选；若当前正选中它们，会自动回退到第一个可用的自定义底图，没有可用底图时则清空底图并提示添加内网底图。此时仍可在「底图配置」中添加内网自定义底图，当元数据探测因断网或缺少 CORS 而失败时不会阻塞保存，确保离线环境也能完成底图配置。
 
 ### 智能体工具
 
@@ -190,12 +209,16 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 | --- | --- |
 | `geo_probe` | 将文件路径、对话附件或 URL 解析为 `GeoLayerDescriptor`；相对路径按会话工作区解析，越界拒绝。 |
 | `geo_render` | 将描述入队并渲染，地图面板未打开时自动打开；最多等待 12 秒返回回执（状态、要素数、范围、WKID），无面板连接时返回 `pending`，下次打开面板自动消费。 |
+| `geo_status` | 查询渲染状态：传 `id` 查看该图层最近的图层/地形回执；不传则返回最近回执与本会话未消费任务，不修改图层。 |
+| `geo_update` | 修改已存在图层的 `title`、`opacity`、`visible`、`renderer`、`viewType` 等属性，`patch` 浅合并到原 descriptor，无需重新探测。 |
+| `geo_remove` | 从地图面板与图层列表移除指定图层；图层不存在时返回 `skipped`，不报错。 |
+| `geo_gdb_layers` | 列出 FileGDB（`.gdb` 目录或含 `.gdb` 的 zip）内部图层名，供 `filegdb.layerName` 使用。 |
 
-两个工具都没有界面，只在对话中由智能体调用；相同数据源会自动跳过。
+以上工具都没有界面，只在对话中由智能体调用；相同数据源会自动跳过。
 
 ## 配置
 
-配置写入 `~/.dsh/dsh-geo-map/config.json`，可用 `DSH_GEO_CONFIG` 覆盖；通常通过 **底图** 弹窗管理。
+配置写入 `~/.dsh/dsh-geo-map/config.json`，可用 `DSH_GEO_CONFIG` 覆盖；通常通过 **底图配置** 弹窗管理。
 
 - `tianditu.*`：`key`（内置）、`enabled`（`true`）、`defaultLayer`（`vec` / `img` / `ter`）、`withAnnotation`（`true`）、`protocol`（`https`）、`proxy`（`true`）、`referer`（可选）。
 - `offline.*`：`allowOnlineBasemap`（`true`）、`fallbackBasemap`（`none` 或 `grid`）。
@@ -233,3 +256,8 @@ npm run dev          # 独立演示页 127.0.0.1:5173
 ## 许可证
 
 MIT
+
+---
+
+- **作者**：易智瑞西安
+- **邮件**：liwei@geoscene.cn

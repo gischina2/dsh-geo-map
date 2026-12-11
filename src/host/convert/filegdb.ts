@@ -167,6 +167,24 @@ export async function convertFileGdb(
       } catch {
         layer = undefined
       }
+      // 明确指定的图层不存在时必须报错，不能静默回退到第一个图层，
+      // 否则用户会以为打开的是所选图层。
+      if (!layer) {
+        const names: string[] = []
+        for (let index = 0; index < layerCount; index += 1) {
+          try {
+            const name = dataset.layers.get(index)?.name
+            if (name) names.push(name)
+          } catch {
+            // 忽略无法读取的图层名。
+          }
+        }
+        throw geoError(
+          'INVALID_REF',
+          `FileGDB 中不存在图层 ${layerName}`,
+          names.length > 0 ? `可选图层：${names.join('、')}` : '请先调用 geo_gdb_layers 列出图层',
+        )
+      }
     }
     layer ??= dataset.layers.get(0)
 

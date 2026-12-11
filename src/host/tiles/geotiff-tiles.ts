@@ -12,6 +12,8 @@ const ORIGIN = 20037508.342789244
 export interface RasterJobInternal {
   id: string
   filePath: string
+  /** GeoTIFF 文件对象，移除图层时必须 close() 释放 Windows 文件句柄。 */
+  tiff: any
   image: any
   /** Raster bounds in the source CRS. */
   bbox: BBox
@@ -23,45 +25,21 @@ export interface RasterJobInternal {
   height: number
   bands: number
   nodata?: number
+  rasterRole: 'imagery' | 'elevation'
+  verticalUnit: 'meter' | 'foot'
+  /** 1-based band selection; undefined means all bands in source order. */
+  samples?: number[]
+  /** Optional custom colour ramp for single-band rasters. */
+  colorRamp?: string[]
+  /** Caller-provided NoData override. */
+  nodataOverride?: number
+  /** 全图采样得到的高程拉伸范围，所有瓦片共用，避免逐瓦片色差。 */
+  elevationRange?: [number, number]
   minZoom: number
   maxZoom: number
   createdAt: number
-  /** 最后一次被请求 tile 的时间（毫秒），用于超时清理。 */
   lastAccessed: number
   cache: Map<string, Buffer>
-}
-
-/**
- * 清理长时间没人访问的 GeoTIFF 渲染任务。
- * 默认策略：createdAt 或 lastAccessed 超过 maxAgeMs，且 cache 已空。
- * 返回被清理的 job 数量。
- */
-export function cleanupStaleJobs(
-  jobs: Map<string, RasterJobInternal>,
-  maxAgeMs = 1000 * 60 * 30,
-): number {
-  const now = Date.now()
-  let cleaned = 0
-  for (const [id, job] of jobs) {
-    const idleMs = now - job.lastAccessed
-    if (idleMs > maxAgeMs) {
-      try {
-        // geotiff.js image 可能持有 file handle，尝试释放
-        if (typeof job.image?.getCurrentSource === 'function') {
-          try {
-            job.image.getCurrentSource()?.close?.()
-          } catch {
-            // 忽略关闭错误
-          }
-        }
-      } catch {
-        // image.close 不存在或报错 → 忽略
-      }
-      jobs.delete(id)
-      cleaned++
-    }
-  }
-  return cleaned
 }
 
 function mercatorToLonLat(x: number, y: number): [number, number] {
@@ -96,6 +74,26 @@ function toUint8(data: ArrayLike<number>): Uint8Array {
     output[index] = Number.isFinite(value) ? Math.max(0, Math.min(255, Math.round(((value - min) / span) * 255))) : 0
   }
   return output
+}
+
+async function sampleElevationRange(image: any, nodata?: number): Promise<[number, number] | undefined> {
+  try {
+    const rasters = await image.readRasters({ width: 64, height: 64, samples: [0], interleave: true, resampleMethod: 'nearest' })
+    const data: ArrayLike<number> = Array.isArray(rasters) ? rasters[0] : rasters
+    const values: number[] = []
+    for (let index = 0; index < data.length; index += 1) {
+      const value = Number(data[index])
+      if (!Number.isFinite(value) || (nodata !== undefined && value === nodata)) continue
+      values.push(value)
+    }
+    if (values.length === 0) return undefined
+    values.sort((a, b) => a - b)
+    const low = values[Math.floor((values.length - 1) * 0.02)]!
+    const high = values[Math.floor((values.length - 1) * 0.98)]!
+    return low === high ? [low, low + 1] : [low, high]
+  } catch {
+    return undefined
+  }
 }
 
 /** 同目录侧车文件（.tfw + .prj）解析结果。 */
@@ -222,7 +220,21 @@ function mergeAffine(
   return null
 }
 
-export async function openRasterJob(filePath: string, jobId: string, maxPixels: number): Promise<RasterJobInternal> {
+export interface RasterJobOptions {
+  /** 1-based band list. */
+  bands?: number[]
+  nodata?: number
+  colorRamp?: string[]
+}
+
+export async function openRasterJob(
+  filePath: string,
+  jobId: string,
+  maxPixels: number,
+  rasterRole: 'imagery' | 'elevation' = 'imagery',
+  verticalUnit: 'meter' | 'foot' = 'meter',
+  options: RasterJobOptions = {},
+): Promise<RasterJobInternal> {
   let tiff: any
   let image: any
   try {
@@ -232,8 +244,9 @@ export async function openRasterJob(filePath: string, jobId: string, maxPixels: 
     throw geoError('CONVERT_FAILED', `GeoTIFF 打开失败: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  const width = image.getWidth() as number
-  const height = image.getHeight() as number
+  try {
+    const width = image.getWidth() as number
+    const height = image.getHeight() as number
   if (width * height > maxPixels) {
     throw geoError('LIMIT_EXCEEDED', `栅格像素数超过限制: ${width * height} > ${maxPixels}`)
   }
@@ -348,10 +361,16 @@ export async function openRasterJob(filePath: string, jobId: string, maxPixels: 
   } catch {
     nodata = undefined
   }
+  const effectiveNodata = options.nodata !== undefined ? options.nodata : nodata
+  const samples =
+    options.bands && options.bands.length > 0
+      ? options.bands.filter(band => Number.isInteger(band) && band >= 1 && band <= (image.getSamplesPerPixel() as number))
+      : undefined
 
   return {
     id: jobId,
     filePath,
+    tiff,
     image,
     bbox: sourceBbox,
     extentWgs84,
@@ -359,14 +378,42 @@ export async function openRasterJob(filePath: string, jobId: string, maxPixels: 
     is4326,
     width,
     height,
-    bands: image.getSamplesPerPixel() as number,
-    nodata,
+    bands: samples ? samples.length : (image.getSamplesPerPixel() as number),
+    nodata: effectiveNodata,
+    rasterRole,
+    verticalUnit,
+    ...(samples ? { samples } : {}),
+    ...(options.colorRamp && options.colorRamp.length > 0 ? { colorRamp: options.colorRamp } : {}),
+    ...(options.nodata !== undefined ? { nodataOverride: options.nodata } : {}),
+    elevationRange:
+      rasterRole === 'elevation' ? await sampleElevationRange(image, effectiveNodata) : undefined,
     minZoom: 0,
     maxZoom: 18,
     createdAt: Date.now(),
     lastAccessed: Date.now(),
     cache: new Map(),
   }
+  } catch (error) {
+    try {
+      await tiff.close()
+    } catch {
+      // 保留原始校验错误。
+    }
+    throw error
+  }
+}
+
+/** Parse `['#000000', '#ffffff']` into RGB triples; invalid entries are dropped. */
+function parseColorRamp(ramp?: string[]): Array<[number, number, number]> | undefined {
+  if (!ramp || ramp.length === 0) return undefined
+  const colors: Array<[number, number, number]> = []
+  for (const item of ramp) {
+    const match = /^#?([0-9a-f]{6})$/i.exec(item.trim())
+    if (!match) continue
+    const value = Number.parseInt(match[1]!, 16)
+    colors.push([(value >> 16) & 255, (value >> 8) & 255, value & 255])
+  }
+  return colors.length > 0 ? colors : undefined
 }
 
 /** Pure-JS PNG encoder (pngjs); keeps the plugin free of native build steps. */
@@ -380,13 +427,14 @@ export async function transparentPng(size: number): Promise<Buffer> {
   return Promise.resolve(encodePng(size, Buffer.alloc(size * size * 4)))
 }
 
-export async function renderRasterTile(job: RasterJobInternal, level: number, col: number, row: number, size = 256): Promise<Buffer> {
-  // 每次 tile 请求都更新 lastAccessed，清理器据此判断"活跃 job"。
-  job.lastAccessed = Date.now()
-  const cacheKey = `${level}/${col}/${row}`
-  const cached = job.cache.get(cacheKey)
-  if (cached) return cached
-
+async function readRasterWindow(
+  job: RasterJobInternal,
+  level: number,
+  col: number,
+  row: number,
+  size: number,
+  resampleMethod: 'bilinear' | 'nearest' = 'bilinear',
+): Promise<{ data: ArrayLike<number>; bands: number } | null> {
   const tileSpan = (2 * ORIGIN) / 2 ** level
   const minX = -ORIGIN + col * tileSpan
   const maxX = minX + tileSpan
@@ -413,11 +461,7 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
   }
 
   const [bx0, by0, bx1, by1] = job.bbox
-  if (sx1 < bx0 || sx0 > bx1 || sy1 < by0 || sy0 > by1) {
-    const empty = await transparentPng(size)
-    job.cache.set(cacheKey, empty)
-    return empty
-  }
+  if (sx1 < bx0 || sx0 > bx1 || sy1 < by0 || sy0 > by1) return null
 
   const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
   const px0 = clamp(((sx0 - bx0) / (bx1 - bx0)) * job.width, 0, job.width)
@@ -425,11 +469,7 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
   const py0 = clamp(((by1 - sy1) / (by1 - by0)) * job.height, 0, job.height)
   const py1 = clamp(((by1 - sy0) / (by1 - by0)) * job.height, 0, job.height)
 
-  if (px1 - px0 < 0.5 || py1 - py0 < 0.5) {
-    const empty = await transparentPng(size)
-    job.cache.set(cacheKey, empty)
-    return empty
-  }
+  if (px1 - px0 < 0.5 || py1 - py0 < 0.5) return null
 
   let rasters: any
   try {
@@ -438,14 +478,31 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
       width: size,
       height: size,
       interleave: true,
-      resampleMethod: 'bilinear',
+      resampleMethod,
+      // geotiff readRasters uses 0-based sample indexes.
+      ...(job.samples ? { samples: job.samples.map(band => band - 1) } : {}),
     })
   } catch (error) {
     throw geoError('TILE_FAILED', `瓦片读取失败: ${error instanceof Error ? error.message : String(error)}`)
   }
 
   const data: ArrayLike<number> = Array.isArray(rasters) ? rasters[0] : rasters
-  const bands = job.bands
+  return { data, bands: job.bands }
+}
+
+export async function renderRasterTile(job: RasterJobInternal, level: number, col: number, row: number, size = 256): Promise<Buffer> {
+  job.lastAccessed = Date.now()
+  const cacheKey = `${level}/${col}/${row}`
+  const cached = job.cache.get(cacheKey)
+  if (cached) return cached
+
+  const raster = await readRasterWindow(job, level, col, row, size)
+  if (!raster) {
+    const empty = await transparentPng(size)
+    job.cache.set(cacheKey, empty)
+    return empty
+  }
+  const { data, bands } = raster
   let png: Buffer
 
   if (bands >= 3) {
@@ -459,14 +516,40 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
     }
     png = encodePng(size, rgba)
   } else {
-    const gray = toUint8(data)
+    const gray = job.rasterRole === 'elevation' && !job.colorRamp ? toUint8(data) : undefined
     const rgba = Buffer.alloc(size * size * 4)
+    const range = job.elevationRange ?? [0, 1]
+    const customRamp = parseColorRamp(job.colorRamp)
+    const stops = customRamp ?? [
+      [0, 43, 131, 186],
+      [0.25, 171, 221, 164],
+      [0.5, 255, 255, 191],
+      [0.75, 253, 174, 97],
+      [1, 215, 25, 28],
+    ]
     for (let index = 0; index < size * size; index += 1) {
-      const value = gray[index] ?? 0
-      rgba[index * 4] = value
-      rgba[index * 4 + 1] = value
-      rgba[index * 4 + 2] = value
-      rgba[index * 4 + 3] = job.nodata !== undefined && Number(data[index]) === job.nodata ? 0 : 255
+      const raw = Number(data[index])
+      const invalid = !Number.isFinite(raw) || (job.nodata !== undefined && raw === job.nodata)
+      if (gray) {
+        const value = gray[index] ?? 0
+        rgba[index * 4] = value
+        rgba[index * 4 + 1] = value
+        rgba[index * 4 + 2] = value
+      } else if (!invalid) {
+        const t = Math.max(0, Math.min(1, (raw - range[0]) / (range[1] - range[0] || 1)))
+        const position = t * (stops.length - 1)
+        const lower = Math.max(0, Math.min(stops.length - 1, Math.floor(position)))
+        const upper = Math.min(stops.length - 1, lower + 1)
+        const ratio = position - lower
+        const low = stops[lower] as number[]
+        const high = stops[upper] as number[]
+        for (let channel = 0; channel < 3; channel += 1) {
+          const lowColor = customRamp ? low[channel]! : low[channel + 1]!
+          const highColor = customRamp ? high[channel]! : high[channel + 1]!
+          rgba[index * 4 + channel] = Math.round(lowColor * (1 - ratio) + highColor * ratio)
+        }
+      }
+      rgba[index * 4 + 3] = invalid ? 0 : 255
     }
     png = encodePng(size, rgba)
   }
@@ -477,4 +560,57 @@ export async function renderRasterTile(job: RasterJobInternal, level: number, co
   }
   job.cache.set(cacheKey, png)
   return png
+}
+
+function encodeElevationTile(
+  size: number,
+  noDataValue: number,
+  values?: (index: number) => number,
+): Buffer {
+  // 16 字节头：width UInt32LE、height UInt32LE、noDataValue Float64LE；随后是 Float32LE 高程。
+  const output = Buffer.alloc(16 + size * size * 4)
+  output.writeUInt32LE(size, 0)
+  output.writeUInt32LE(size, 4)
+  output.writeDoubleLE(noDataValue, 8)
+  for (let index = 0; index < size * size; index += 1) {
+    output.writeFloatLE(values ? values(index) : noDataValue, 16 + index * 4)
+  }
+  return output
+}
+
+export function emptyElevationTile(size = 256, noDataValue = -9999): Buffer {
+  return encodeElevationTile(size, noDataValue)
+}
+
+/** 输出原始数值高程，而不是 PNG 颜色；仅供 BaseElevationLayer.fetchTile 使用。 */
+export async function renderElevationTile(
+  job: RasterJobInternal,
+  level: number,
+  col: number,
+  row: number,
+  size = 256,
+): Promise<Buffer> {
+  job.lastAccessed = Date.now()
+  const cacheKey = `elevation/${level}/${col}/${row}`
+  const cached = job.cache.get(cacheKey)
+  if (cached) return cached
+
+  const noDataValue = job.nodata ?? -9999
+  // 高程不能用普通双线性混插 NoData；先用最近邻保证无效像元语义不扩散。
+  const raster = await readRasterWindow(job, level, col, row, size, 'nearest')
+  const scale = job.verticalUnit === 'foot' ? 0.3048 : 1
+  const output = raster
+    ? encodeElevationTile(size, noDataValue, index => {
+        const raw = Number(raster.data[index * raster.bands])
+        if (!Number.isFinite(raw) || (job.nodata !== undefined && raw === job.nodata)) return noDataValue
+        return raw * scale
+      })
+    : emptyElevationTile(size, noDataValue)
+
+  if (job.cache.size > 512) {
+    const first = job.cache.keys().next().value
+    if (first !== undefined) job.cache.delete(first)
+  }
+  job.cache.set(cacheKey, output)
+  return output
 }

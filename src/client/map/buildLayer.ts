@@ -3,6 +3,7 @@ import type { GeoLayerDescriptor, GeoRef } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
 import type { HostBridge } from '../hostBridge'
 import { applyRenderer } from './renderers'
+import { assertWebMercatorTileInfo, assertWmtsWebMercator } from '../tianditu'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -10,6 +11,7 @@ export interface BuildLayerOptions {
   arcgis: ArcgisModule
   bridge: HostBridge
   signal?: AbortSignal
+  viewType?: '2d' | '3d'
 }
 
 export function refUrl(ref: GeoRef): string {
@@ -33,7 +35,52 @@ function appendQuery(url: string, params: Record<string, string>): string {
   return parsed.toString()
 }
 
-async function fetchArcgisJson(url: string, signal?: AbortSignal, timeoutMs = 4000): Promise<any | null> {
+function isWgs84(crs?: string): boolean {
+  if (!crs) return true
+  const normalized = crs.trim().toLowerCase()
+  return /(^|[^0-9])4326([^0-9]|$)/.test(normalized) || /crs:?84/.test(normalized)
+}
+
+const WEB_MERCATOR_ORIGIN = 20037508.342789244
+
+function wgs84ToWebMercator(lon: number, lat: number): [number, number] {
+  const x = (lon / 180) * WEB_MERCATOR_ORIGIN
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat))
+  const y = (Math.log(Math.tan(Math.PI / 4 + (clampedLat * Math.PI) / 360)) / Math.PI) * WEB_MERCATOR_ORIGIN
+  return [x, y]
+}
+
+/** 给 ArcGIS REST 服务拼接 token 与自定义 query（例如 `?token=...`）。 */
+function arcgisQueryUrl(url: string, descriptor: GeoLayerDescriptor): string {
+  const params = descriptor.arcgis?.query ?? {}
+  const token = descriptor.arcgis?.token
+  if (Object.keys(params).length === 0 && !token) return url
+  return appendQuery(url, { ...params, ...(token ? { token } : {}) })
+}
+
+/** URL GeoJSON 也要识别 GeoJSON 2008 的旧版 crs；读取失败时交给 ArcGIS 返回原错误。 */
+async function readRemoteGeoJsonCrs(
+  url: string,
+  signal?: AbortSignal,
+  headers?: Record<string, string>,
+): Promise<string | undefined> {
+  try {
+    const response = await fetch(url, { signal, credentials: 'same-origin', headers })
+    if (!response.ok) return undefined
+    const data = await response.json()
+    const name = data?.crs?.properties?.name ?? (typeof data?.crs === 'string' ? data.crs : undefined)
+    return typeof name === 'string' && name.trim() ? name.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function fetchArcgisJson(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = 4000,
+  extraHeaders?: Record<string, string>,
+): Promise<any | null> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   const onAbort = () => controller.abort()
@@ -42,7 +89,7 @@ async function fetchArcgisJson(url: string, signal?: AbortSignal, timeoutMs = 40
     const response = await fetch(appendQuery(url, { f: 'json' }), {
       signal: controller.signal,
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...(extraHeaders ?? {}) },
     })
     if (!response.ok) return null
     return await response.json()
@@ -80,9 +127,12 @@ interface SimpleField {
  * GeoJSONLayer only exposes properties in popups/hitTest when its fields are
  * declared up front, so sample the source to build a field list.
  */
-async function inferGeoJsonFields(url: string): Promise<SimpleField[] | undefined> {
+async function inferGeoJsonFields(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<SimpleField[] | undefined> {
   try {
-    const response = await fetch(url, { credentials: 'same-origin' })
+    const response = await fetch(url, { credentials: 'same-origin', headers })
     if (!response.ok) return undefined
     const data = await response.json()
     const features: any[] = Array.isArray(data?.features) ? data.features.slice(0, 50) : []
@@ -171,9 +221,13 @@ function pickDelimiter(line: string, declared?: string): string {
 }
 
 /** CSVLayer needs explicit fieldInfos before loading, so read the header and sample values. */
-async function inferCsvFields(url: string, declared?: string): Promise<SimpleField[] | undefined> {
+async function inferCsvFields(
+  url: string,
+  declared?: string,
+  headers?: Record<string, string>,
+): Promise<SimpleField[] | undefined> {
   try {
-    const response = await fetch(url, { credentials: 'same-origin' })
+    const response = await fetch(url, { credentials: 'same-origin', headers })
     if (!response.ok) return undefined
     const text = (await response.text()).replace(/^\uFEFF/, '')
     const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0).slice(0, 51)
@@ -205,13 +259,19 @@ async function inferCsvFields(url: string, declared?: string): Promise<SimpleFie
   }
 }
 
-async function buildVector(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor, url: string, kind: 'geojson' | 'csv' | 'feature'): Promise<any> {
+async function buildVector(
+  arcgis: ArcgisModule,
+  descriptor: GeoLayerDescriptor,
+  url: string,
+  kind: 'geojson' | 'csv' | 'feature',
+  headers?: Record<string, string>,
+): Promise<any> {
   const title = descriptor.title
   const opacity = descriptor.opacity
   const visible = descriptor.visible
 
   if (kind === 'geojson') {
-    const fields = await inferGeoJsonFields(url)
+    const fields = await inferGeoJsonFields(url, headers)
     const layer = new arcgis.GeoJSONLayer({
       url,
       title,
@@ -259,7 +319,7 @@ async function buildVector(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor,
   }
 
   const csv = descriptor.csv
-  const csvFields = await inferCsvFields(url, csv?.delimiter)
+  const csvFields = await inferCsvFields(url, csv?.delimiter, headers)
   const layer = new arcgis.CSVLayer({
     url,
     title,
@@ -286,13 +346,34 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
   const { arcgis, bridge, signal } = options
   let d = descriptor
 
+  if (options.viewType === '2d' && (d.sourceType === 'sceneserver' || d.sourceType === 'tiles3d')) {
+    throw geoError('INVALID_REF', `${d.title ?? d.sourceType} 需要三维视图，请切换到自动或三维模式`)
+  }
+  // 二维视图不加载地形，但高程栅格本身仍可作为普通影像图层显示，
+  // 因此不再把 terrainEnabled 当成硬错误，否则图层会直接消失。
+
+  // descriptor.crs 优先；URL 未显式声明时读取旧版 GeoJSON crs 成员。
+  let declaredCrs = d.crs ?? d.geojson?.sourceCrs
+  if (d.sourceType === 'geojson' && d.ref.kind === 'url' && !declaredCrs) {
+    declaredCrs = await readRemoteGeoJsonCrs(d.ref.url, signal, d.ref.headers)
+  }
+
   const needsHost =
     d.ref.kind === 'workspacePath' ||
     d.ref.kind === 'attachment' ||
     d.sourceType === 'shapefile' ||
     d.sourceType === 'filegdb' ||
     d.sourceType === 'geotiff' ||
-    (d.sourceType === 'csv' && d.csv?.geometryKind === 'wkt')
+    (d.sourceType === 'csv' &&
+      (d.csv?.geometryKind === 'wkt' ||
+        d.csv?.hasHeader === false ||
+        Boolean(d.csv?.encoding && !/^utf-?8$/i.test(d.csv.encoding)) ||
+        !isWgs84(declaredCrs))) ||
+    (d.sourceType === 'geojson' &&
+      (d.ref.kind === 'url' || d.ref.kind === 'dataUri') &&
+      !isWgs84(declaredCrs))
+
+  if (declaredCrs && declaredCrs !== d.crs) d = { ...d, crs: declaredCrs }
 
   if (needsHost) {
     signal?.throwIfAborted()
@@ -304,18 +385,21 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
   }
 
   const url = refUrl(d.ref)
+  const headers = d.ref.kind === 'url' ? d.ref.headers : undefined
+  // 服务可能是 ArcGIS（token）或带自定义 query 的 WMS/WMTS；统一拼接后再使用。
+  const serviceUrl = arcgisQueryUrl(url, d)
   const title = d.title
 
   try {
     switch (d.sourceType) {
       case 'geojson':
-        return await buildVector(arcgis, d, url, 'geojson')
+        return await buildVector(arcgis, d, url, 'geojson', headers)
 
       case 'csv':
         if (d.csv?.geometryKind === 'wkt') {
           throw geoError('CONVERT_FAILED', 'WKT CSV 必须由 Host 转换为 GeoJSON')
         }
-        return await buildVector(arcgis, d, url, 'csv')
+        return await buildVector(arcgis, d, url, 'csv', headers)
 
       case 'shapefile':
       case 'filegdb':
@@ -327,27 +411,73 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         const template = rawTemplate.startsWith('http')
           ? rawTemplate
           : `${typeof window !== 'undefined' ? window.location.origin : ''}${rawTemplate.startsWith('/') ? '' : '/'}${rawTemplate}`
-        const extentWgs84 = d.bbox
-          ? new arcgis.Extent({
-              xmin: d.bbox[0],
-              ymin: d.bbox[1],
-              xmax: d.bbox[2],
-              ymax: d.bbox[3],
-              spatialReference: { wkid: 4326 },
-            })
+        const fullExtent = d.bbox
+          ? (() => {
+              const [xmin, ymin] = wgs84ToWebMercator(d.bbox![0], d.bbox![1])
+              const [xmax, ymax] = wgs84ToWebMercator(d.bbox![2], d.bbox![3])
+              return new arcgis.Extent({ xmin, ymin, xmax, ymax, spatialReference: { wkid: 3857 } })
+            })()
           : undefined
+        const tileInfo = new arcgis.TileInfo({
+          dpi: 96,
+          rows: 256,
+          cols: 256,
+          origin: { x: -WEB_MERCATOR_ORIGIN, y: WEB_MERCATOR_ORIGIN, spatialReference: { wkid: 3857 } },
+          spatialReference: { wkid: 3857 },
+          lods: Array.from({ length: 19 }, (_, level) => ({
+            level,
+            resolution: 156543.03392800014 / 2 ** level,
+            scale: 591657527.591555 / 2 ** level,
+          })),
+        })
         const layer = new arcgis.WebTileLayer({
           urlTemplate: template,
           title,
           opacity: d.opacity,
           visible: d.visible,
           copyright: d.metadata?.attribution as string | undefined,
-          fullExtent: extentWgs84,
+          tileInfo,
+          fullExtent,
         })
         return layer
       }
 
       case 'xyz': {
+        // XYZ/TMS 瓦片是固定 Web Mercator 网格；声明 4326 时直接拒绝，避免空白图层。
+        if (d.crs && /(^|[^0-9])(4326|4490|4214)([^0-9]|$)/i.test(d.crs) && !/(3857|102100|102113|900913|mercator)/i.test(d.crs)) {
+          throw geoError(
+            'UNSUPPORTED_FORMAT',
+            `XYZ / TMS 只支持 Web Mercator（EPSG:3857），不支持 ${d.crs}`,
+            '请改用 EPSG:3857 的瓦片服务，或通过 WMS / WMTS 加载',
+          )
+        }
+        const { minZoom, maxZoom, tileSize } = d.xyz ?? {}
+        for (const [label, value] of [['minZoom', minZoom], ['maxZoom', maxZoom]] as const) {
+          if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 30)) {
+            throw geoError('INVALID_REF', `XYZ 的 ${label} 必须是 0..30 的整数`)
+          }
+        }
+        if (minZoom !== undefined && maxZoom !== undefined && minZoom > maxZoom) {
+          throw geoError('INVALID_REF', 'XYZ 的 minZoom 不能大于 maxZoom')
+        }
+        if (tileSize !== undefined && (!Number.isInteger(tileSize) || tileSize <= 0 || tileSize > 4096)) {
+          throw geoError('INVALID_REF', 'XYZ 的 tileSize 必须是 1..4096 的整数')
+        }
+        const levelScale = (level: number) => ((591657527.591555 * 256) / (tileSize ?? 256)) / 2 ** level
+        const tileInfo = tileSize
+          ? new arcgis.TileInfo({
+              dpi: 96,
+              rows: tileSize,
+              cols: tileSize,
+              origin: { x: -WEB_MERCATOR_ORIGIN, y: WEB_MERCATOR_ORIGIN, spatialReference: { wkid: 3857 } },
+              spatialReference: { wkid: 3857 },
+              lods: Array.from({ length: Math.max(18, minZoom ?? 0, maxZoom ?? 0) + 1 }, (_, level) => ({
+                level,
+                resolution: (156543.03392800014 * 256) / tileSize / 2 ** level,
+                scale: levelScale(level),
+              })),
+            })
+          : undefined
         const props = {
           urlTemplate: url,
           subDomains: d.xyz?.subDomains,
@@ -355,6 +485,10 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
           opacity: d.opacity,
           visible: d.visible,
           copyright: d.xyz?.attribution,
+          ...(tileInfo ? { tileInfo } : {}),
+          // ArcGIS minScale 是最近显示比例，maxScale 是最远显示比例，与 zoom 增减方向相反。
+          ...(minZoom !== undefined ? { maxScale: levelScale(minZoom) } : {}),
+          ...(maxZoom !== undefined ? { minScale: levelScale(maxZoom) } : {}),
         }
         return d.xyz?.tileScheme === 'tms' ? tmsLayer(arcgis, props) : new arcgis.WebTileLayer(props)
       }
@@ -364,14 +498,24 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         if (!wms || wms.layers.length === 0) {
           throw geoError('INVALID_REF', 'WMS 缺少 layers')
         }
+        if (wms.styles?.length && wms.styles.length !== wms.layers.length) {
+          throw geoError('INVALID_REF', 'WMS styles 数量必须与 layers 一致，默认样式可用空字符串占位')
+        }
+        const crs = wms.crs ?? d.crs
+        const wkid = crs ? Number(/^(?:EPSG:)?(\d+)$/i.exec(crs.trim())?.[1]) : undefined
+        if (crs && (!Number.isInteger(wkid) || (wkid ?? 0) <= 0)) {
+          throw geoError('INVALID_REF', `WMS CRS ${crs} 无法识别，请使用 EPSG:<数字>`)
+        }
         return new arcgis.WMSLayer({
-          url,
+          url: serviceUrl,
           title,
           opacity: d.opacity,
           visible: d.visible,
           version: wms.version,
           imageFormat: wms.format ?? 'image/png',
-          transparent: wms.transparent ?? true,
+          imageTransparency: wms.transparent ?? true,
+          ...(wkid ? { spatialReference: { wkid } } : {}),
+          ...(wms.styles?.length ? { customLayerParameters: { STYLES: wms.styles.join(',') } } : {}),
           sublayers: wms.layers.map(name => ({ name })),
         })
       }
@@ -379,13 +523,19 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
       case 'wmts': {
         const wmts = d.wmts
         if (!wmts?.layer) throw geoError('INVALID_REF', 'WMTS 缺少 layer')
+        await assertWmtsWebMercator(serviceUrl, wmts.layer, wmts.tileMatrixSet, signal)
         return new arcgis.WMTSLayer({
-          url,
+          url: serviceUrl,
           title,
           opacity: d.opacity,
           visible: d.visible,
           serviceMode: wmts.serviceMode,
-          activeLayer: { id: wmts.layer },
+          activeLayer: {
+            id: wmts.layer,
+            ...(wmts.style ? { styleId: wmts.style } : {}),
+            ...(wmts.tileMatrixSet ? { tileMatrixSetId: wmts.tileMatrixSet } : {}),
+            ...(wmts.format ? { imageFormat: wmts.format } : {}),
+          },
         })
       }
 
@@ -401,12 +551,13 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
       }
 
       case 'mapserver': {
-        const meta = await fetchArcgisJson(url, signal)
-        if (meta?.singleFusedMapCache === true) {
-          return new arcgis.TileLayer({ url, title, opacity: d.opacity, visible: d.visible })
+        const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
+        if (meta?.singleFusedMapCache === true && !d.arcgis?.sublayers?.length) {
+          assertWebMercatorTileInfo(meta, title ?? '缓存 MapServer')
+          return new arcgis.TileLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
         }
         return new arcgis.MapImageLayer({
-          url,
+          url: serviceUrl,
           title,
           opacity: d.opacity,
           visible: d.visible,
@@ -416,21 +567,22 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
 
       case 'featureserver': {
         const layerId = d.arcgis?.layerId ?? 0
-        const base = url.replace(/\/+$/, '')
+        const base = serviceUrl.replace(/\/+$/, '')
         const featureUrl = /\/\d+$/.test(base) ? base : `${base}/${layerId}`
-        return await buildVector(arcgis, d, featureUrl, 'feature')
+        return await buildVector(arcgis, d, featureUrl, 'feature', headers)
       }
 
       case 'imageserver': {
-        const meta = await fetchArcgisJson(url, signal)
+        const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
         if (meta?.singleFusedMapCache === true) {
-          return new arcgis.ImageryTileLayer({ url, title, opacity: d.opacity, visible: d.visible })
+          assertWebMercatorTileInfo(meta, title ?? '缓存 ImageServer')
+          return new arcgis.ImageryTileLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
         }
-        return new arcgis.ImageryLayer({ url, title, opacity: d.opacity, visible: d.visible })
+        return new arcgis.ImageryLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
       }
 
       case 'sceneserver':
-        return new arcgis.SceneLayer({ url, title, opacity: d.opacity, visible: d.visible })
+        return new arcgis.SceneLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
 
       default: {
         const never: never = d.sourceType

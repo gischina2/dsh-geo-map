@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import proj4 from 'proj4'
 import { unzipSync, zipSync } from 'fflate'
 import { writeShapefileZip } from './shapefileExport'
@@ -271,14 +272,23 @@ async function prepareWithHost(
     }
   }
 
-  if (descriptor.sourceType === 'csv' && descriptor.csv?.geometryKind === 'wkt') {
+  if (
+    descriptor.sourceType === 'csv' &&
+    (descriptor.csv?.geometryKind === 'wkt' ||
+      descriptor.csv?.hasHeader === false ||
+      Boolean(descriptor.csv?.encoding && !/^utf-?8$/i.test(descriptor.csv.encoding)) ||
+      !isWgs84(descriptor.crs))
+  ) {
     const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-    const text = await fs.readFile(materialized.path, 'utf8')
+    const bytes = await fs.readFile(materialized.path)
+    const text = new TextDecoder(descriptor.csv?.encoding ?? 'utf-8').decode(bytes)
+    const sourceCrs = descriptor.crs ?? 'EPSG:4326'
+    if (!isWgs84(sourceCrs)) await registerProj4(sourceCrs)
     const collection = convertCsvToGeoJson(
       text,
-      { ...descriptor.csv, geometryKind: 'wkt' },
+      descriptor.csv ?? { geometryKind: 'coordinates' },
       limits.maxFeatures,
-      descriptor.crs ?? 'EPSG:4326',
+      sourceCrs,
     )
     const output = await writeGeoJson(collection)
     return {
@@ -288,16 +298,43 @@ async function prepareWithHost(
         sourceType: 'geojson',
         ref: { kind: 'hostAsset', url: output.url },
         bbox: output.bbox ?? descriptor.bbox,
-        metadata: { ...descriptor.metadata, convertedFrom: 'csv-wkt' },
+        metadata: { ...descriptor.metadata, convertedFrom: descriptor.csv?.geometryKind === 'wkt' ? 'csv-wkt' : 'csv-coordinates' },
       },
-      warnings: [],
+      warnings: isWgs84(sourceCrs) ? [] : [`已从 ${sourceCrs} 动态投影到 WGS84`],
     }
   }
 
   if (descriptor.sourceType === 'geotiff') {
     const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-    const jobId = newJobId()
-    const raster = await openRasterJob(materialized.path, jobId, limits.maxRasterPixels)
+    // 同一源文件使用稳定 jobId：reload 或影像/地形同时 prepare 时替换同一条目，
+    // 不再产生只能清理最新 UUID、旧文件句柄永久残留的问题。
+    // 同文件但不同用途/波段需要独立 job，避免影像与地形互相覆盖。
+    const role = descriptor.rasterRole ?? 'imagery'
+    const bandKey = descriptor.geotiff?.bands?.join(',') ?? ''
+    const jobId = createHash('sha256')
+      .update(`${path.resolve(materialized.path)}|${role}|${bandKey}`)
+      .digest('hex')
+      .slice(0, 32)
+    const raster = await openRasterJob(
+      materialized.path,
+      jobId,
+      limits.maxRasterPixels,
+      role,
+      descriptor.verticalUnit ?? 'meter',
+      {
+        ...(descriptor.geotiff?.bands ? { bands: descriptor.geotiff.bands } : {}),
+        ...(descriptor.geotiff?.nodata !== undefined ? { nodata: descriptor.geotiff.nodata } : {}),
+        ...(descriptor.geotiff?.colorRamp ? { colorRamp: descriptor.geotiff.colorRamp } : {}),
+      },
+    )
+    const previous = deps.jobs.get(jobId)
+    if (previous && previous.tiff !== raster.tiff) {
+      try {
+        await previous.tiff?.close?.()
+      } catch (error) {
+        console.warn(`[dsh-geo-map] 替换 GeoTIFF job 时关闭失败 ${jobId}:`, error)
+      }
+    }
     deps.jobs.set(jobId, raster)
     const tileTemplate = `/dsh-geo/tiles/${jobId}/{level}/{col}/{row}.png`
     return {
@@ -318,10 +355,13 @@ async function prepareWithHost(
     }
   }
 
-  // 本地 GeoJSON：识别 crs 成员并动态投影到 WGS84，再通过 Host 文件路由提供。
+  // GeoJSON：本地文件统一规范化；URL/data URI 在声明或检测到非 WGS84 时也进入这里。
   if (
     descriptor.sourceType === 'geojson' &&
-    (descriptor.ref.kind === 'workspacePath' || descriptor.ref.kind === 'attachment')
+    (descriptor.ref.kind === 'workspacePath' ||
+      descriptor.ref.kind === 'attachment' ||
+      descriptor.ref.kind === 'url' ||
+      descriptor.ref.kind === 'dataUri')
   ) {
     const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
     const text = await fs.readFile(materialized.path, 'utf8')
@@ -441,7 +481,8 @@ export async function exportDescriptor(
 
       case 'csv': {
         const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-        const text = await fs.readFile(materialized.path, 'utf8')
+        const bytes = await fs.readFile(materialized.path)
+        const text = new TextDecoder(descriptor.csv?.encoding ?? 'utf-8').decode(bytes)
         collection = convertCsvToGeoJson(
           text,
           descriptor.csv ?? { geometryKind: 'coordinates' },

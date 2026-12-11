@@ -39,12 +39,15 @@ function text(value: unknown, max: number): string {
 /** Keep only well-formed custom basemaps so a bad payload cannot bloat config. */
 function sanitizeBasemaps(list: unknown): CustomBasemap[] {
   if (!Array.isArray(list)) return []
-  const allowed = new Set(['wmts', 'xyz', 'tms', 'mapserver'])
+  const allowed = new Set(['wmts', 'xyz', 'tms', 'mapserver', 'imageserver'])
   return list.slice(0, 30).flatMap((raw, index) => {
     const item = raw as Partial<CustomBasemap>
     if (!item || !allowed.has(String(item.type))) return []
     const url = text(item.url, 2048)
     if (!/^https?:\/\//i.test(url)) return []
+    const subdomains = Array.isArray(item.subdomains)
+      ? item.subdomains.map(value => text(value, 64)).filter(Boolean).slice(0, 16)
+      : []
     return [
       {
         id: text(item.id, 64) || `bm-${index}`,
@@ -55,6 +58,7 @@ function sanitizeBasemaps(list: unknown): CustomBasemap[] {
         ...(text(item.style, 128) ? { style: text(item.style, 128) } : {}),
         ...(text(item.tileMatrixSet, 64) ? { tileMatrixSet: text(item.tileMatrixSet, 64) } : {}),
         ...(text(item.format, 64) ? { format: text(item.format, 64) } : {}),
+        ...(subdomains.length > 0 ? { subdomains } : {}),
       },
     ]
   })

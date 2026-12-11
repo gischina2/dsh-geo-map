@@ -163,6 +163,12 @@ export interface GeoLayerDescriptor {
   bbox?: BBox
   renderer?: GeoRendererSpec
   viewType?: ViewType
+  /** 栅格用途：普通影像或高程数据；不能仅凭单波段自动判定。 */
+  rasterRole?: 'imagery' | 'elevation'
+  /** 三维中是否将该高程数据加入 map.ground.layers。 */
+  terrainEnabled?: boolean
+  verticalUnit?: 'meter' | 'foot'
+  verticalDatum?: string
   opacity?: number
   visible?: boolean
   popupEnabled?: boolean

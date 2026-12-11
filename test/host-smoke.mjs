@@ -3,7 +3,8 @@
  * browser. Build the host first (`npm run build:host`); `npm test` does it.
  *
  * Covers: pending queue + render receipts, GeoJSON/Shapefile export,
- * workspace browsing + containment, uploads into the session workspace,
+ * local/URL GeoJSON and coordinate CSV reprojection, DEM numeric/color-ramp
+ * tiles, workspace browsing + containment, uploads into the session workspace,
  * relative/attachment refs, and per-session layer persistence.
  */
 import http from 'node:http'
@@ -11,6 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promises as fs } from 'node:fs'
 import { unzipSync } from 'fflate'
+import { writeArrayBuffer } from 'geotiff'
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-geo-smoke-'))
 // Isolate the persisted config/layer store so the test never touches ~/.dsh.
@@ -35,7 +37,33 @@ const points = {
   ],
 }
 const pointsText = JSON.stringify(points)
+const mercatorOrigin = 20037508.342789244
+const mercatorPoint = [
+  (116.4 / 180) * mercatorOrigin,
+  (Math.log(Math.tan(Math.PI / 4 + (39.9 * Math.PI) / 360)) / Math.PI) * mercatorOrigin,
+]
+const projectedGeoJson = {
+  type: 'FeatureCollection',
+  crs: { type: 'name', properties: { name: 'EPSG:3857' } },
+  features: [
+    { type: 'Feature', properties: { name: '北京' }, geometry: { type: 'Point', coordinates: mercatorPoint } },
+  ],
+}
+const projectedGeoJsonText = JSON.stringify(projectedGeoJson)
 await fs.writeFile(path.join(workspaceRoot, 'points.geojson'), pointsText)
+await fs.writeFile(path.join(workspaceRoot, 'projected.geojson'), projectedGeoJsonText)
+await fs.writeFile(path.join(workspaceRoot, 'projected.csv'), `name,x,y\n北京,${mercatorPoint[0]},${mercatorPoint[1]}\n`)
+const demBuffer = await writeArrayBuffer(new Uint8Array([100, 200, 250, 0]), {
+  width: 2,
+  height: 2,
+  GeographicTypeGeoKey: 4326,
+  GTModelTypeGeoKey: 2,
+  GTRasterTypeGeoKey: 2,
+  ModelPixelScale: [90, 90, 0],
+  ModelTiepoint: [0, 0, 0, -135, 45, 0],
+  GDAL_NODATA: '0',
+})
+await fs.writeFile(path.join(workspaceRoot, 'dem.tif'), Buffer.from(demBuffer))
 await fs.writeFile(path.join(workspaceRoot, 'note.md'), '# note\n')
 await fs.writeFile(path.join(sessionCwd, 'session-only.geojson'), pointsText)
 
@@ -76,12 +104,24 @@ if (!handler || !tools.geo_render || !tools.geo_probe) {
   process.exit(1)
 }
 
-const server = http.createServer((req, res) => handler(req, res))
+const server = http.createServer((req, res) => {
+  if (req.url === '/remote-projected.geojson') {
+    res.setHeader('Content-Type', 'application/geo+json')
+    res.end(projectedGeoJsonText)
+    return
+  }
+  handler(req, res)
+})
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const base = `http://127.0.0.1:${server.address().port}`
 const post = (p, b) =>
   fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
 const get = p => fetch(base + p).then(r => r.json())
+/** Queue attempt (seq) of a descriptor id; receipts must echo it back. */
+async function attemptOf(id) {
+  const list = await get('/dsh-geo/api/pending?since=0')
+  return list.items.find(item => (item.descriptor?.id ?? item.id) === id)?.seq
+}
 
 let failed = false
 const check = (ok, message, detail) => {
@@ -116,8 +156,19 @@ const pendingOther = await get('/dsh-geo/api/pending?since=0&session=session-b')
 check(pending.items.length === 1 && pending.items[0]?.descriptor?.id === 'smoke-test', 'pending 队列', pending.items.length)
 check(pendingOther.items.length === 0, 'pending 会话过滤', pendingOther.items.length)
 
+// P0-2: 轻量 head 探测 + ack 消费，刷新后不再重放。
+const headA = await get('/dsh-geo/api/pending/head?session=session-a')
+const headB = await get('/dsh-geo/api/pending/head?session=session-b')
+check(headA.ok && headA.count === 1 && headA.latestSeq > 0, 'pending head 会话 A 有新项', headA)
+check(headB.ok && headB.count === 0, 'pending head 会话 B 为空', headB)
+const acked = await post('/dsh-geo/api/pending/ack', { session: 'session-a', upTo: headA.latestSeq }).then(r => r.json())
+check(acked.ok && acked.removed === 1, 'pending ack 消费', acked)
+const afterAck = await get('/dsh-geo/api/pending?since=0&session=session-a')
+check(afterAck.items.length === 0, 'ack 后刷新不重放', afterAck.items.length)
+
 await post('/dsh-geo/api/render-status', {
   id: 'smoke-test',
+  attempt: pending.items[0].seq,
   state: 'loaded',
   featureCount: 3,
   extent: [116.4, 23.13, 121.47, 39.9],
@@ -134,6 +185,7 @@ const failCall = tools.geo_render.execute({ descriptor: { ...descriptor, id: 'sm
 await new Promise(r => setTimeout(r, 800))
 await post('/dsh-geo/api/render-status', {
   id: 'smoke-fail',
+  attempt: await attemptOf('smoke-fail'),
   state: 'failed',
   error: { code: 'NETWORK_ERROR', message: '服务不可达' },
 })
@@ -144,6 +196,201 @@ check(
   failedReceipt,
 )
 
+// 1b. P0-1: 图层与地形回执分离。地形失败必须让工具返回 ok:false。
+const terrainDescriptor = {
+  id: 'smoke-terrain',
+  sourceType: 'imageserver',
+  ref: { kind: 'url', url: 'https://example.com/arcgis/rest/services/dem/ImageServer' },
+  rasterRole: 'elevation',
+  terrainEnabled: true,
+}
+const terrainCall = tools.geo_render.execute({ descriptor: terrainDescriptor }, execCtx).then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const terrainAttempt = await attemptOf('smoke-terrain')
+await post('/dsh-geo/api/render-status', {
+  id: 'smoke-terrain',
+  attempt: terrainAttempt,
+  role: 'layer',
+  state: 'loaded',
+})
+const layerOnly = await Promise.race([terrainCall, new Promise(r => setTimeout(() => r('waiting'), 500))])
+check(layerOnly === 'waiting', '只有图层回执时仍在等待地形', layerOnly)
+await post('/dsh-geo/api/render-status', {
+  id: 'smoke-terrain',
+  attempt: terrainAttempt,
+  role: 'terrain',
+  state: 'failed',
+  error: { code: 'NETWORK_ERROR', message: '地形服务不可达' },
+})
+
+const terrainReceipt = await terrainCall
+check(
+  terrainReceipt.ok === false &&
+    terrainReceipt.state === 'loaded' &&
+    terrainReceipt.terrain?.state === 'failed' &&
+    terrainReceipt.error?.code === 'NETWORK_ERROR',
+  '地形失败回执',
+  terrainReceipt,
+)
+
+// 1c. P0-1: 同一 descriptor 重试不能命中上一条旧回执。
+await post('/dsh-geo/api/render-status', { id: 'smoke-retry', state: 'loaded', featureCount: 9 })
+const retryCall = tools.geo_render.execute(
+  { descriptor: { ...descriptor, id: 'smoke-retry' } },
+  execCtx,
+).then(v => JSON.parse(v))
+const stale = await Promise.race([retryCall, new Promise(r => setTimeout(() => r('waiting'), 500))])
+check(stale === 'waiting', '重试不命中旧回执', stale)
+await post('/dsh-geo/api/render-status', {
+  id: 'smoke-retry',
+  attempt: await attemptOf('smoke-retry'),
+  state: 'loaded',
+  featureCount: 2,
+})
+const retryReceipt = await retryCall
+check(retryReceipt.state === 'loaded' && retryReceipt.featureCount === 2, '重试接受新回执', retryReceipt)
+
+// 1d. 迟到的错误 attempt 回执不能唤醒新的等待。
+const attemptCall = tools.geo_render.execute(
+  { descriptor: { ...descriptor, id: 'smoke-attempt' } },
+  execCtx,
+).then(v => JSON.parse(v))
+const attemptSeq = await attemptOf('smoke-attempt')
+await post('/dsh-geo/api/render-status', {
+  id: 'smoke-attempt',
+  attempt: attemptSeq + 1000,
+  state: 'loaded',
+  featureCount: 7,
+})
+const wrongAttempt = await Promise.race([attemptCall, new Promise(r => setTimeout(() => r('waiting'), 400))])
+check(wrongAttempt === 'waiting', '错误 attempt 回执被忽略', wrongAttempt)
+await post('/dsh-geo/api/render-status', {
+  id: 'smoke-attempt',
+  attempt: attemptSeq,
+  state: 'loaded',
+  featureCount: 4,
+})
+const attemptReceipt = await attemptCall
+check(
+  attemptReceipt.state === 'loaded' && attemptReceipt.featureCount === 4,
+  '正确 attempt 回执生效',
+  attemptReceipt,
+)
+
+// 1d-2. geo_status / geo_update / geo_remove 协议。
+const statusCall = JSON.parse(await tools.geo_status.execute({ id: 'smoke-attempt' }, execCtx))
+check(
+  statusCall.ok === true && statusCall.statuses.some(item => item.id === 'smoke-attempt' && item.state === 'loaded'),
+  'geo_status 查询回执',
+  statusCall.statuses.length,
+)
+const updateCall = tools.geo_update.execute({ id: 'smoke-attempt', patch: { title: '改名后' } }, execCtx).then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const updateSeq = (await get('/dsh-geo/api/pending?since=0&session=session-a')).items.find(
+  item => item.action === 'update' && item.id === 'smoke-attempt',
+)?.seq
+check(typeof updateSeq === 'number', 'geo_update 入队 update 动作', updateSeq)
+await post('/dsh-geo/api/render-status', { id: 'smoke-attempt', attempt: updateSeq, state: 'loaded' })
+const updateReceipt = await updateCall
+check(updateReceipt.ok === true && updateReceipt.state === 'loaded', 'geo_update 回执', updateReceipt)
+
+const removeCall = tools.geo_remove.execute({ id: 'smoke-attempt' }, execCtx).then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const removeSeq = (await get('/dsh-geo/api/pending?since=0&session=session-a')).items.find(
+  item => item.action === 'remove' && item.id === 'smoke-attempt',
+)?.seq
+check(typeof removeSeq === 'number', 'geo_remove 入队 remove 动作', removeSeq)
+await post('/dsh-geo/api/render-status', { id: 'smoke-attempt', attempt: removeSeq, state: 'skipped', note: '图层不存在' })
+const removeReceipt = await removeCall
+check(removeReceipt.state === 'skipped', 'geo_remove 回执', removeReceipt)
+
+// 1d-3. 入队前校验：错误地形类型与 XYZ 4326 必须直接报错，而不是排队后超时。
+const badTerrain = JSON.parse(
+  await tools.geo_render.execute(
+    {
+      descriptor: {
+        id: 'bad-terrain',
+        sourceType: 'wms',
+        ref: { kind: 'url', url: 'https://example.com/geoserver/wms' },
+        wms: { layers: ['a'] },
+        terrainEnabled: true,
+      },
+    },
+    execCtx,
+  ),
+)
+check(badTerrain.ok === false && badTerrain.error?.code === 'INVALID_REF', '错误地形类型拒绝入队', badTerrain)
+const badXyz = JSON.parse(
+  await tools.geo_render.execute(
+    {
+      descriptor: {
+        id: 'bad-xyz',
+        sourceType: 'xyz',
+        crs: 'EPSG:4326',
+        ref: { kind: 'url', url: 'https://example.com/{z}/{x}/{y}.png' },
+        xyz: { tileScheme: 'xyz' },
+      },
+    },
+    execCtx,
+  ),
+)
+check(badXyz.ok === false && badXyz.error?.code === 'UNSUPPORTED_FORMAT', 'XYZ 4326 拒绝入队', badXyz)
+const invalidParameterDescriptors = [
+  {
+    id: 'bad-xyz-negative',
+    sourceType: 'xyz',
+    ref: { kind: 'url', url: 'https://example.com/{z}/{x}/{y}.png' },
+    xyz: { tileScheme: 'xyz', minZoom: -1 },
+  },
+  {
+    id: 'bad-xyz-range',
+    sourceType: 'xyz',
+    ref: { kind: 'url', url: 'https://example.com/{z}/{x}/{y}.png' },
+    xyz: { tileScheme: 'xyz', minZoom: 12, maxZoom: 8 },
+  },
+  {
+    id: 'bad-xyz-tile-size',
+    sourceType: 'xyz',
+    ref: { kind: 'url', url: 'https://example.com/{z}/{x}/{y}.png' },
+    xyz: { tileScheme: 'xyz', tileSize: 0 },
+  },
+  {
+    id: 'bad-wms-styles',
+    sourceType: 'wms',
+    ref: { kind: 'url', url: 'https://example.com/wms' },
+    wms: { layers: ['a', 'b'], styles: ['default'] },
+  },
+  {
+    id: 'bad-arcgis-layer',
+    sourceType: 'featureserver',
+    ref: { kind: 'url', url: 'https://example.com/FeatureServer' },
+    arcgis: { layerId: -1 },
+  },
+  {
+    id: 'bad-csv-delimiter',
+    sourceType: 'csv',
+    ref: { kind: 'url', url: 'https://example.com/points.csv' },
+    csv: { geometryKind: 'coordinates', delimiter: '||' },
+  },
+]
+for (const invalidDescriptor of invalidParameterDescriptors) {
+  const result = JSON.parse(await tools.geo_render.execute({ descriptor: invalidDescriptor }, execCtx))
+  check(result.ok === false && result.error?.code === 'INVALID_REF', `非法参数拒绝入队：${invalidDescriptor.id}`, result)
+}
+
+// 1e. 未打会话标签的任务不进入会话队列，只能由无会话调用看到。
+void tools.geo_render
+  .execute({ descriptor: { ...descriptor, id: 'smoke-untagged' } }, {})
+  .then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 200))
+const scopedPending = await get('/dsh-geo/api/pending?since=0&session=session-a')
+const allPending = await get('/dsh-geo/api/pending?since=0')
+check(
+  !scopedPending.items.some(item => (item.descriptor?.id ?? item.id) === 'smoke-untagged') &&
+    allPending.items.some(item => (item.descriptor?.id ?? item.id) === 'smoke-untagged'),
+  '未打标签任务不跨会话',
+  { scoped: scopedPending.items.length, all: allPending.items.length },
+)
 // 2. export
 const exported = await post('/dsh-geo/api/export', { descriptor }).then(r => r.json())
 check(exported.ok && Boolean(exported.url) && exported.featureCount === 3, 'GeoJSON 导出', exported)
@@ -165,6 +412,105 @@ const unsupported = await post('/dsh-geo/api/export', {
   descriptor: { id: 'x', sourceType: 'wms', ref: { kind: 'url', url: 'https://example.com/wms' }, wms: { layers: ['a'] } },
 }).then(r => r.json())
 check(unsupported.ok === false && unsupported.error?.code === 'UNSUPPORTED_FORMAT', '不支持类型拒绝导出', unsupported)
+
+// 2b. CRS normalisation: local/remote GeoJSON and ordinary coordinate CSV.
+const preparedLocalGeoJson = await post('/dsh-geo/api/prepare', {
+  descriptor: {
+    id: 'projected-local',
+    sourceType: 'geojson',
+    ref: { kind: 'workspacePath', path: path.join(workspaceRoot, 'projected.geojson') },
+  },
+}).then(r => r.json())
+const preparedRemoteGeoJson = await post('/dsh-geo/api/prepare', {
+  descriptor: {
+    id: 'projected-remote',
+    sourceType: 'geojson',
+    ref: { kind: 'url', url: `${base}/remote-projected.geojson` },
+  },
+}).then(r => r.json())
+const preparedCsv = await post('/dsh-geo/api/prepare', {
+  descriptor: {
+    id: 'projected-csv',
+    sourceType: 'csv',
+    crs: 'EPSG:3857',
+    csv: { geometryKind: 'coordinates', longitudeField: 'x', latitudeField: 'y' },
+    ref: { kind: 'workspacePath', path: path.join(workspaceRoot, 'projected.csv') },
+  },
+}).then(r => r.json())
+
+async function projectedCoordinates(prepared) {
+  if (!prepared.ok || !prepared.descriptor?.ref?.url) return null
+  const collection = await (await fetch(base + prepared.descriptor.ref.url)).json()
+  return collection.features?.[0]?.geometry?.coordinates ?? null
+}
+const localCoordinates = await projectedCoordinates(preparedLocalGeoJson)
+const remoteCoordinates = await projectedCoordinates(preparedRemoteGeoJson)
+const csvCoordinates = await projectedCoordinates(preparedCsv)
+const nearBeijing = value =>
+  Array.isArray(value) && Math.abs(value[0] - 116.4) < 0.000001 && Math.abs(value[1] - 39.9) < 0.000001
+check(nearBeijing(localCoordinates), '本地 GeoJSON 旧版 crs 转 WGS84', localCoordinates)
+check(nearBeijing(remoteCoordinates), 'URL GeoJSON 旧版 crs 转 WGS84', remoteCoordinates)
+check(
+  preparedCsv.descriptor?.sourceType === 'geojson' && nearBeijing(csvCoordinates),
+  '普通坐标 CSV 按声明 crs 转 WGS84',
+  csvCoordinates,
+)
+
+// 2c. DEM: numeric elevation tiles, NoData and foot-to-metre conversion.
+async function readDemTile(verticalUnit) {
+  const prepared = await post('/dsh-geo/api/prepare', {
+    descriptor: {
+      id: `dem-${verticalUnit}`,
+      sourceType: 'geotiff',
+      rasterRole: 'elevation',
+      verticalUnit,
+      ref: { kind: 'workspacePath', path: path.join(workspaceRoot, 'dem.tif') },
+    },
+  }).then(r => r.json())
+  const jobId = prepared.descriptor?.metadata?.jobId
+  if (!jobId) return { prepared }
+  const response = await fetch(`${base}/dsh-geo/elevation/${jobId}/0/0/0.bin`)
+  const pngResponse = await fetch(`${base}/dsh-geo/tiles/${jobId}/0/0/0.png`)
+  const png = Buffer.from(await pngResponse.arrayBuffer())
+  const buffer = Buffer.from(await response.arrayBuffer())
+  const width = buffer.readUInt32LE(0)
+  const height = buffer.readUInt32LE(4)
+  const noDataValue = buffer.readDoubleLE(8)
+  const values = []
+  for (let index = 0; index < width * height; index += 1) values.push(buffer.readFloatLE(16 + index * 4))
+  return { prepared, response, pngResponse, png, buffer, width, height, noDataValue, values }
+}
+const demMeters = await readDemTile('meter')
+const demFeet = await readDemTile('foot')
+const validMeters = demMeters.values?.filter(value => value !== demMeters.noDataValue && Number.isFinite(value)) ?? []
+const hasDemNoData = demMeters.values?.some(value => value === demMeters.noDataValue)
+check(
+  demMeters.response?.status === 200 &&
+    demMeters.width === 256 &&
+    demMeters.height === 256 &&
+    validMeters.some(value => value >= 99.9 && value <= 100.1) &&
+    validMeters.some(value => value >= 249.9 && value <= 250.1) &&
+    hasDemNoData,
+  'DEM 输出 Float32 高程与 NoData',
+  { min: Math.min(...validMeters), max: Math.max(...validMeters), noData: hasDemNoData },
+)
+check(
+  demMeters.pngResponse?.status === 200 &&
+    demMeters.png?.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+  'DEM 高程色带 PNG 可渲染',
+  { status: demMeters.pngResponse?.status, bytes: demMeters.png?.length },
+)
+const conversionIndex = demMeters.values?.findIndex(
+  (value, index) =>
+    value !== demMeters.noDataValue &&
+    demFeet.values?.[index] !== demFeet.noDataValue &&
+    Math.abs(value - 100) < 0.1,
+)
+check(
+  conversionIndex >= 0 && Math.abs(demFeet.values[conversionIndex] - 30.48) < 0.001,
+  'DEM 英尺高程转换为米',
+  conversionIndex >= 0 ? demFeet.values[conversionIndex] : null,
+)
 
 // 3. workspace browsing + containment
 const wsRoot = await get('/dsh-geo/api/workspace?path=')
@@ -227,7 +573,40 @@ check(emptyLayers.layers?.length === 0, '初始图层存储为空', emptyLayers.
 check(saved.ok && reloaded.layers?.length === 1 && reloaded.layers[0].id === 'smoke-test', '图层持久化读回')
 check(scoped.ok && scopeA.layers?.length === 1 && scopeB.layers?.length === 0, '图层会话隔离')
 
-server.close()
-await fs.rm(root, { recursive: true, force: true })
+const demJobId = demFeet.prepared?.descriptor?.metadata?.jobId
+check(
+  demJobId && demJobId === demMeters.prepared?.descriptor?.metadata?.jobId,
+  '同一 DEM reload 复用稳定 jobId',
+  demJobId,
+)
+if (demJobId) await post('/dsh-geo/api/jobs/clean', { jobIds: [demJobId] }).then(r => r.json())
+
+// 7. 自定义底图配置持久化：imageserver 等类型不得被宿主 sanitize 丢弃（修复前会丢失）
+const bmSave = await post('/dsh-geo/api/config', {
+  basemaps: [
+    { id: 'bm-img', name: '内网影像', type: 'imageserver', url: 'http://10.0.0.5/arcgis/rest/services/Ortho/ImageServer' },
+    { id: 'bm-ms', name: '内网矢量', type: 'mapserver', url: 'http://10.0.0.5/arcgis/rest/services/Vectors/MapServer' },
+    { id: 'bm-xyz', name: '内网瓦片', type: 'xyz', url: 'https://tiles.intranet/{z}/{x}/{y}.png' },
+    { id: 'bm-bad-type', name: '坏类型', type: 'not-a-type', url: 'http://x' },
+    { id: 'bm-bad-url', name: '坏地址', type: 'xyz', url: 'ftp://bad' },
+  ],
+}).then(r => r.json())
+const bmConfig = await get('/dsh-geo/api/config')
+const savedBasemaps = bmSave?.config?.basemaps ?? []
+check(bmSave?.ok === true && Array.isArray(savedBasemaps), '底图配置保存返回 ok', bmSave?.ok)
+check(savedBasemaps.some(b => b.id === 'bm-img' && b.type === 'imageserver'), 'imageserver 底图持久化未丢失', savedBasemaps)
+check(savedBasemaps.some(b => b.id === 'bm-ms' && b.type === 'mapserver'), 'mapserver 底图持久化', savedBasemaps)
+check(savedBasemaps.some(b => b.id === 'bm-xyz' && b.type === 'xyz'), 'xyz 底图持久化', savedBasemaps)
+check(!savedBasemaps.some(b => b.id === 'bm-bad-type'), '非法类型底图被 sanitize 丢弃', savedBasemaps)
+check(!savedBasemaps.some(b => b.id === 'bm-bad-url'), '非 http 底图 URL 被拒绝', savedBasemaps)
+check(
+  (bmConfig?.config?.basemaps ?? []).some(b => b.id === 'bm-img' && b.type === 'imageserver'),
+  '读回配置保留 imageserver 底图',
+  bmConfig?.config?.basemaps,
+)
+
+server.closeAllConnections?.()
+await new Promise(resolve => server.close(resolve))
+await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 console.log(failed ? 'HOST SMOKE TEST FAILED' : 'HOST SMOKE TEST PASSED')
 process.exit(failed ? 1 : 0)

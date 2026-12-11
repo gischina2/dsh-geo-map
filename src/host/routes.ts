@@ -10,7 +10,13 @@ import type { LayerStore } from './layers'
 import type { PendingQueue } from './pending'
 import { prepareDescriptor, exportDescriptor, listGdbLayers } from './convert'
 import { listWorkspace } from './workspace'
-import { renderRasterTile, transparentPng, type RasterJobInternal } from './tiles/geotiff-tiles'
+import {
+  emptyElevationTile,
+  renderElevationTile,
+  renderRasterTile,
+  transparentPng,
+  type RasterJobInternal,
+} from './tiles/geotiff-tiles'
 import { serveFile } from './static'
 import { configPath } from './config'
 import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from './temp'
@@ -64,7 +70,8 @@ function isPublicAsset(pathname: string): boolean {
     // does not carry the dsh session cookie. The Tianditu key is injected on
     // the host, and raster job ids are unguessable, so these stay public.
     pathname.startsWith('/dsh-geo/tianditu/') ||
-    pathname.startsWith('/dsh-geo/tiles/')
+    pathname.startsWith('/dsh-geo/tiles/') ||
+    pathname.startsWith('/dsh-geo/elevation/')
   )
 }
 
@@ -112,7 +119,8 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       }
       if (pathname.startsWith('/dsh-geo/vendor/')) {
         const relative = pathname.slice('/dsh-geo/vendor/'.length)
-        await serveFile(req, res, safeJoin(path.join(deps.packageRoot, 'dist'), relative), 'immutable')
+        // 不要用 immutable：插件升级后 URL 不变，长期缓存会让浏览器继续用旧 SDK。
+        await serveFile(req, res, safeJoin(path.join(deps.packageRoot, 'dist'), relative), 'short')
         return
       }
 
@@ -152,6 +160,20 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         res.setHeader('Content-Type', 'image/png')
         res.setHeader('Cache-Control', 'public, max-age=3600')
         res.end(png)
+        return
+      }
+
+      // 本地 DEM 数值高程瓦片：路径顺序为 level/row/col，与 BaseElevationLayer.fetchTile 对齐。
+      const elevationMatch = /^\/dsh-geo\/elevation\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.bin$/.exec(pathname)
+      if (elevationMatch) {
+        const job = deps.jobs.get(elevationMatch[1]!)
+        const data = job
+          ? await renderElevationTile(job, Number(elevationMatch[2]), Number(elevationMatch[4]), Number(elevationMatch[3]))
+          : emptyElevationTile()
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'application/octet-stream')
+        res.setHeader('Cache-Control', 'public, max-age=3600')
+        res.end(data)
         return
       }
 
@@ -397,11 +419,9 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           const job = deps.jobs.get(id)
           if (!job) continue
           try {
-            if (typeof job.image?.getCurrentSource === 'function') {
-              job.image.getCurrentSource()?.close?.()
-            }
-          } catch {
-            // 忽略关闭错误
+            await job.tiff?.close?.()
+          } catch (error) {
+            console.warn(`[dsh-geo-map] GeoTIFF 关闭失败 ${id}:`, error)
           }
           deps.jobs.delete(id)
           cleaned++
@@ -414,6 +434,26 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         const since = Number(url.searchParams.get('since') ?? '0')
         const session = url.searchParams.get('session') ?? undefined
         sendJson(res, 200, { ok: true, items: deps.pending.since(Number.isFinite(since) ? since : 0, session) })
+        return
+      }
+
+      // 轻量探测：自动开页签的 watcher 只关心“当前会话有没有新任务”，不消费内容。
+      if (pathname === '/dsh-geo/api/pending/head' && req.method === 'GET') {
+        const session = url.searchParams.get('session') ?? undefined
+        sendJson(res, 200, { ok: true, ...deps.pending.head(session) })
+        return
+      }
+
+      // 面板处理完 pending 后回执，避免刷新页面时重放历史任务。
+      if (pathname === '/dsh-geo/api/pending/ack' && req.method === 'POST') {
+        const body = await readJson<{ session?: string; upTo?: number }>(req, 1024 * 1024)
+        const upTo = Number(body.upTo)
+        if (!Number.isFinite(upTo)) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 upTo') })
+          return
+        }
+        const removed = deps.pending.ack(upTo, body.session)
+        sendJson(res, 200, { ok: true, removed })
         return
       }
 

@@ -4,6 +4,8 @@ import type {
   HostConfig,
   HostConfigResponse,
   LayersResponse,
+  PendingHeadResponse,
+  PendingItem,
   PrepareResponse,
   ProbePathResponse,
   RenderStatusRequest,
@@ -20,7 +22,11 @@ export interface HostBridge {
   upload(name: string, base64: string, sessionId?: string): Promise<UploadResponse>
   probePath(path: string): Promise<ProbePathResponse>
   gdbLayers(ref: GeoRef): Promise<GdbLayersResponse>
-  pending(since: number, sessionId?: string): Promise<{ items: Array<{ ts: number; descriptor: GeoLayerDescriptor }> }>
+  pending(since: number, sessionId?: string): Promise<{ items: PendingItem[] }>
+  /** Cheap probe for the tab watcher; returns counts only, never descriptors. */
+  pendingHead(sessionId?: string): Promise<PendingHeadResponse>
+  /** Mark queued items as consumed so a page refresh cannot replay them. */
+  pendingAck(upTo: number, sessionId?: string): Promise<{ ok: boolean; removed: number }>
   /** Render receipt: tells the host whether a queued layer actually loaded. */
   renderStatus(status: RenderStatusRequest): Promise<{ ok: boolean }>
   exportLayer(descriptor: GeoLayerDescriptor, format: 'geojson' | 'shapefile'): Promise<ExportResponse>
@@ -75,9 +81,18 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
         body: JSON.stringify({ descriptor: { id: 'gdb-layers', sourceType: 'filegdb', ref } }),
       }),
     pending: (since, session) =>
-      request<{ items: Array<{ ts: number; descriptor: GeoLayerDescriptor }> }>(
+      request<{ items: PendingItem[] }>(
         `${root}/pending?since=${since}${session ? `&session=${encodeURIComponent(session)}` : ''}`,
       ),
+    pendingHead: session =>
+      request<PendingHeadResponse>(
+        `${root}/pending/head${session ? `?session=${encodeURIComponent(session)}` : ''}`,
+      ),
+    pendingAck: (upTo, session) =>
+      request<{ ok: boolean; removed: number }>(`${root}/pending/ack`, {
+        method: 'POST',
+        body: JSON.stringify({ upTo, ...(session ? { session } : {}) }),
+      }),
     renderStatus: status =>
       request<{ ok: boolean }>(`${root}/render-status`, { method: 'POST', body: JSON.stringify(status) }),
     exportLayer: (descriptor, format) =>
@@ -165,6 +180,12 @@ export function createDemoBridge(): HostBridge {
     },
     async pending() {
       return { items: [] }
+    },
+    async pendingHead() {
+      return { ok: true, count: 0, latestSeq: 0 }
+    },
+    async pendingAck() {
+      return { ok: true, removed: 0 }
     },
     async renderStatus() {
       return { ok: false }

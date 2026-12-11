@@ -1,6 +1,16 @@
 import { geoError } from '@shared/errors'
 
 /**
+ * Optional host allowlist for model-triggered downloads. Set
+ * `DSH_GEO_ALLOWED_HOSTS=a.example.com,b.example.com` to restrict geo_probe /
+ * geo_render URL fetches; unset keeps the previous permissive behaviour.
+ */
+export const allowedHosts: string[] = (process.env.DSH_GEO_ALLOWED_HOSTS ?? '')
+  .split(',')
+  .map(item => item.trim())
+  .filter(Boolean)
+
+/**
  * SSRF guard for host-side downloads. Only http/https is allowed; callers that
  * expose this to a model should also configure a host allowlist.
  */

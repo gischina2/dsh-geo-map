@@ -1,11 +1,12 @@
-import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import type { GeoError, GeoLayerDescriptor, GeoRef, GeoSymbolSpec } from '@shared/types'
+import { SOURCE_TYPES, type GeoError, type GeoLayerDescriptor, type GeoRef, type GeoSymbolSpec, type SourceType } from '@shared/types'
 import type { CustomBasemap, HostConfig, RenderStatusRequest, WorkspaceEntry } from '@shared/protocol'
 import { toGeoError } from '@shared/errors'
 import { loadArcgis, configureArcgis, ensureArcgisCss, removeArcgisCss, type ArcgisModule } from '../arcgis'
 import { createHostBridge, type HostBridge } from '../hostBridge'
 import { buildArcGisLayer } from '../map/buildLayer'
+import { buildTerrainLayer } from '../map/elevation'
 import {
   createMapSession,
   pickViewType,
@@ -13,7 +14,7 @@ import {
   type BasemapItem,
   type MapSession,
 } from '../map/view'
-import { createBasemapLayers } from '../tianditu'
+import { createBasemapLayers, validateCustomBasemap } from '../tianditu'
 import { geoProbe } from '../probe/geoProbe'
 import { BasemapDialog } from './BasemapDialog'
 
@@ -38,7 +39,34 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return toGeoError(error).message
+}
+
+interface TiandituAvailability {
+  disabled: boolean
+  reason: string
+}
+
+/**
+ * 天地图底图是否在底图切换器中置灰不可选。
+ * `reachable` 为 null 表示探测尚未完成，此时不据此禁用（避免一进页面就误判）。
+ */
+function tiandituAvailability(
+  cfg: HostConfig | null,
+  online: boolean,
+  reachable: boolean | null,
+): TiandituAvailability {
+  if (!cfg) return { disabled: false, reason: '' }
+  if (cfg.offline.allowOnlineBasemap === false) {
+    return { disabled: true, reason: '已在配置中禁用在线底图' }
+  }
+  if (!online) {
+    return { disabled: true, reason: '当前无网络连接，天地图底图不可用' }
+  }
+  if (reachable === false) {
+    return { disabled: true, reason: '天地图服务不可达（可能未连接互联网），底图不可用' }
+  }
+  return { disabled: false, reason: '' }
 }
 
 /** HTML5 拖拽事件的最小子集，避免在 createElement 场景里引入完整 React 事件类型。 */
@@ -209,7 +237,24 @@ function fingerprintOf(descriptor: GeoLayerDescriptor): string {
     const base = ref.kind === 'workspacePath' ? `path:${ref.path}` : ref.kind === 'attachment' ? `att:${ref.attachmentId}` : ''
     return `${base}|layer:${descriptor.shapefile.layerName}`
   }
-  if (ref.kind === 'url' || ref.kind === 'hostAsset') return `${ref.kind}:${ref.url}`
+  if (ref.kind === 'url' || ref.kind === 'hostAsset') {
+    // 同一服务 URL 可能承载多个图层/图层组合，必须把选择项一并放入指纹，
+    // 否则 WMS/WMTS/ArcGIS 批量添加时后续图层会被判为重复而吞掉。
+    const parts = [
+      descriptor.sourceType === 'wms' ? `wms:${(descriptor.wms?.layers ?? []).join(',')}` : '',
+      descriptor.sourceType === 'wmts'
+        ? `wmts:${descriptor.wmts?.layer ?? ''}:${descriptor.wmts?.tileMatrixSet ?? ''}`
+        : '',
+      ['mapserver', 'featureserver', 'imageserver', 'sceneserver'].includes(descriptor.sourceType)
+        ? `arcgis:${descriptor.arcgis?.layerId ?? 0}:${(descriptor.arcgis?.sublayers ?? []).join(',')}`
+        : '',
+      descriptor.sourceType === 'xyz' ? `xyz:${descriptor.xyz?.tileScheme ?? 'xyz'}` : '',
+      descriptor.sourceType === 'geotiff' && descriptor.geotiff?.bands
+        ? `bands:${descriptor.geotiff.bands.join(',')}`
+        : '',
+    ].filter(Boolean)
+    return `${ref.kind}:${ref.url}${parts.length > 0 ? `|${parts.join('|')}` : ''}`
+  }
   if (ref.kind === 'workspacePath') return `path:${ref.path}`
   if (ref.kind === 'attachment') return `att:${ref.attachmentId}`
   // 必须比较完整内容，避免不同文件仅因前缀相同而被误判为同一数据源。
@@ -291,6 +336,165 @@ const EXPORTABLE = new Set(['geojson', 'csv', 'shapefile', 'filegdb'])
 
 /** Types whose color is driven by a simple renderer. */
 const STYLEABLE_COLOR = new Set(['geojson', 'csv', 'shapefile', 'filegdb', 'featureserver'])
+
+/** URL 对话框：可选类型，auto 表示沿用探测结果。 */
+const URL_TYPE_OPTIONS: Array<{ value: SourceType | 'auto'; label: string }> = [
+  { value: 'auto', label: '自动识别' },
+  { value: 'mapserver', label: 'GeoScene MapServer' },
+  { value: 'featureserver', label: 'GeoScene FeatureServer' },
+  { value: 'imageserver', label: 'GeoScene ImageServer' },
+  { value: 'sceneserver', label: 'GeoScene SceneServer' },
+  { value: 'tiles3d', label: '3D Tiles' },
+  { value: 'wms', label: 'OGC WMS' },
+  { value: 'wmts', label: 'OGC WMTS' },
+  { value: 'xyz', label: '切片图层（XYZ / TMS）' },
+  { value: 'geojson', label: 'GeoJSON' },
+  { value: 'csv', label: 'CSV' },
+]
+
+interface UrlFormState {
+  crs: string
+  headers: string
+  xyzScheme: 'xyz' | 'tms'
+  minZoom: string
+  maxZoom: string
+  tileSize: string
+  subDomains: string
+  wmsLayers: string
+  wmsStyles: string
+  wmsVersion: '1.1.1' | '1.3.0'
+  wmsFormat: string
+  wmsTransparent: boolean
+  wmtsLayer: string
+  wmtsStyle: string
+  wmtsMatrixSet: string
+  wmtsFormat: string
+  wmtsServiceMode: 'KVP' | 'RESTful'
+  csvGeometryKind: 'coordinates' | 'wkt'
+  csvLongitudeField: string
+  csvLatitudeField: string
+  csvWktField: string
+  csvDelimiter: string
+  csvEncoding: string
+  csvHasHeader: boolean
+  arcgisLayerId: string
+  arcgisSublayers: string
+  arcgisToken: string
+  arcgisQuery: string
+  bands: string
+  nodata: string
+  colorRamp: string
+  tilesetUrl: string
+  rasterRole: 'imagery' | 'elevation'
+  terrainEnabled: boolean
+  verticalUnit: 'meter' | 'foot'
+}
+
+const DEFAULT_URL_FORM: UrlFormState = {
+  crs: '',
+  headers: '',
+  xyzScheme: 'xyz',
+  minZoom: '',
+  maxZoom: '',
+  tileSize: '',
+  subDomains: '',
+  wmsLayers: '',
+  wmsStyles: '',
+  wmsVersion: '1.3.0',
+  wmsFormat: 'image/png',
+  wmsTransparent: true,
+  wmtsLayer: '',
+  wmtsStyle: '',
+  wmtsMatrixSet: '',
+  wmtsFormat: '',
+  wmtsServiceMode: 'KVP',
+  csvGeometryKind: 'coordinates',
+  csvLongitudeField: '',
+  csvLatitudeField: '',
+  csvWktField: '',
+  csvDelimiter: '',
+  csvEncoding: '',
+  csvHasHeader: true,
+  arcgisLayerId: '',
+  arcgisSublayers: '',
+  arcgisToken: '',
+  arcgisQuery: '',
+  bands: '',
+  nodata: '',
+  colorRamp: '',
+  tilesetUrl: '',
+  rasterRole: 'imagery',
+  terrainEnabled: false,
+  verticalUnit: 'meter',
+}
+
+/** 可选数字输入：留空表示未设置，非法值必须明确提示。 */
+function toNumber(value: string, label: string): number | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed)) throw new Error(`${label} 必须是有效数字`)
+  return parsed
+}
+
+/** 把逗号/分号/空白分隔的输入拆成去重数组。 */
+function splitList(value: string): string[] {
+  return [...new Set(value.split(/[,;，；\s]+/).map(item => item.trim()).filter(Boolean))]
+}
+
+/** 解析 `Key: Value` 每行一条，或直接粘贴 JSON 对象。 */
+function parseHeadersText(value: string): Record<string, string> | undefined {
+  const text = value.trim()
+  if (!text) return undefined
+  if (text.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw new Error('请求头 JSON 格式不正确')
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('请求头 JSON 必须是对象')
+    const result: Record<string, string> = {}
+    for (const [key, item] of Object.entries(parsed)) {
+      if (!key.trim() || typeof item !== 'string') throw new Error('请求头 JSON 的键和值都必须是字符串')
+      result[key.trim()] = item
+    }
+    return Object.keys(result).length > 0 ? result : undefined
+  }
+  const result: Record<string, string> = {}
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const index = line.indexOf(':')
+    if (index <= 0) throw new Error(`请求头行“${line}”格式不正确，应为 Key: Value`)
+    const key = line.slice(0, index).trim()
+    const item = line.slice(index + 1).trim()
+    if (!key || !item) throw new Error(`请求头行“${line}”缺少名称或值`)
+    result[key] = item
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
+function parseArcgisQuery(value: string): Record<string, string> | undefined {
+  const text = value.trim()
+  if (!text) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('ArcGIS 附加查询参数必须是有效 JSON 对象')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('ArcGIS 附加查询参数必须是 JSON 对象')
+  }
+  const result: Record<string, string> = {}
+  for (const [key, item] of Object.entries(parsed)) {
+    if (!key.trim() || !['string', 'number', 'boolean'].includes(typeof item)) {
+      throw new Error('ArcGIS 查询参数的值只能是字符串、数字或布尔值')
+    }
+    result[key.trim()] = String(item)
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
 
 /* 常用符号备选：点选形状、线选线型、面选填充图案 */
 const SYMBOL_OPTIONS: Record<
@@ -459,6 +663,8 @@ export function MapPanel(props: MapPanelProps) {
   const [keyMasked, setKeyMasked] = useState<string | undefined>(undefined)
   const [descriptors, setDescriptors] = useState<GeoLayerDescriptor[]>([])
   const [error, setError] = useState<string | null>(null)
+  // 非阻断提示（探测警告、被跳过项等）与错误分开，避免全部显示成红色错误。
+  const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [dialog, setDialog] = useState<'none' | 'file' | 'url' | 'json' | 'basemap' | 'workspace'>('none')
   const [dialogError, setDialogError] = useState<string | null>(null)
@@ -472,6 +678,11 @@ export function MapPanel(props: MapPanelProps) {
   const [dragOver, setDragOver] = useState(false)
   const [savingKey, setSavingKey] = useState(false)
   const [addValue, setAddValue] = useState('')
+  const [urlType, setUrlType] = useState<SourceType | 'auto'>('auto')
+  const [urlForm, setUrlForm] = useState<UrlFormState>(DEFAULT_URL_FORM)
+  const updateUrlForm = useCallback((patch: Partial<UrlFormState>) => {
+    setUrlForm(previous => ({ ...previous, ...patch }))
+  }, [])
   const [layerPick, setLayerPick] = useState<{
     descriptor: GeoLayerDescriptor
     kind: 'wms' | 'wmts' | 'filegdb'
@@ -484,6 +695,7 @@ export function MapPanel(props: MapPanelProps) {
   const [exportMenuId, setExportMenuId] = useState<string | null>(null)
   const [stylingId, setStylingId] = useState<string | null>(null)
   const [layerView, setLayerView] = useState<'drawing' | 'source'>('drawing')
+  const [jsonTab, setJsonTab] = useState<'edit' | 'help'>('edit')
   const [layerMenu, setLayerMenu] = useState<{ id: string; left: number; top: number } | null>(null)
   // 符号下拉框：记录展开的图层与浮层位置（浮层为 portal，避免被面板滚动容器裁剪）。
   const [symbolMenu, setSymbolMenu] = useState<{ id: string; left: number; top: number } | null>(null)
@@ -511,6 +723,10 @@ export function MapPanel(props: MapPanelProps) {
   // and leave the new session without its layers.
   const [sessionVersion, setSessionVersion] = useState(0)
   const [basemapId, setBasemapId] = useState('vec')
+  // 浏览器连通性：无网络时天地图底图在切换器中置灰不可选。
+  const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
+  // 天地图真实可达性：null=未探测，true=可达，false=不可达（仅代理模式由宿主探测）。
+  const [tiandituReachable, setTiandituReachable] = useState<boolean | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(
     () => (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
   )
@@ -518,8 +734,14 @@ export function MapPanel(props: MapPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const sessionRef = useRef<MapSession | null>(null)
+  const viewCenterRef = useRef<[number, number] | undefined>(undefined)
+  const viewZoomRef = useRef<number | undefined>(undefined)
   const arcgisRef = useRef<ArcgisModule | null>(null)
   const layersRef = useRef<Map<string, { layer: any; sig: string }>>(new Map())
+  const renderedLayerIdsRef = useRef<Set<string>>(new Set())
+  const terrainRef = useRef<{ id: string; sig: string; layer: any } | null>(null)
+  // 二维视图下地形不加载：只回执一次 skipped，避免轮询期间重复发送。
+  const terrainSkipRef = useRef<string | null>(null)
   const lastPendingRef = useRef(0)
   const descriptorsRef = useRef<GeoLayerDescriptor[]>([])
   // 单调递增的添加序号：写入 descriptor.metadata.addedAt，供数据源视图按添加顺序排列，
@@ -531,22 +753,116 @@ export function MapPanel(props: MapPanelProps) {
   const basemapIdRef = useRef('vec')
   const basemapItemsRef = useRef<BasemapItem[]>([])
   const basemapInitRef = useRef(false)
+  const onlineRef = useRef(online)
+  const reachableRef = useRef<boolean | null>(null)
 
-  const viewType = useMemo(() => pickViewType(descriptors), [descriptors])
+  const [viewMode, setViewMode] = useState<'auto' | '2d' | '3d'>(() => {
+    if (typeof localStorage === 'undefined') return 'auto'
+    const stored = localStorage.getItem('dsh-geo-map:view-mode')
+    return stored === '2d' || stored === '3d' || stored === 'auto' ? stored : 'auto'
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem('dsh-geo-map:view-mode', viewMode)
+    } catch {
+      // 隐私模式下不可写，忽略。
+    }
+    sessionRef.current?.updateViewMode(viewMode)
+  }, [viewMode])
+  const viewType = useMemo(() => pickViewType(descriptors, viewMode), [descriptors, viewMode])
+  // 自动模式下，三维图层/地形会把整个面板提升为 SceneView；给用户一条说明。
+  const viewNoticeRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (viewMode !== 'auto') {
+      viewNoticeRef.current = null
+      return
+    }
+    const has3d = descriptors.some(
+      descriptor =>
+        descriptor.sourceType === 'sceneserver' ||
+        descriptor.sourceType === 'tiles3d' ||
+        descriptor.viewType === '3d' ||
+        descriptor.terrainEnabled === true,
+    )
+    if (viewType === '3d' && has3d) {
+      if (viewNoticeRef.current !== '3d') {
+        viewNoticeRef.current = '3d'
+        setNotice('检测到三维图层或地形，已自动切换到三维视图；可在顶部视图按钮切回二维。')
+      }
+    } else if (viewNoticeRef.current === '3d') {
+      viewNoticeRef.current = '2d'
+      setNotice('三维图层或地形已移除，已自动切回二维视图。')
+    }
+  }, [descriptors, viewMode, viewType])
 
-  // 两个天地图默认底图始终存在；自定义底图随配置增删。
-  const basemapItems = useMemo<BasemapItem[]>(
-    () => [
-      { id: 'vec', label: '矢量底图' },
-      { id: 'img', label: '影像底图' },
-      ...(config?.basemaps ?? []).map(item => ({
+  // 两个天地图默认底图始终展示；无网络 / 不可达 / 配置禁用时置灰不可选（而非隐藏），
+  // 便于用户理解地图为何空白，并引导去「底图配置」添加内网自定义底图。
+  const tdAvail = useMemo(
+    () => tiandituAvailability(config, online, tiandituReachable),
+    [config, online, tiandituReachable],
+  )
+  const basemapItems = useMemo<BasemapItem[]>(() => {
+    if (!config) return []
+    return [
+      { id: 'vec', label: '天地图矢量', disabled: tdAvail.disabled, disabledReason: tdAvail.reason },
+      { id: 'img', label: '天地图影像', disabled: tdAvail.disabled, disabledReason: tdAvail.reason },
+      ...config.basemaps.map(item => ({
         id: `custom:${item.id}`,
         label: item.name || item.type,
       })),
-    ],
-    [config],
-  )
+    ]
+  }, [config, tdAvail])
   basemapItemsRef.current = basemapItems
+  onlineRef.current = online
+  reachableRef.current = tiandituReachable
+
+  // 监听浏览器连通性变化：断网/恢复时同步状态，驱动天地图底图置灰与回退。
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const update = () => setOnline(navigator.onLine)
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    return () => {
+      window.removeEventListener('online', update)
+      window.removeEventListener('offline', update)
+    }
+  }, [])
+
+  // 探测天地图是否真正可达：代理模式下由宿主访问 tianditu.gov.cn，能真实反映
+  // “局域网连通但无互联网”的场景。断网时直接判不可达；网络恢复或配置变更（换 tk）后重探。
+  useEffect(() => {
+    if (!config) return
+    if (!config.tianditu.proxy) {
+      // 直连/演示模式浏览器自行请求，按 online 推断即可，不额外探测。
+      setTiandituReachable(online)
+      return
+    }
+    if (!online) {
+      setTiandituReachable(false)
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 6000)
+    const origin = typeof window !== 'undefined' ? window.location.origin : ''
+    fetch(`${origin}/dsh-geo/tianditu/vec/0/0/0.png`, {
+      signal: controller.signal,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+      .then(res => {
+        if (!cancelled) setTiandituReachable(res.ok)
+      })
+      .catch(() => {
+        if (!cancelled) setTiandituReachable(false)
+      })
+      .finally(() => clearTimeout(timer))
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [config, online])
 
   // 数据源分组：按 groupKeyOf 规则归组。
   //   - FileGDB 特例：同一个 .gdb 内部多图层 → 一组（优先判定）
@@ -599,6 +915,31 @@ export function MapPanel(props: MapPanelProps) {
   useEffect(() => {
     hiddenRef.current = hiddenIds
   }, [hiddenIds])
+
+  // descriptor.visible 是持久化的显隐来源：恢复/新增后同步到隐藏集合，
+  // 避免刷新页面后所有图层又变回显示。
+  useEffect(() => {
+    setHiddenIds(previous => {
+      const next = new Set(previous)
+      let changed = false
+      for (const descriptor of descriptors) {
+        if (descriptor.visible === false && !next.has(descriptor.id)) {
+          next.add(descriptor.id)
+          changed = true
+        } else if (descriptor.visible === true && next.has(descriptor.id)) {
+          next.delete(descriptor.id)
+          changed = true
+        }
+      }
+      for (const id of [...next]) {
+        if (!descriptors.some(descriptor => descriptor.id === id)) {
+          next.delete(id)
+          changed = true
+        }
+      }
+      return changed ? next : previous
+    })
+  }, [descriptors])
 
   useEffect(() => {
     descriptorsRef.current = descriptors
@@ -664,11 +1005,28 @@ export function MapPanel(props: MapPanelProps) {
     configRef.current = config
     if (config && !basemapInitRef.current) {
       basemapInitRef.current = true
-      const id = config.tianditu.defaultLayer === 'img' ? 'img' : 'vec'
+      // 天地图不可用时（配置禁用 / 无网络 / 已探测不可达），初始优先落到自定义底图。
+      const tdDisabled =
+        config.offline.allowOnlineBasemap === false || online === false || tiandituReachable === false
+      const defaultTd = config.tianditu.defaultLayer === 'img' ? 'img' : 'vec'
+      const firstCustom = config.basemaps[0] ? `custom:${config.basemaps[0].id}` : null
+      const fallback = tdDisabled ? firstCustom ?? defaultTd : defaultTd
+      let stored: string | null = null
+      try {
+        stored = localStorage.getItem('dsh-geo-map:basemap')
+      } catch {
+        stored = null
+      }
+      const storedValid =
+        stored === 'vec' || stored === 'img'
+          ? !tdDisabled
+          : stored?.startsWith('custom:') === true &&
+            config.basemaps.some(item => `custom:${item.id}` === stored)
+      const id = storedValid ? stored! : fallback
       basemapIdRef.current = id
       setBasemapId(id)
     }
-  }, [config])
+  }, [config, online, tiandituReachable])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -741,9 +1099,20 @@ export function MapPanel(props: MapPanelProps) {
     if (!arcgis || !container) return
 
     let cancelled = false
+    const rememberViewPosition = () => {
+      const view = sessionRef.current?.view
+      const longitude = view?.center?.longitude
+      const latitude = view?.center?.latitude
+      if (Number.isFinite(longitude) && Number.isFinite(latitude)) {
+        viewCenterRef.current = [longitude, latitude]
+      }
+      if (Number.isFinite(view?.zoom)) viewZoomRef.current = view.zoom
+    }
 
+    rememberViewPosition()
     setSessionReady(false)
     layersRef.current.clear()
+    terrainRef.current = null
     sessionRef.current?.destroy()
     sessionRef.current = null
 
@@ -770,10 +1139,14 @@ export function MapPanel(props: MapPanelProps) {
           arcgis,
           container,
           viewType: effective,
+          center: viewCenterRef.current,
+          zoom: viewZoomRef.current,
           initialBasemap,
           basemapItems: basemapItemsRef.current,
           basemapKind: basemapIdRef.current,
           onBasemapSelect: id => selectBasemap(id),
+          viewMode,
+          onViewModeSelect: mode => setViewMode(mode),
           layerPanelElement: layerPanelRef.current ?? undefined,
         })
         if (cancelled) {
@@ -790,6 +1163,7 @@ export function MapPanel(props: MapPanelProps) {
 
     return () => {
       cancelled = true
+      rememberViewPosition()
       sessionRef.current?.destroy()
       sessionRef.current = null
       layersRef.current.clear()
@@ -797,19 +1171,43 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [ready, tiandituBase, viewType])
 
-  // Basemap menu follows config changes without recreating the view.
+  // Basemap menu follows config / 连通性变化 without recreating the view.
+  // 当天地图变为不可用且正被选中时，自动回退到第一个可用自定义底图；无可用底图则清空底图。
   useEffect(() => {
     if (!config) return
     const items = basemapItems
-    const valid = items.some(item => item.id === basemapIdRef.current) ? basemapIdRef.current : 'vec'
+    const currentValid = items.some(item => item.id === basemapIdRef.current) ? basemapIdRef.current : ''
+    const activeItem = currentValid ? items.find(item => item.id === currentValid) : undefined
+    let valid = currentValid
+    if (activeItem?.disabled) {
+      const firstEnabled = items.find(item => !item.disabled)
+      if (firstEnabled) valid = firstEnabled.id
+    }
+    if (valid === '') valid = items.find(item => !item.disabled)?.id ?? items[0]?.id ?? ''
     if (valid !== basemapIdRef.current) {
       basemapIdRef.current = valid
       setBasemapId(valid)
+      try {
+        localStorage.setItem('dsh-geo-map:basemap', valid)
+      } catch {
+        // 忽略隐私模式写入失败。
+      }
+      const switchedTo = items.find(item => item.id === valid)
+      if (activeItem?.disabled && switchedTo && !switchedTo.disabled) {
+        setNotice(`天地图底图不可用，已自动切换到「${switchedTo.label}」。`)
+      }
     }
     const session = sessionRef.current
     if (session && sessionVersion > 0) {
       session.updateBasemapMenu(items, valid)
-      applyBasemap(session, valid)
+      const activeNow = items.find(item => item.id === valid)
+      if (activeNow?.disabled) {
+        // 选中的是不可用底图（离线且无自定义底图）：清空底图，避免空白瓦片持续报错，菜单项仍置灰提示。
+        session.setBasemap(null, null)
+        setNotice('天地图底图不可用且暂无自定义底图，地图暂时空白；可在「底图配置」中添加内网底图。')
+      } else {
+        applyBasemap(session, valid)
+      }
     }
   }, [applyBasemap, basemapItems, config, sessionVersion])
 
@@ -833,6 +1231,7 @@ export function MapPanel(props: MapPanelProps) {
           session.removeLayer(entry.layer)
           entry.layer.destroy?.()
           layersRef.current.delete(id)
+          renderedLayerIdsRef.current.delete(id)
         }
       }
 
@@ -844,8 +1243,10 @@ export function MapPanel(props: MapPanelProps) {
           ref: descriptor.ref,
           crs: descriptor.crs,
           renderer: descriptor.renderer,
-          visible: descriptor.visible,
+          rasterRole: descriptor.rasterRole,
+          verticalUnit: descriptor.verticalUnit,
           csv: descriptor.csv,
+          geojson: descriptor.geojson,
           xyz: descriptor.xyz,
           wms: descriptor.wms,
           wmts: descriptor.wmts,
@@ -861,6 +1262,11 @@ export function MapPanel(props: MapPanelProps) {
         })
         const existing = layersRef.current.get(descriptor.id)
         if (existing?.sig === sig) continue
+        const hasRendered = renderedLayerIdsRef.current.has(descriptor.id)
+        const attempt =
+          typeof descriptor.metadata?.pendingAttempt === 'number'
+            ? descriptor.metadata.pendingAttempt
+            : undefined
         if (existing) {
           session.removeLayer(existing.layer)
           existing.layer.destroy?.()
@@ -868,7 +1274,7 @@ export function MapPanel(props: MapPanelProps) {
         }
         setLayerStates(previous => ({ ...previous, [descriptor.id]: { state: 'loading' } }))
         try {
-          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge })
+          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge, viewType })
           if (cancelled) {
             layer?.destroy?.()
             return
@@ -883,6 +1289,7 @@ export function MapPanel(props: MapPanelProps) {
           session.addLayer(layer)
           layer.visible = !hiddenRef.current.has(descriptor.id)
           layersRef.current.set(descriptor.id, { layer, sig })
+          renderedLayerIdsRef.current.add(descriptor.id)
           // 重建后图层会被追加到末尾，按 descriptor 顺序重新排列绘制顺序。
           session.reorderLayers(
             descriptors
@@ -890,7 +1297,10 @@ export function MapPanel(props: MapPanelProps) {
               .filter((value): value is any => Boolean(value)),
           )
           // 批量新增/恢复时只缩放到最后一个新图层，避免连续跳转拖慢加载。
-          if (!existing) pendingZoom = { bbox: descriptor.bbox, layer }
+          // 智能体/对话入队的图层不自动缩放，避免打断用户当前视野。
+          if (!existing && !hasRendered && descriptor.metadata?.pendingAttempt === undefined) {
+            pendingZoom = { bbox: descriptor.bbox, layer }
+          }
           // 渲染回执：告知 Host 图层是否真的加载成功，geo_render 会等待该结果。
           void collectLayerReport(layer).then(report => {
             if (cancelled) return
@@ -906,6 +1316,8 @@ export function MapPanel(props: MapPanelProps) {
             })
             reportRender({
               id: descriptor.id,
+              role: 'layer',
+              attempt,
               state: report.state,
               featureCount: report.featureCount,
               extent: report.extent,
@@ -914,8 +1326,12 @@ export function MapPanel(props: MapPanelProps) {
               note: report.note,
             })
             if (report.state === 'failed') {
-              setError(`${descriptor.title ?? sourceNameOf(descriptor)}: ${report.error?.message ?? '图层加载失败'}`)
-              if (freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
+              const viewIncompatible =
+                viewType === '2d' && (descriptor.sourceType === 'sceneserver' || descriptor.sourceType === 'tiles3d')
+              const message = `${descriptor.title ?? sourceNameOf(descriptor)}: ${report.error?.message ?? '图层加载失败'}`
+              if (viewIncompatible) setNotice(`${message}；图层已保留，切回自动或三维模式后可重新加载。`)
+              else setError(message)
+              if (!viewIncompatible && freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
             } else {
               freshIdsRef.current.delete(descriptor.id)
               // 加载成功：从 ArcGIS layer 回填 bbox + GeoTIFF jobId。
@@ -957,9 +1373,13 @@ export function MapPanel(props: MapPanelProps) {
             ...previous,
             [descriptor.id]: { state: 'failed', message: errorText(cause) },
           }))
-          setError(`${descriptor.title ?? descriptor.id}: ${errorText(cause)}`)
-          reportRender({ id: descriptor.id, state: 'failed', error: toGeoError(cause) })
-          if (freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
+          const viewIncompatible =
+            viewType === '2d' && (descriptor.sourceType === 'sceneserver' || descriptor.sourceType === 'tiles3d')
+          const message = `${descriptor.title ?? descriptor.id}: ${errorText(cause)}`
+          if (viewIncompatible) setNotice(`${message}；图层已保留，切回自动或三维模式后可重新加载。`)
+          else setError(message)
+          reportRender({ id: descriptor.id, role: 'layer', attempt, state: 'failed', error: toGeoError(cause) })
+          if (!viewIncompatible && freshIdsRef.current.delete(descriptor.id)) removeDescriptorIds([descriptor.id])
         }
       }
       if (!cancelled && pendingZoom) {
@@ -974,6 +1394,13 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [bridge, descriptors, sessionVersion, reportRender, reloadTokens])
 
+  // 显隐直接作用到已加载图层：恢复历史图层或从 descriptor.visible 同步后也能生效。
+  useEffect(() => {
+    for (const [id, entry] of layersRef.current) {
+      entry.layer.visible = !hiddenIds.has(id)
+    }
+  }, [hiddenIds])
+
   // 透明度直接作用到已加载图层，避免拖动滑块时反复重建图层。
   useEffect(() => {
     if (sessionVersion === 0) return
@@ -982,6 +1409,89 @@ export function MapPanel(props: MapPanelProps) {
       if (entry) entry.layer.opacity = descriptor.opacity ?? 1
     }
   }, [descriptors, sessionVersion])
+
+  // 地形独立于业务图层：加入 map.ground.layers，不参与普通图层顺序。
+  useEffect(() => {
+    if (sessionVersion === 0) return
+    const session = sessionRef.current
+    const arcgis = arcgisRef.current
+    if (!session || !arcgis) return
+    let cancelled = false
+
+    void (async () => {
+      const candidate = descriptors.find(
+        item =>
+          item.terrainEnabled &&
+          item.rasterRole === 'elevation' &&
+          (item.sourceType === 'geotiff' || item.sourceType === 'imageserver'),
+      )
+      // 图层被隐藏时，地形也必须一起移除，否则只剩地面起伏没有影像。
+      const hiddenCandidate = candidate ? hiddenIds.has(candidate.id) : false
+      const active = viewType === '3d' && candidate && !hiddenCandidate ? candidate : undefined
+      if (active) terrainSkipRef.current = null
+      const attempt =
+        active && typeof active.metadata?.pendingAttempt === 'number'
+          ? active.metadata.pendingAttempt
+          : undefined
+      const sig = active
+        ? JSON.stringify({
+            id: active.id,
+            ref: active.ref,
+            jobId: active.metadata?.hostJobId ?? active.metadata?.jobId,
+            verticalUnit: active.verticalUnit ?? 'meter',
+            reload: reloadTokens[active.id] ?? 0,
+          })
+        : ''
+      const current = terrainRef.current
+      if (current && active && current.id === active.id && current.sig === sig) return
+      if (current) {
+        session.map.ground?.layers?.remove(current.layer)
+        current.layer.destroy?.()
+        terrainRef.current = null
+      }
+      if (!active) {
+        // 地形数据存在但当前是二维或图层被隐藏：给工具一条明确的 skipped 回执，避免它等满超时。
+        if (candidate) {
+          const mark = `${candidate.id}:${hiddenCandidate ? 'hidden' : viewType}`
+          if (terrainSkipRef.current !== mark) {
+            terrainSkipRef.current = mark
+            reportRender({
+              id: candidate.id,
+              role: 'terrain',
+              attempt:
+                typeof candidate.metadata?.pendingAttempt === 'number'
+                  ? candidate.metadata.pendingAttempt
+                  : undefined,
+              state: 'skipped',
+              note: hiddenCandidate ? '图层已隐藏，未加载三维地形' : '当前为二维视图，未加载三维地形',
+            })
+          }
+        }
+        return
+      }
+
+      try {
+        const layer = await buildTerrainLayer(active, { arcgis, bridge })
+        await layer.when()
+        if (cancelled) {
+          layer.destroy?.()
+          return
+        }
+        session.map.ground.layers.add(layer)
+        terrainRef.current = { id: active.id, sig, layer }
+        reportRender({ id: active.id, role: 'terrain', attempt, state: 'loaded', note: '三维地形高程加载成功' })
+      } catch (cause) {
+        if (!cancelled) {
+          setError(`${active.title ?? active.id} 地形加载失败：${errorText(cause)}`)
+          reportRender({ id: active.id, role: 'terrain', attempt, state: 'failed', error: toGeoError(cause) })
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [bridge, descriptors, hiddenIds, reloadTokens, reportRender, sessionVersion, viewType])
 
   // 绘制顺序跟随图层列表：列表靠后的图层绘制在上层。
   useEffect(() => {
@@ -993,38 +1503,145 @@ export function MapPanel(props: MapPanelProps) {
   }, [descriptors, sessionVersion])
 
   // Chat/tool integration: the host queues descriptors produced by the geo_render tool.
+  // 面板是唯一消费者：处理完必须 ack，刷新页面时才不会重放历史任务。
   useEffect(() => {
     if (!ready) return
+    let inFlight = false
     const timer = setInterval(() => {
+      if (inFlight) return
+      inFlight = true
       void (async () => {
         try {
-          const response = await bridge.pending(lastPendingRef.current, currentSessionId())
+          const sessionId = currentSessionId()
+          // 无法确定会话归属时不拉取，避免把别的会话的图层消费到当前地图。
+          if (!sessionId) return
+          // 面板不可见（页签在后台 / 侧栏折叠）时不要抢先消费：
+          // 让队列保持非空，自动开页签的 watcher 才能发现新任务并切到前台。
+          const container = containerRef.current
+          const visible =
+            typeof document === 'undefined' ||
+            (document.visibilityState !== 'hidden' && (container ? container.getClientRects().length > 0 : true))
+          if (!visible) return
+          const response = await bridge.pending(lastPendingRef.current, sessionId)
           if (response.items.length === 0) return
-          lastPendingRef.current = response.items[response.items.length - 1]!.ts
+          const lastSeq = response.items[response.items.length - 1]!.seq
           const known = new Set(descriptorsRef.current.map(fingerprintOf))
           const accepted: GeoLayerDescriptor[] = []
           for (const item of response.items) {
+            const targetId = item.descriptor?.id ?? item.id
+            // geo_remove：移除本地图层，并回执 loaded/skipped。
+            if (item.action === 'remove') {
+              if (!targetId) continue
+              const exists = descriptorsRef.current.some(descriptor => descriptor.id === targetId)
+              if (exists) removeDescriptorIds([targetId])
+              reportRender({
+                id: targetId,
+                role: 'layer',
+                attempt: item.seq,
+                state: exists ? 'loaded' : 'skipped',
+                note: exists ? '图层已移除' : '图层不存在',
+              })
+              continue
+            }
+            // geo_update：按 id 合并 patch；元数据也浅合并，保留已有来源信息。
+            if (item.action === 'update') {
+              if (!targetId || !item.patch) continue
+              const exists = descriptorsRef.current.some(descriptor => descriptor.id === targetId)
+              if (exists) {
+                // 即使 patch 没进入图层签名，也强制重建；真实 loaded/failed 由图层 effect 回执。
+                setReloadTokens(previous => ({ ...previous, [targetId]: (previous[targetId] ?? 0) + 1 }))
+                setDescriptors(previous =>
+                  previous.map(descriptor =>
+                    descriptor.id === targetId
+                      ? {
+                          ...descriptor,
+                          ...item.patch,
+                          metadata: {
+                            ...(descriptor.metadata ?? {}),
+                            ...(item.patch?.metadata ?? {}),
+                            pendingAttempt: item.seq,
+                          },
+                        }
+                      : descriptor,
+                  ),
+                )
+              }
+              if (!exists) {
+                reportRender({
+                  id: targetId,
+                  role: 'layer',
+                  attempt: item.seq,
+                  state: 'skipped',
+                  note: '图层不存在',
+                })
+              }
+              continue
+            }
+            if (!item.descriptor) continue
             const descriptor = withSource(item.descriptor)
             const fingerprint = fingerprintOf(descriptor)
             if (known.has(fingerprint)) {
               reportRender({
                 id: item.descriptor.id,
+                role: 'layer',
+                attempt: item.seq,
                 state: 'skipped',
                 note: '相同数据源已在图层列表中，未重复添加',
               })
+              // 重复的地形数据也要回执，否则重试会等满 12 秒。
+              const wantsTerrain =
+                item.descriptor.terrainEnabled === true &&
+                (item.descriptor.sourceType === 'geotiff' || item.descriptor.sourceType === 'imageserver') &&
+                (item.descriptor.rasterRole === undefined || item.descriptor.rasterRole === 'elevation')
+              if (wantsTerrain) {
+                if (viewType !== '3d') {
+                  reportRender({
+                    id: item.descriptor.id,
+                    role: 'terrain',
+                    attempt: item.seq,
+                    state: 'skipped',
+                    note: '当前为二维视图，未加载三维地形',
+                  })
+                } else if (terrainRef.current?.id === item.descriptor.id) {
+                  reportRender({
+                    id: item.descriptor.id,
+                    role: 'terrain',
+                    attempt: item.seq,
+                    state: 'loaded',
+                    note: '地形已加载',
+                  })
+                } else {
+                  reportRender({
+                    id: item.descriptor.id,
+                    role: 'terrain',
+                    attempt: item.seq,
+                    state: 'skipped',
+                    note: '已有其他活动地形，本图层未作为地形加载',
+                  })
+                }
+              }
               continue
             }
             known.add(fingerprint)
-            accepted.push(descriptor)
+            // 带上本次尝试号，图层/地形 effect 回执时原样带回，避免串到上一次结果。
+            accepted.push({
+              ...descriptor,
+              metadata: { ...(descriptor.metadata ?? {}), pendingAttempt: item.seq },
+            })
           }
           if (accepted.length > 0) appendDescriptors(accepted)
+          // 全部处理完（含 skipped）再确认，避免刷新后复活已删除的图层。
+          await bridge.pendingAck(lastSeq, sessionId)
+          lastPendingRef.current = lastSeq
         } catch {
-          // Host may be unavailable in demo mode.
+          // Host may be unavailable in demo mode; 游标不前进，下个 tick 重试。
+        } finally {
+          inFlight = false
         }
       })()
     }, 2000)
     return () => clearInterval(timer)
-  }, [bridge, ready, reportRender])
+  }, [bridge, ready, reportRender, viewType])
 
   // 恢复上次的图层列表：刷新页面或重启 dsh 后地图不再空白。
   useEffect(() => {
@@ -1051,25 +1668,47 @@ export function MapPanel(props: MapPanelProps) {
   useEffect(() => {
     if (!layersReady) return
     const timer = setTimeout(() => {
-      void bridge.saveLayers(descriptors, currentSessionId()).catch(() => undefined)
+      void bridge
+        .saveLayers(descriptors, currentSessionId())
+        .then(response => {
+          if (response && response.ok === false) throw new Error(response.error?.message ?? '保存失败')
+        })
+        .catch(cause => setError(`图层列表保存失败：${errorText(cause)}，刷新后可能丢失当前图层`))
     }, 600)
     return () => clearTimeout(timer)
   }, [bridge, descriptors, layersReady])
 
   function selectBasemap(id: string) {
-    if (!basemapItemsRef.current.some(item => item.id === id)) return
+    const item = basemapItemsRef.current.find(candidate => candidate.id === id)
+    if (!item) return
+    // 置灰底图不可选（view 层已不绑定点击，这里再兜底并给出原因提示）。
+    if (item.disabled) {
+      setNotice(item.disabledReason ?? '该底图当前不可用')
+      return
+    }
     basemapIdRef.current = id
     setBasemapId(id)
+    try {
+      localStorage.setItem('dsh-geo-map:basemap', id)
+    } catch {
+      // 忽略隐私模式写入失败。
+    }
     setError(null)
     if (sessionRef.current) applyBasemap(sessionRef.current, id)
   }
 
   function openDialog(kind: 'file' | 'url' | 'json' | 'basemap' | 'workspace') {
     setDialogError(null)
+    setNotice(null)
     setAddValue('')
     setDragOver(false)
     setLayerPick(null)
     setPickedLayers([])
+    if (kind === 'url') {
+      setUrlType('auto')
+      setUrlForm(DEFAULT_URL_FORM)
+    }
+    if (kind === 'json') setJsonTab('edit')
     setDialog(kind)
     if (kind === 'workspace') {
       setWorkspace(null)
@@ -1090,8 +1729,16 @@ export function MapPanel(props: MapPanelProps) {
 
   /** 追加图层并去重：同一数据源（相同指纹）只保留一份；新图层写入添加序号 addedAt。 */
   function appendDescriptors(incoming: GeoLayerDescriptor[]) {
+    // 图层硬上限：超出时明确提示，而不是静默丢弃。
+    const room = Math.max(0, 200 - descriptorsRef.current.length)
+    if (incoming.length > room) {
+      setError(`图层数量上限为 200，本次仅添加前 ${room} 个图层`)
+    }
+    const limited = room > 0 ? incoming.slice(0, room) : []
+    if (limited.length === 0) return
     setDescriptors(previous => {
       const seen = new Set(previous.map(fingerprintOf))
+      const usedIds = new Set(previous.map(item => item.id))
       const next = [...previous]
       let seq = addedOrderRef.current
       // 恢复历史图层后继续递增，避免新图层与已有 addedAt 重号。
@@ -1099,11 +1746,22 @@ export function MapPanel(props: MapPanelProps) {
         const value = item.metadata?.addedAt
         if (typeof value === 'number') seq = Math.max(seq, value)
       }
-      for (const raw of incoming) {
-        const descriptor = withSource(raw)
+      for (const raw of limited) {
+        let descriptor = withSource(
+          raw.terrainEnabled && !raw.rasterRole ? { ...raw, rasterRole: 'elevation' } : raw,
+        )
         const fingerprint = fingerprintOf(descriptor)
         if (seen.has(fingerprint)) continue
+        // 相同 id 但不同数据：换一个新 id，避免 layersRef / React key 互相覆盖。
+        if (usedIds.has(descriptor.id)) {
+          const newId =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `geo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          descriptor = { ...descriptor, id: newId }
+        }
         seen.add(fingerprint)
+        usedIds.add(descriptor.id)
         // 已持久化的 addedAt 直接保留（刷新恢复时保持原添加顺序），否则分配新序号。
         const existingSeq = descriptor.metadata?.addedAt
         const addedAt = typeof existingSeq === 'number' ? existingSeq : ++seq
@@ -1112,7 +1770,19 @@ export function MapPanel(props: MapPanelProps) {
         next.push({ ...descriptor, metadata: { ...(descriptor.metadata ?? {}), addedAt } })
       }
       addedOrderRef.current = seq
-      return next
+      // 硬约束：第一版只允许一个活动地形源。后加入的地形关闭先前地形；
+      // 模型直接入队的 descriptor 也走同一规则，避免第二个地形被静默忽略。
+      let terrainId: string | undefined
+      for (const item of next) {
+        if (item.terrainEnabled && item.rasterRole === 'elevation') terrainId = item.id
+      }
+      return next.map(item => {
+        if (!item.terrainEnabled) return item
+        if (item.rasterRole !== 'elevation' || item.id !== terrainId) {
+          return { ...item, terrainEnabled: false }
+        }
+        return item
+      })
     })
   }
 
@@ -1120,10 +1790,22 @@ export function MapPanel(props: MapPanelProps) {
     if (ids.length === 0) return
     setDescriptors(previous => {
       // 收集被移除图层里 GeoTIFF 的 jobId，通知 Host 释放内存。
+      // 同一 jobId 可能被另一个图层或地形共享（影像 + 地形），仍有引用时不能清理。
+      const remaining = previous.filter(descriptor => !ids.includes(descriptor.id))
+      const retainedJobs = new Set(
+        remaining
+          .map(descriptor => descriptor.metadata?.hostJobId)
+          .filter((value): value is string => typeof value === 'string'),
+      )
       const jobIds: string[] = []
       for (const item of previous) {
         const jobId = item.metadata?.hostJobId
-        if (ids.includes(item.id) && item.sourceType === 'geotiff' && typeof jobId === 'string') {
+        if (
+          ids.includes(item.id) &&
+          item.sourceType === 'geotiff' &&
+          typeof jobId === 'string' &&
+          !retainedJobs.has(jobId)
+        ) {
           jobIds.push(jobId)
         }
       }
@@ -1144,6 +1826,10 @@ export function MapPanel(props: MapPanelProps) {
     if (next.has(id)) next.delete(id)
     else next.add(id)
     setHiddenIds(next)
+    // 显隐写入 descriptor.visible，随图层列表一起持久化，刷新后保持一致。
+    setDescriptors(previous =>
+      previous.map(item => (item.id === id ? { ...item, visible: !next.has(id) } : item)),
+    )
     const entry = layersRef.current.get(id)
     if (entry) entry.layer.visible = !next.has(id)
   }
@@ -1273,6 +1959,28 @@ export function MapPanel(props: MapPanelProps) {
     setSavingKey(true)
     setDialogError(null)
     try {
+      // 只校验本次新增/修改的底图：一个历史离线底图不应阻塞保存天地图 key。
+      const previousById = new Map((config?.basemaps ?? []).map(item => [item.id, item]))
+      for (const basemap of input.basemaps) {
+        const previous = previousById.get(basemap.id)
+        const unchanged =
+          previous &&
+          previous.url === basemap.url &&
+          previous.type === basemap.type &&
+          previous.layer === basemap.layer &&
+          previous.tileMatrixSet === basemap.tileMatrixSet
+        if (!unchanged) {
+          // 元数据探测加 8 秒超时：内网地址不可达时若挂起，会让用户感觉“无法添加”。
+          // 超时产生 AbortError，已被 isNetworkError 视为可降级的网络错误，保存照常进行。
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), 8000)
+          try {
+            await validateCustomBasemap(basemap, controller.signal)
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+      }
       const response = await bridge.saveConfig({
         ...(input.key ? { tianditu: { key: input.key, enabled: true } } : {}),
         basemaps: input.basemaps,
@@ -1292,8 +2000,9 @@ export function MapPanel(props: MapPanelProps) {
     if (!files || files.length === 0) return
     setBusy(true)
     setDialogError(null)
+    const fileList = Array.from(files)
     try {
-      for (const file of Array.from(files)) {
+      for (const file of fileList) {
         const buffer = new Uint8Array(await file.arrayBuffer())
         let ref: GeoRef
 
@@ -1326,19 +2035,30 @@ export function MapPanel(props: MapPanelProps) {
           },
         }
 
-        // FileGDB 可能包含多个要素图层，先让用户选择。
+        // FileGDB 可能包含多个要素图层。单文件时让用户勾选；
+        // 批量导入时直接加入全部图层，避免提前 return 丢掉同批后续文件。
         if (descriptor.sourceType === 'filegdb') {
           const listing = await bridge.gdbLayers(ref).catch(() => null)
           if (listing?.ok && (listing.layers?.length ?? 0) > 1) {
-            setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
-            setPickedLayers([...listing.layers!])
-            setDialogError(null)
-            return
+            if (fileList.length === 1) {
+              setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
+              setPickedLayers([...listing.layers!])
+              setDialogError(null)
+              return
+            }
+            appendDescriptors(
+              listing.layers!.map(layerName => ({
+                ...descriptor,
+                title: layerName,
+                filegdb: { ...(descriptor.filegdb ?? {}), layerName },
+              })),
+            )
+            continue
           }
         }
 
         appendDescriptors([descriptor])
-        if (probe.warnings.length > 0) setError(probe.warnings.join('；'))
+        if (probe.warnings.length > 0) setNotice(probe.warnings.join('；'))
       }
       setDialog('none')
     } catch (cause) {
@@ -1376,8 +2096,14 @@ export function MapPanel(props: MapPanelProps) {
     setBusy(true)
     setDialogError(null)
     try {
-      const probe = await geoProbe({ ref: { kind: 'url', url }, fetchUrl: true })
-      if (!probe.ok || !probe.descriptor) throw new Error(probe.error?.message ?? '无法识别 URL')
+      const form = urlForm
+      const headers = parseHeadersText(form.headers)
+      // 探测与最终加载使用同一组请求头，避免鉴权服务“探测不到”或探测到错误类型。
+      const probed = await geoProbe({ ref: { kind: 'url', url, ...(headers ? { headers } : {}) }, fetchUrl: true }).catch(() => null)
+      const probedDescriptor = probed?.descriptor
+      if (urlType === 'auto' && (!probed || !probed.ok || !probedDescriptor)) {
+        throw new Error(probed?.error?.message ?? '无法识别 URL')
+      }
       let sourceName = url
       try {
         const parsed = new URL(url)
@@ -1385,23 +2111,170 @@ export function MapPanel(props: MapPanelProps) {
       } catch {
         // keep raw url
       }
-      const descriptor: GeoLayerDescriptor = {
-        ...probe.descriptor,
-        metadata: {
-          ...(probe.descriptor.metadata ?? {}),
-          sourceName,
-          sourceFingerprint: `url:${url}`,
-        },
+      const effectiveType: SourceType = urlType === 'auto' ? probedDescriptor!.sourceType : urlType
+      // 需要本地打包或栅格转换的格式不再支持 URL 通道，引导到“从文件添加”。
+      if (effectiveType === 'shapefile' || effectiveType === 'filegdb' || effectiveType === 'geotiff') {
+        const label =
+          effectiveType === 'geotiff' ? 'GeoTIFF / COG' : effectiveType === 'filegdb' ? 'FileGDB' : 'Shapefile'
+        throw new Error(`${label} 不支持从 URL 加载，请使用“从文件添加”`)
       }
-      if (probe.options && probe.options.layers.length > 1) {
-        setLayerPick({ descriptor, kind: probe.options.kind, layers: probe.options.layers })
-        setPickedLayers([probe.options.layers[0]!])
+      const base: GeoLayerDescriptor = probedDescriptor?.sourceType === effectiveType ? probedDescriptor : {
+        version: 1,
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `url-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        sourceType: effectiveType,
+        ref: { kind: 'url', url },
+      }
+      const descriptor: GeoLayerDescriptor = { ...base, sourceType: effectiveType }
+      // 手工添加的 URL 也要按“类型 + 图层选择”去重，不能退回只按 url 去重。
+      const metadata = { ...(base.metadata ?? {}) }
+      delete metadata.sourceFingerprint
+      metadata.sourceName = sourceName
+      descriptor.metadata = metadata
+      if (form.crs.trim()) descriptor.crs = form.crs.trim()
+      if (headers && descriptor.ref.kind === 'url') {
+        descriptor.ref = { ...descriptor.ref, headers }
+      }
+
+      // 自动识别时完全沿用探测结果；只有手动选类型才用表单参数覆盖。
+      const explicit = urlType !== 'auto'
+
+      if (explicit && effectiveType === 'xyz') {
+        const minZoom = toNumber(form.minZoom, '最小层级')
+        const maxZoom = toNumber(form.maxZoom, '最大层级')
+        const tileSize = toNumber(form.tileSize, '瓦片大小')
+        if (minZoom !== undefined && (!Number.isInteger(minZoom) || minZoom < 0 || minZoom > 30)) {
+          throw new Error('最小层级必须是 0..30 的整数')
+        }
+        if (maxZoom !== undefined && (!Number.isInteger(maxZoom) || maxZoom < 0 || maxZoom > 30)) {
+          throw new Error('最大层级必须是 0..30 的整数')
+        }
+        if (minZoom !== undefined && maxZoom !== undefined && minZoom > maxZoom) {
+          throw new Error('最小层级不能大于最大层级')
+        }
+        if (tileSize !== undefined && (!Number.isInteger(tileSize) || tileSize <= 0 || tileSize > 4096)) {
+          throw new Error('瓦片大小必须是 1..4096 的整数')
+        }
+        const subDomains = splitList(form.subDomains)
+        descriptor.xyz = {
+          ...(base.xyz ?? {}),
+          tileScheme: form.xyzScheme,
+          ...(minZoom !== undefined ? { minZoom } : {}),
+          ...(maxZoom !== undefined ? { maxZoom } : {}),
+          ...(tileSize !== undefined ? { tileSize } : {}),
+          ...(subDomains.length > 0 ? { subDomains } : {}),
+        }
+      }
+
+      if (explicit && effectiveType === 'wms') {
+        const fallback = probed?.options?.kind === 'wms' ? probed.options.layers : (base.wms?.layers ?? [])
+        const layers = splitList(form.wmsLayers)
+        const chosen = layers.length > 0 ? layers : fallback
+        if (chosen.length === 0) throw new Error('WMS 需要填写图层名称（逗号分隔）')
+        const styles = form.wmsStyles.trim() ? form.wmsStyles.split(',').map(item => item.trim()) : []
+        if (styles.length > 0 && styles.length !== chosen.length) {
+          throw new Error('WMS 样式数量必须与图层数量一致；默认样式可留空并用逗号占位')
+        }
+        descriptor.wms = {
+          layers: chosen,
+          version: form.wmsVersion,
+          format: form.wmsFormat.trim() || 'image/png',
+          transparent: form.wmsTransparent,
+          ...(styles.length > 0 ? { styles } : {}),
+        }
+      }
+
+      if (explicit && effectiveType === 'wmts') {
+        const layer =
+          form.wmtsLayer.trim() ||
+          (probed?.options?.kind === 'wmts' ? probed.options.layers[0] : base.wmts?.layer) ||
+          ''
+        if (!layer) throw new Error('WMTS 需要填写 Layer')
+        descriptor.wmts = {
+          layer,
+          ...(form.wmtsStyle.trim() ? { style: form.wmtsStyle.trim() } : {}),
+          ...(form.wmtsMatrixSet.trim() ? { tileMatrixSet: form.wmtsMatrixSet.trim() } : {}),
+          ...(form.wmtsFormat.trim() ? { format: form.wmtsFormat.trim() } : {}),
+          serviceMode: form.wmtsServiceMode,
+        }
+      }
+
+      if (explicit && effectiveType === 'csv') {
+        const geometryKind = form.csvGeometryKind
+        const longitudeField = form.csvLongitudeField.trim() || base.csv?.longitudeField || ''
+        const latitudeField = form.csvLatitudeField.trim() || base.csv?.latitudeField || ''
+        const wktField = form.csvWktField.trim() || base.csv?.wktField || ''
+        if (geometryKind === 'coordinates' && (!longitudeField || !latitudeField)) {
+          throw new Error('经纬度 CSV 必须填写经度字段和纬度字段')
+        }
+        if (geometryKind === 'wkt' && !wktField) throw new Error('WKT CSV 必须填写 WKT 字段')
+        const delimiter = form.csvDelimiter === '\\t' ? '\t' : form.csvDelimiter
+        if (delimiter && delimiter.length !== 1) throw new Error('CSV 分隔符必须是单个字符，制表符可填写 \\t')
+        descriptor.csv = {
+          geometryKind,
+          ...(geometryKind === 'coordinates' ? { longitudeField, latitudeField } : { wktField }),
+          ...(delimiter ? { delimiter } : {}),
+          ...(form.csvEncoding.trim() ? { encoding: form.csvEncoding.trim() } : {}),
+          hasHeader: form.csvHasHeader,
+        }
+      }
+
+      if (
+        explicit &&
+        (effectiveType === 'mapserver' ||
+          effectiveType === 'featureserver' ||
+          effectiveType === 'imageserver' ||
+          effectiveType === 'sceneserver')
+      ) {
+        const layerId = toNumber(form.arcgisLayerId, 'Layer ID')
+        if (layerId !== undefined && (!Number.isInteger(layerId) || layerId < 0)) {
+          throw new Error('Layer ID 必须是非负整数')
+        }
+        const sublayers = effectiveType === 'mapserver' ? splitList(form.arcgisSublayers).map(Number) : []
+        if (sublayers.some(id => !Number.isInteger(id) || id < 0)) {
+          throw new Error('MapServer 子图层 ID 必须是非负整数，多个值用逗号分隔')
+        }
+        const query = parseArcgisQuery(form.arcgisQuery)
+        descriptor.arcgis = {
+          ...(base.arcgis ?? {}),
+          ...(effectiveType === 'featureserver' && layerId !== undefined ? { layerId } : {}),
+          ...(effectiveType === 'mapserver' && sublayers.length > 0 ? { sublayers } : {}),
+          ...(form.arcgisToken.trim() ? { token: form.arcgisToken.trim() } : {}),
+          ...(query ? { query } : {}),
+        }
+        if (effectiveType !== 'featureserver') delete descriptor.arcgis.layerId
+        if (effectiveType !== 'mapserver') delete descriptor.arcgis.sublayers
+      }
+
+      if (explicit && effectiveType === 'imageserver') {
+        descriptor.rasterRole = form.rasterRole
+        if (form.terrainEnabled && form.rasterRole === 'elevation') descriptor.terrainEnabled = true
+        else delete descriptor.terrainEnabled
+      }
+
+      if (explicit && effectiveType === 'tiles3d' && form.tilesetUrl.trim()) {
+        const tilesetUrl = form.tilesetUrl.trim()
+        if (!/^https?:\/\//i.test(tilesetUrl)) throw new Error('tileset.json 地址必须是完整的 http(s) 地址')
+        descriptor.tiles3d = {
+          ...(base.tiles3d ?? {}),
+          tilesetUrl,
+        }
+      }
+
+      const userChoseLayers =
+        (effectiveType === 'wms' && splitList(form.wmsLayers).length > 0) ||
+        (effectiveType === 'wmts' && form.wmtsLayer.trim() !== '')
+      if (probed?.options && probed.options.layers.length > 1 && !userChoseLayers) {
+        setLayerPick({ descriptor, kind: probed.options.kind, layers: probed.options.layers })
+        setPickedLayers([probed.options.layers[0]!])
         return
       }
       appendDescriptors([descriptor])
       setDialog('none')
       setAddValue('')
-      if (probe.warnings.length > 0) setError(probe.warnings.join('；'))
+      if ((probed?.warnings.length ?? 0) > 0) setNotice(probed!.warnings.join('；'))
     } catch (cause) {
       setDialogError(errorText(cause))
     } finally {
@@ -1414,7 +2287,70 @@ export function MapPanel(props: MapPanelProps) {
     try {
       const parsed = JSON.parse(addValue) as GeoLayerDescriptor
       if (!parsed.id || !parsed.sourceType || !parsed.ref) throw new Error('descriptor 需要 id / sourceType / ref')
-      appendDescriptors([parsed])
+      if (!(SOURCE_TYPES as readonly string[]).includes(parsed.sourceType)) {
+        throw new Error(`不支持的 sourceType：${parsed.sourceType}；可用值：${SOURCE_TYPES.join(' / ')}`)
+      }
+      const ref = parsed.ref as GeoRef
+      const refOk =
+        ref.kind === 'url'
+          ? /^https?:\/\//i.test(ref.url ?? '')
+          : ref.kind === 'hostAsset'
+            ? /^https?:\/\//i.test(ref.url ?? '') || /^\/dsh-geo\//.test(ref.url ?? '')
+            : ref.kind === 'workspacePath'
+              ? Boolean(ref.path?.trim())
+              : ref.kind === 'attachment'
+                ? Boolean(ref.attachmentId?.trim())
+                : ref.kind === 'dataUri'
+                  ? Boolean(ref.dataUri?.startsWith('data:'))
+                  : false
+      if (!refOk) {
+        throw new Error('ref 无效：url 需 http(s)；hostAsset 需 http(s) 或 /dsh-geo/ 内部路径；其他 kind 需对应有效内容')
+      }
+      if (parsed.sourceType === 'wms') {
+        const layers = parsed.wms?.layers
+        if (!Array.isArray(layers) || layers.length === 0 || layers.some(name => typeof name !== 'string' || !name.trim())) {
+          throw new Error('WMS descriptor 需要包含有效图层名称的 wms.layers 数组')
+        }
+        if (parsed.wms?.styles && (!Array.isArray(parsed.wms.styles) || parsed.wms.styles.length !== layers.length)) {
+          throw new Error('WMS styles 数量必须与 layers 一致，默认样式可用空字符串占位')
+        }
+      }
+      if (parsed.sourceType === 'wmts' && !parsed.wmts?.layer?.trim()) {
+        throw new Error('WMTS descriptor 需要 wmts.layer')
+      }
+      if (parsed.xyz) {
+        const { minZoom, maxZoom, tileSize } = parsed.xyz
+        for (const [label, value] of [['minZoom', minZoom], ['maxZoom', maxZoom]] as const) {
+          if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 30)) {
+            throw new Error(`XYZ 的 ${label} 必须是 0..30 的整数`)
+          }
+        }
+        if (minZoom !== undefined && maxZoom !== undefined && minZoom > maxZoom) {
+          throw new Error('XYZ 的 minZoom 不能大于 maxZoom')
+        }
+        if (tileSize !== undefined && (!Number.isInteger(tileSize) || tileSize <= 0 || tileSize > 4096)) {
+          throw new Error('XYZ 的 tileSize 必须是 1..4096 的整数')
+        }
+      }
+      if (parsed.csv) {
+        if (!['coordinates', 'wkt'].includes(parsed.csv.geometryKind)) {
+          throw new Error('csv.geometryKind 必须是 coordinates 或 wkt')
+        }
+        if (parsed.csv.delimiter !== undefined && parsed.csv.delimiter.length !== 1) {
+          throw new Error('csv.delimiter 必须是单个字符')
+        }
+      }
+      if (parsed.arcgis?.layerId !== undefined && (!Number.isInteger(parsed.arcgis.layerId) || parsed.arcgis.layerId < 0)) {
+        throw new Error('arcgis.layerId 必须是非负整数')
+      }
+      if (parsed.arcgis?.sublayers?.some(id => !Number.isInteger(id) || id < 0)) {
+        throw new Error('arcgis.sublayers 必须是非负整数数组')
+      }
+      if (parsed.tiles3d?.tilesetUrl && !/^https?:\/\//i.test(parsed.tiles3d.tilesetUrl)) {
+        throw new Error('tiles3d.tilesetUrl 必须是完整的 http(s) 地址')
+      }
+      parsed.version = parsed.version ?? 1
+      appendDescriptors([withSource(parsed)])
       setDialog('none')
       setAddValue('')
     } catch (cause) {
@@ -1472,7 +2408,7 @@ export function MapPanel(props: MapPanelProps) {
       }
       appendDescriptors([descriptor])
       // 加载成功后不关闭弹框——用户可能还想继续浏览工作区加载更多数据
-      if ((probe.warnings?.length ?? 0) > 0) setError(probe.warnings!.join('；'))
+      if ((probe.warnings?.length ?? 0) > 0) setNotice(probe.warnings!.join('；'))
     } catch (cause) {
       setDialogError(errorText(cause))
     } finally {
@@ -1562,6 +2498,23 @@ export function MapPanel(props: MapPanelProps) {
       createElement('div', { className: 'dsh-geo-dialog' }, ...children),
     )
 
+  function updateRasterOptions(
+    id: string,
+    patch: Partial<Pick<GeoLayerDescriptor, 'rasterRole' | 'terrainEnabled' | 'verticalUnit'>>,
+  ) {
+    setDescriptors(previous =>
+      previous.map(descriptor => {
+        if (descriptor.id === id) {
+          const next = { ...descriptor, ...patch }
+          if (next.rasterRole !== 'elevation') next.terrainEnabled = false
+          return next
+        }
+        // 第一版只允许一个活动地形源，新启用的地形替换旧地形。
+        return patch.terrainEnabled ? { ...descriptor, terrainEnabled: false } : descriptor
+      }),
+    )
+  }
+
   const renderStyleEditor = (item: GeoLayerDescriptor) => {
     const renderer = item.renderer
     const simpleColor = !renderer || renderer.type === 'simple'
@@ -1636,6 +2589,55 @@ export function MapPanel(props: MapPanelProps) {
           updateLayerStyle(item.id, { opacity: Number(event.target.value) / 100 }),
       }),
       createElement('span', { className: 'dsh-geo-style-value' }, `${opacity}%`),
+      ...(item.sourceType === 'geotiff' || item.sourceType === 'imageserver'
+        ? [
+            createElement('span', { className: 'dsh-geo-style-label', key: 'raster-role-label' }, '数据用途'),
+            createElement(
+              'select',
+              {
+                key: 'raster-role',
+                className: 'dsh-geo-input',
+                value: item.rasterRole ?? 'imagery',
+                onChange: (event: { target: { value: string } }) =>
+                  updateRasterOptions(item.id, { rasterRole: event.target.value as 'imagery' | 'elevation' }),
+              },
+              createElement('option', { value: 'imagery' }, '普通影像'),
+              createElement('option', { value: 'elevation' }, '高程数据（DEM）'),
+            ),
+            createElement('span', { className: 'dsh-geo-style-label', key: 'terrain-label' }, '三维地形'),
+            createElement(
+              'label',
+              { key: 'terrain', className: 'dsh-geo-style-value', title: '启用后让 SceneView 地面真正起伏' },
+              createElement('input', {
+                type: 'checkbox',
+                checked: item.terrainEnabled === true,
+                disabled: item.rasterRole !== 'elevation' || viewMode === '2d',
+                onChange: (event: { target: { checked: boolean } }) =>
+                  updateRasterOptions(item.id, { terrainEnabled: event.target.checked }),
+              }),
+              viewMode === '2d' ? ' 需切换三维' : ' 作为地形高程',
+            ),
+            // 本地 GeoTIFF 可换算英尺→米；ImageServer 的垂直单位由服务定义，不能在此改写。
+            ...(item.sourceType === 'geotiff'
+              ? [
+                  createElement('span', { className: 'dsh-geo-style-label', key: 'unit-label' }, '高度单位'),
+                  createElement(
+                    'select',
+                    {
+                      key: 'unit',
+                      className: 'dsh-geo-input',
+                      value: item.verticalUnit ?? 'meter',
+                      disabled: item.rasterRole !== 'elevation',
+                      onChange: (event: { target: { value: string } }) =>
+                        updateRasterOptions(item.id, { verticalUnit: event.target.value as 'meter' | 'foot' }),
+                    },
+                    createElement('option', { value: 'meter' }, '米'),
+                    createElement('option', { value: 'foot' }, '英尺'),
+                  ),
+                ]
+              : [createElement('span', { className: 'dsh-geo-style-value', key: 'unit-note' }, '高程单位由服务自带')]),
+          ]
+        : []),
     )
   }
 
@@ -1964,6 +2966,17 @@ export function MapPanel(props: MapPanelProps) {
         ),
         createElement('span', { className: 'dsh-geo-layer-count' }, `${descriptors.length} 个图层`),
       ),
+      activeTerrain
+        ? createElement(
+            'div',
+            { className: 'dsh-geo-layer-hint', title: '该数据源当前作为 SceneView.ground 的高程地形' },
+            `当前地形：${activeTerrain.title ?? sourceNameOf(activeTerrain)}${
+              activeTerrain.sourceType === 'geotiff'
+                ? `（${activeTerrain.verticalUnit === 'foot' ? '英尺→米' : '米'}）`
+                : ''
+            }`,
+          )
+        : null,
       createElement(
         'div',
         { className: 'dsh-geo-layer-scroll' },
@@ -2148,6 +3161,8 @@ export function MapPanel(props: MapPanelProps) {
         saving: savingKey,
         error: dialogError,
         basemaps: config?.basemaps ?? [],
+        tiandituDisabled: tdAvail.disabled,
+        tiandituDisabledReason: tdAvail.reason,
         onSave: input => void saveBasemapConfig(input),
         onClose: closeDialog,
       })
@@ -2157,7 +3172,7 @@ export function MapPanel(props: MapPanelProps) {
       const segments = workspace?.path ? workspace.path.split('/') : []
       const list = workspace?.entries ?? []
       return mask(
-        dialogHead('从工作区选择'),
+        dialogHead('从工作区添加'),
         createElement(
           'p',
           { className: 'dsh-geo-hint', title: workspace?.root },
@@ -2216,7 +3231,7 @@ export function MapPanel(props: MapPanelProps) {
 
     if (dialog === 'file') {
       return mask(
-        dialogHead('添加数据文件'),
+        dialogHead('从文件添加'),
         createElement(
           'div',
           {
@@ -2238,7 +3253,7 @@ export function MapPanel(props: MapPanelProps) {
           createElement(
             'span',
             { className: 'dsh-geo-hint' },
-            '支持 GeoJSON / Shapefile(zip) / CSV / GeoTIFF / FileGDB(zip)，可多选',
+            '支持 FileGDB(zip) / Shapefile(zip) / GeoTIFF / GeoJSON / CSV，可多选',
           ),
         ),
         busy ? createElement('p', { className: 'dsh-geo-hint' }, '正在解析文件…') : null,
@@ -2247,16 +3262,96 @@ export function MapPanel(props: MapPanelProps) {
     }
 
     if (dialog === 'url') {
+      const urlField = (label: string, node: ReactNode) =>
+        createElement(
+          'label',
+          { className: 'dsh-geo-bm-field' },
+          createElement('span', { className: 'dsh-geo-bm-field-label' }, label),
+          node,
+        )
+      const urlText = (key: keyof UrlFormState, placeholder: string, password = false) =>
+        createElement('input', {
+          className: 'dsh-geo-input',
+          type: password ? 'password' : 'text',
+          placeholder,
+          value: urlForm[key] as string,
+          onChange: (event: { target: { value: string } }) =>
+            updateUrlForm({ [key]: event.target.value } as Partial<UrlFormState>),
+        })
+      const urlSelect = (
+        key: keyof UrlFormState,
+        options: Array<{ value: string; label: string }>,
+      ) =>
+        createElement(
+          'select',
+          {
+            className: 'dsh-geo-input dsh-geo-select',
+            value: urlForm[key] as string,
+            onChange: (event: { target: { value: string } }) =>
+              updateUrlForm({ [key]: event.target.value } as Partial<UrlFormState>),
+          },
+          ...options.map(option =>
+            createElement('option', { value: option.value, key: option.value }, option.label),
+          ),
+        )
+      const urlToggle = (key: keyof UrlFormState, label: string) =>
+        createElement(
+          'label',
+          {
+            className: 'dsh-geo-row is-start',
+            style: { gap: 6, alignItems: 'center', fontSize: 12, cursor: 'pointer' },
+          },
+          createElement('input', {
+            type: 'checkbox',
+            checked: Boolean(urlForm[key]),
+            onChange: (event: { target: { checked: boolean } }) =>
+              updateUrlForm({ [key]: event.target.checked } as Partial<UrlFormState>),
+          }),
+          createElement('span', null, label),
+        )
+      const grid = (...children: ReactNode[]) =>
+        createElement('div', { className: 'dsh-geo-bm-grid' }, ...children)
+
+      const type = urlType
+      const arcgisService =
+        type === 'mapserver'
+          ? 'MapServer'
+          : type === 'featureserver'
+            ? 'FeatureServer'
+            : type === 'imageserver'
+              ? 'ImageServer'
+              : type === 'sceneserver'
+                ? 'SceneServer'
+                : ''
+      const placeholder =
+        type === 'auto'
+          ? 'https://example.com/...'
+          : arcgisService
+            ? `https://server/arcgis/rest/services/x/${arcgisService}`
+            : type === 'tiles3d'
+              ? 'https://server/tileset.json'
+              : type === 'wms'
+                ? 'https://server/geoserver/wms'
+                : type === 'wmts'
+                  ? 'https://server/geoserver/gwc/service/wmts'
+                  : type === 'xyz'
+                    ? 'https://server/tiles/{z}/{x}/{y}.png'
+                    : type === 'csv'
+                      ? 'https://example.com/points.csv'
+                      : 'https://example.com/points.geojson'
+
+      const isArcgis = arcgisService !== ''
+
       return mask(
-        dialogHead('从 URL 加载'),
+        dialogHead('从 URL 添加'),
         createElement(
           'p',
           { className: 'dsh-geo-hint' },
-          '支持 WMS / WMTS / XYZ / ArcGIS REST / 3D Tiles 等在线服务地址。',
+          '先选择数据类型，再按需填写该类型的参数；选择“自动识别”时使用探测结果。',
         ),
         createElement('input', {
           className: 'dsh-geo-input',
-          placeholder: 'https://example.com/...',
+          placeholder,
           value: addValue,
           autoFocus: true,
           onChange: (event: { target: { value: string } }) => setAddValue(event.target.value),
@@ -2264,38 +3359,323 @@ export function MapPanel(props: MapPanelProps) {
             if (event.key === 'Enter') void addUrl()
           },
         }),
+        grid(
+          urlField(
+            '数据类型',
+            createElement(
+              'select',
+              {
+                className: 'dsh-geo-input dsh-geo-select',
+                value: urlType,
+                onChange: (event: { target: { value: SourceType | 'auto' } }) => {
+                  setUrlType(event.target.value)
+                  setUrlForm(DEFAULT_URL_FORM)
+                },
+              },
+              ...URL_TYPE_OPTIONS.map(option =>
+                createElement('option', { value: option.value, key: option.value }, option.label),
+              ),
+            ),
+          ),
+          urlField('CRS（可选，如 EPSG:3857）', urlText('crs', '留空按探测结果')),
+        ),
+        grid(urlField('请求头（可选，每行 Key: Value 或 JSON）', urlText('headers', 'Authorization: Bearer …'))),
+        type === 'xyz'
+          ? grid(
+              urlField(
+                '瓦片方案',
+                urlSelect('xyzScheme', [
+                  { value: 'xyz', label: 'XYZ（左上原点）' },
+                  { value: 'tms', label: 'TMS（左下原点）' },
+                ]),
+              ),
+              urlField('瓦片大小', urlText('tileSize', '默认 256')),
+              urlField('最小层级', urlText('minZoom', '如 0')),
+              urlField('最大层级', urlText('maxZoom', '如 18')),
+              urlField('子域名', urlText('subDomains', 'a,b,c（可选）')),
+            )
+          : null,
+        type === 'wms'
+          ? createElement(
+              'div',
+              null,
+              grid(
+                urlField('图层（逗号分隔）', urlText('wmsLayers', '如 0,1 或 ns:layer')),
+                urlField(
+                  '版本',
+                  urlSelect('wmsVersion', [
+                    { value: '1.3.0', label: '1.3.0' },
+                    { value: '1.1.1', label: '1.1.1' },
+                  ]),
+                ),
+                urlField('样式（可选，数量与图层一致）', urlText('wmsStyles', '如 default,line；默认样式可留空占位')),
+                urlField('图片格式', urlText('wmsFormat', 'image/png')),
+              ),
+              urlToggle('wmsTransparent', '透明背景'),
+            )
+          : null,
+        type === 'wmts'
+          ? grid(
+              urlField('Layer', urlText('wmtsLayer', '如 img_w')),
+              urlField('Style', urlText('wmtsStyle', '默认 default')),
+              urlField('TileMatrixSet', urlText('wmtsMatrixSet', '如 GoogleMapsCompatible')),
+              urlField('Format', urlText('wmtsFormat', '如 image/png')),
+              urlField(
+                '请求方式',
+                urlSelect('wmtsServiceMode', [
+                  { value: 'KVP', label: 'KVP' },
+                  { value: 'RESTful', label: 'RESTful' },
+                ]),
+              ),
+            )
+          : null,
+        type === 'csv'
+          ? createElement(
+              'div',
+              null,
+              grid(
+                urlField(
+                  '几何字段方式',
+                  urlSelect('csvGeometryKind', [
+                    { value: 'coordinates', label: '经度 + 纬度字段' },
+                    { value: 'wkt', label: 'WKT 几何字段' },
+                  ]),
+                ),
+                urlForm.csvGeometryKind === 'coordinates'
+                  ? urlField('经度字段', urlText('csvLongitudeField', '如 lon / x；无表头用 col0'))
+                  : urlField('WKT 字段', urlText('csvWktField', '如 wkt / geometry；无表头用 col0')),
+                urlForm.csvGeometryKind === 'coordinates'
+                  ? urlField('纬度字段', urlText('csvLatitudeField', '如 lat / y；无表头用 col1'))
+                  : null,
+                urlField('分隔符（可选）', urlText('csvDelimiter', '默认自动识别；制表符填 \\t')),
+                urlField('编码（可选）', urlText('csvEncoding', '默认 UTF-8，可填 GBK')),
+              ),
+              urlToggle('csvHasHeader', '第一行是字段名（取消后字段名为 col0、col1…）'),
+            )
+          : null,
+        isArcgis
+          ? grid(
+              type === 'featureserver'
+                ? urlField('Layer ID（默认 0）', urlText('arcgisLayerId', '如 0'))
+                : null,
+              type === 'mapserver'
+                ? urlField('子图层 ID（可选，逗号分隔）', urlText('arcgisSublayers', '如 0,2；留空显示全部'))
+                : null,
+              urlField('Token（可选）', urlText('arcgisToken', '服务需要的 token', true)),
+              urlField('附加 URL 查询参数（JSON，可选）', urlText('arcgisQuery', '{"key":"value"}')),
+            )
+          : null,
+        type === 'imageserver'
+          ? createElement(
+              'div',
+              null,
+              grid(
+                urlField(
+                  '用途',
+                  urlSelect('rasterRole', [
+                    { value: 'imagery', label: '普通影像' },
+                    { value: 'elevation', label: '高程数据' },
+                  ]),
+                ),
+              ),
+              urlToggle('terrainEnabled', '作为三维地形加载（需用途=高程数据；单位由服务自带）'),
+            )
+          : null,
+        type === 'tiles3d'
+          ? grid(urlField('tileset.json 地址（可选）', urlText('tilesetUrl', '留空使用当前 URL')))
+          : null,
+        type === 'auto'
+          ? createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '自动识别会联网探测服务类型；若结果不符合预期，请在上方选择具体类型后重试。',
+            )
+          : null,
         dialogErrorNode,
         submitRow('加载', () => void addUrl(), busy || addValue.trim() === ''),
       )
     }
 
-    return mask(
-      dialogHead('粘贴 JSON'),
+    const jsonTabButton = (value: 'edit' | 'help', label: string) =>
       createElement(
-        'p',
-        { className: 'dsh-geo-hint' },
-        '用途：直接加载一段图层描述。可粘贴对话中 geo_probe 返回的 GeoLayerDescriptor，或按示例手写；id、sourceType、ref 为必填。',
+        'button',
+        {
+          type: 'button',
+          className: `dsh-geo-tab${jsonTab === value ? ' is-active' : ''}`,
+          onClick: () => setJsonTab(value),
+        },
+        label,
+      )
+
+    const jsonExamples = [
+      '// ════════ 在线服务：ref.kind = "url" ════════',
+      '',
+      '// GeoJSON',
+      '{',
+      '  "id": "demo-geojson",',
+      '  "sourceType": "geojson",',
+      '  "title": "示例点位",',
+      '  "ref": { "kind": "url", "url": "https://example.com/points.geojson" }',
+      '}',
+      '',
+      '// CSV（经纬度字段映射）',
+      '{',
+      '  "id": "demo-csv",',
+      '  "sourceType": "csv",',
+      '  "ref": { "kind": "url", "url": "https://example.com/points.csv" },',
+      '  "csv": { "geometryKind": "coordinates", "longitudeField": "lon", "latitudeField": "lat", "delimiter": ",", "hasHeader": true }',
+      '}',
+      '',
+      '// WMS（layers 必须是数组）',
+      '{',
+      '  "id": "demo-wms",',
+      '  "sourceType": "wms",',
+      '  "crs": "EPSG:4326",',
+      '  "ref": { "kind": "url", "url": "https://example.com/geoserver/wms" },',
+      '  "wms": { "layers": ["topp:states"], "styles": ["default"], "version": "1.3.0", "format": "image/png", "transparent": true }',
+      '}',
+      '',
+      '// WMTS',
+      '{',
+      '  "id": "demo-wmts",',
+      '  "sourceType": "wmts",',
+      '  "ref": { "kind": "url", "url": "https://example.com/wmts" },',
+      '  "wmts": { "layer": "img_w", "style": "default", "tileMatrixSet": "GoogleMapsCompatible", "format": "image/png", "serviceMode": "KVP" }',
+      '}',
+      '',
+      '// 切片图层（XYZ / TMS）',
+      '{',
+      '  "id": "demo-xyz",',
+      '  "sourceType": "xyz",',
+      '  "ref": { "kind": "url", "url": "https://example.com/tiles/{z}/{x}/{y}.png" },',
+      '  "xyz": { "tileScheme": "xyz", "tileSize": 256, "minZoom": 0, "maxZoom": 18 }',
+      '}',
+      '',
+      '// ArcGIS MapServer：sublayers 选择子图层，query 是附加 URL 查询参数',
+      '{',
+      '  "id": "demo-mapserver",',
+      '  "sourceType": "mapserver",',
+      '  "ref": { "kind": "url", "url": "https://server/arcgis/rest/services/x/MapServer" },',
+      '  "arcgis": { "sublayers": [0, 2], "token": "<可选 token>", "query": { "key": "value" } }',
+      '}',
+      '',
+      '// ArcGIS FeatureServer：layerId 选择单个要素图层',
+      '{ "id": "demo-feature", "sourceType": "featureserver", "ref": { "kind": "url", "url": "https://server/arcgis/rest/services/x/FeatureServer" }, "arcgis": { "layerId": 0 } }',
+      '',
+      '// 3D Tiles',
+      '{',
+      '  "id": "demo-tiles3d",',
+      '  "sourceType": "tiles3d",',
+      '  "ref": { "kind": "url", "url": "https://example.com/tileset.json" }',
+      '}',
+      '',
+      '// ════════ 本地文件：ref.kind = "workspacePath" ════════',
+      '',
+      '// Shapefile(zip)，相对路径按当前会话工作区解析',
+      '{',
+      '  "id": "demo-shp",',
+      '  "sourceType": "shapefile",',
+      '  "ref": { "kind": "workspacePath", "path": "data/points.zip" }',
+      '}',
+      '',
+      '// FileGDB(zip)：layerName 指定库内图层',
+      '{',
+      '  "id": "demo-gdb",',
+      '  "sourceType": "filegdb",',
+      '  "ref": { "kind": "workspacePath", "path": "data/survey.gdb" },',
+      '  "filegdb": { "layerName": "parcel" }',
+      '}',
+      '',
+      '// GeoTIFF：高程数据可开启三维地形',
+      '{',
+      '  "id": "demo-dem",',
+      '  "sourceType": "geotiff",',
+      '  "ref": { "kind": "workspacePath", "path": "data/dem.tif" },',
+      '  "rasterRole": "elevation",',
+      '  "terrainEnabled": true',
+      '}',
+      '',
+      '// ════════ 以下三种 ref 由系统生成，不要手写 ════════',
+      '',
+      '// attachment：对话附件的内部 id，geo_probe 返回中常见',
+      '{ "id": "att-1", "sourceType": "geojson", "ref": { "kind": "attachment", "attachmentId": "<附件id>", "name": "points.geojson" } }',
+      '',
+      '// dataUri：把小文件内容 base64 后直接写进 JSON（内联数据）',
+      '{ "id": "inline-1", "sourceType": "geojson", "ref": { "kind": "dataUri", "dataUri": "data:application/json;base64,eyJ0eXBlIjoiRmVhdHVyZUNvbGxlY3Rpb24ifQ==", "name": "inline.geojson" } }',
+      '',
+      '// hostAsset：宿主转换后的内部地址，由工具自动生成',
+      '{ "id": "asset-1", "sourceType": "geojson", "ref": { "kind": "hostAsset", "url": "/dsh-geo/files/<任务id>/points.geojson" } }',
+    ].join('\n')
+
+    return mask(
+      dialogHead('从 JSON 添加'),
+      createElement(
+        'div',
+        { className: 'dsh-geo-tabs' },
+        jsonTabButton('edit', '编辑'),
+        jsonTabButton('help', '说明'),
       ),
-      createElement('textarea', {
-        className: 'dsh-geo-textarea',
-        placeholder: [
-          '{',
-          '  "id": "demo-geojson",',
-          '  "sourceType": "geojson",',
-          '  "title": "示例图层",',
-          '  "ref": { "kind": "url", "url": "https://example.com/points.geojson" }',
-          '}',
-        ].join('\n'),
-        value: addValue,
-        autoFocus: true,
-        onChange: (event: { target: { value: string } }) => setAddValue(event.target.value),
-      }),
-      dialogErrorNode,
-      submitRow('加载', () => void addJson(), busy || addValue.trim() === ''),
+      jsonTab === 'edit'
+        ? createElement(
+            'div',
+            { className: 'dsh-geo-tab-body' },
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '粘贴一个 GeoLayerDescriptor（geo_probe 的返回值可直接使用），id、sourceType、ref 为必填。',
+            ),
+            createElement('textarea', {
+              className: 'dsh-geo-textarea',
+              placeholder: [
+                '{',
+                '  "id": "demo-geojson",',
+                '  "sourceType": "geojson",',
+                '  "title": "示例图层",',
+                '  "ref": { "kind": "url", "url": "https://example.com/points.geojson" }',
+                '}',
+              ].join('\n'),
+              value: addValue,
+              autoFocus: true,
+              onChange: (event: { target: { value: string } }) => setAddValue(event.target.value),
+            }),
+            dialogErrorNode,
+            submitRow('加载', () => void addJson(), busy || addValue.trim() === ''),
+          )
+        : createElement(
+            'div',
+            { className: 'dsh-geo-tab-body' },
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '用途：把一段 GeoLayerDescriptor 直接加成图层，最常用的是粘贴 geo_probe 工具的返回结果。id、sourceType、ref 为必填。',
+            ),
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '在线服务用 ref.kind = "url"：geojson / csv / xyz / wms / wmts / tiles3d / mapserver / featureserver / imageserver / sceneserver。',
+            ),
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '本地文件用 ref.kind = "workspacePath"（当前会话工作区内的路径，可写相对路径）：shapefile(zip) / filegdb(zip) / geotiff / geojson / csv。其中 shapefile、filegdb、geotiff 只支持本地文件，不能用 url。',
+            ),
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '日常只需要 url 和 workspacePath 两种 ref。另外三种由系统生成、不要手写：attachment 是对话附件的内部 id；dataUri 是把小文件内容 base64 后直接写进 JSON（内联数据，上传小文件时内部使用）；hostAsset 是宿主转换后的内部地址。它们会出现在 geo_probe 的返回里，原样粘贴即可。',
+            ),
+            createElement('pre', { className: 'dsh-geo-code' }, jsonExamples),
+            createElement(
+              'p',
+              { className: 'dsh-geo-hint' },
+              '类型参数：WMS 必须提供 wms.layers；styles 若填写，数量须与 layers 一致。WMTS 必须提供 wmts.layer。FeatureServer 用 arcgis.layerId，MapServer 用 arcgis.sublayers；arcgis.token 或 ref.headers 可传鉴权，arcgis.query 只表示附加 URL 查询参数。XYZ 层级须为 0..30 整数且 minZoom ≤ maxZoom。',
+            ),
+          ),
     )
   }
 
   const hasKey = Boolean(config?.tianditu.hasKey || config?.tianditu.key)
+  const activeTerrain = descriptors.find(item => item.terrainEnabled && item.rasterRole === 'elevation')
 
   return createElement(
     'div',
@@ -2304,33 +3684,32 @@ export function MapPanel(props: MapPanelProps) {
       'div',
       { className: 'dsh-geo-toolbar' },
       toolButton({
-        title: '添加数据文件（GeoJSON / Shapefile / CSV / GeoTIFF / FileGDB）',
-        label: '添加文件',
+        title: '从文件添加图层（FileGDB(zip) / Shapefile(zip) / GeoTIFF / GeoJSON / CSV）',
+        label: '从文件添加',
         paths: ICON_FILE,
         onClick: () => openDialog('file'),
       }),
       toolButton({
-        title: '从工作区选择空间数据文件',
-        label: '工作区',
-        paths: ICON_FOLDER,
-        onClick: () => openDialog('workspace'),
-      }),
-      toolButton({
-        title: '从 URL 加载在线服务',
-        label: '添加 URL',
+        title: '从URL添加图层（GeoScene Server / 3D Tiles / OGC WMS / OGC WMTS / XYZ·TMS / GeoJSON / CSV）',
+        label: '从URL添加',
         paths: ICON_URL,
         onClick: () => openDialog('url'),
       }),
       toolButton({
-        title: '粘贴 GeoLayerDescriptor JSON',
-        label: '粘贴 JSON',
+        title: '从工作区添加图层',
+        label: '从工作区添加',
+        paths: ICON_FOLDER,
+        onClick: () => openDialog('workspace'),
+      }),
+      toolButton({
+        title: '从JSON添加图层（GeoLayerDescriptor）',
+        label: '从JSON添加',
         paths: ICON_JSON,
         onClick: () => openDialog('json'),
       }),
-      createElement('div', { className: 'dsh-geo-divider' }),
       toolButton({
         title: '底图配置：天地图 tk 与自定义底图',
-        label: '底图',
+        label: '底图配置',
         paths: ICON_BASEMAP,
         accent: !hasKey,
         onClick: () => openDialog('basemap'),
@@ -2349,6 +3728,22 @@ export function MapPanel(props: MapPanelProps) {
           }, '×'),
         )
       : null,
+    notice
+      ? createElement(
+          'div',
+          {
+            className: 'dsh-geo-error',
+            style: { background: 'rgba(240, 195, 109, 0.16)', borderColor: 'rgba(240, 195, 109, 0.55)', color: 'inherit' },
+          },
+          createElement('span', null, notice),
+          createElement('button', {
+            type: 'button',
+            className: 'dsh-geo-error-close',
+            title: '关闭此提示',
+            onClick: () => setNotice(null),
+          }, '×'),
+        )
+      : null,
     createElement(
       'div',
       { className: 'dsh-geo-map-wrap' },
@@ -2359,7 +3754,7 @@ export function MapPanel(props: MapPanelProps) {
       type: 'file',
       multiple: true,
       style: { display: 'none' },
-      accept: '.geojson,.zip,.csv,.tif,.tiff,.cog',
+      accept: '.zip,.tif,.tiff,.cog,.geojson,.csv',
       onChange: (event: { target: HTMLInputElement }) => void handleFiles(event.target.files),
     }),
     renderDialog(),

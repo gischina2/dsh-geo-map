@@ -17,6 +17,12 @@ const LAYER_MAP = {
   ter: { base: 'ter', annotation: 'cta' },
 } as const
 
+const BASE_LABEL: Record<string, string> = {
+  vec: '天地图矢量',
+  img: '天地图影像',
+  ter: '天地图地形',
+}
+
 function wmtsTemplate(protocol: string, layer: string, key: string): string {
   const params = new URLSearchParams({
     SERVICE: 'WMTS',
@@ -74,7 +80,7 @@ export function createTiandituLayers(
 
   const base = new arcgis.WebTileLayer({
     id: `tianditu-${preset.base}`,
-    title: `天地图 ${preset.base}`,
+    title: BASE_LABEL[preset.base] ?? `天地图 ${preset.base}`,
     urlTemplate: template(preset.base),
     subDomains,
     copyright: '© 天地图',
@@ -116,6 +122,124 @@ function requireHttpUrl(url: string): string {
   return trimmed
 }
 
+const WEB_MERCATOR_WKIDS = new Set([3857, 102100, 102113, 900913])
+
+function webMercatorName(value?: string): boolean {
+  if (!value) return false
+  return /(GoogleMapsCompatible|WebMercator|Web_Mercator|3857|102100|102113|900913)/i.test(value)
+}
+
+/** 缓存瓦片无法由 ArcGIS 动态重投影，加载前必须验证其 tileInfo。 */
+export function assertWebMercatorTileInfo(meta: any, label: string): void {
+  const tileInfo = meta?.tileInfo
+  const spatialReference = tileInfo?.spatialReference ?? meta?.spatialReference
+  const wkid = Number(spatialReference?.latestWkid ?? spatialReference?.wkid ?? 0)
+  if (!tileInfo || !WEB_MERCATOR_WKIDS.has(wkid)) {
+    throw new Error(`${label} 使用 EPSG:${wkid || '未知'}，当前地图仅支持 Web Mercator（EPSG:3857）缓存瓦片`)
+  }
+}
+
+function xmlElements(root: Document | Element, localName: string): Element[] {
+  return Array.from(root.getElementsByTagNameNS('*', localName))
+}
+
+function xmlText(root: Document | Element, localName: string): string {
+  return xmlElements(root, localName)[0]?.textContent?.trim() ?? ''
+}
+
+/** 校验 WMTS 当前 Layer 是否实际关联 Web Mercator TileMatrixSet。 */
+export async function assertWmtsWebMercator(
+  rawUrl: string,
+  layerName?: string,
+  requestedMatrixSet?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  // 完整模板没有可靠的服务元数据入口；按界面声明的 Web Mercator 模板处理。
+  if (/\{(level|col|row|z|x|y|TileMatrix)\}/i.test(rawUrl)) {
+    if (requestedMatrixSet && !webMercatorName(requestedMatrixSet)) {
+      throw new Error(`WMTS TileMatrixSet ${requestedMatrixSet} 不是 Web Mercator，无法加入当前地图`)
+    }
+    return
+  }
+
+  const url = new URL(requireHttpUrl(rawUrl))
+  url.searchParams.set('SERVICE', 'WMTS')
+  url.searchParams.set('REQUEST', 'GetCapabilities')
+  const response = await fetch(url.toString(), { signal, credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`WMTS GetCapabilities 请求失败：HTTP ${response.status}`)
+  const xml = new DOMParser().parseFromString(await response.text(), 'application/xml')
+  if (xml.querySelector('parsererror')) throw new Error('WMTS GetCapabilities 返回的不是有效 XML')
+
+  const layers = xmlElements(xml, 'Layer')
+  const layer = layers.find(item => !layerName || xmlText(item, 'Identifier') === layerName)
+  if (!layer) throw new Error(`WMTS 中不存在图层 ${layerName ?? ''}`)
+
+  const linked = xmlElements(layer, 'TileMatrixSetLink')
+    .map(item => xmlText(item, 'TileMatrixSet'))
+    .filter(Boolean)
+  if (requestedMatrixSet && linked.length > 0 && !linked.includes(requestedMatrixSet)) {
+    throw new Error(`WMTS 图层 ${layerName ?? ''} 未关联 TileMatrixSet ${requestedMatrixSet}`)
+  }
+  const candidates = requestedMatrixSet ? [requestedMatrixSet] : linked
+  if (candidates.length === 0) throw new Error('WMTS 图层没有声明 TileMatrixSet')
+
+  const matrixSets = xmlElements(xml, 'TileMatrixSet')
+  const compatible = candidates.some(id => {
+    const matrix = matrixSets.find(item => xmlText(item, 'Identifier') === id)
+    if (matrix) return webMercatorName(xmlText(matrix, 'SupportedCRS'))
+    // 某些服务的 Capabilities 不完整，仅在标准矩阵名称明确时才放宽。
+    return webMercatorName(id)
+  })
+  if (!compatible) {
+    throw new Error(`WMTS 图层 ${layerName ?? ''} 不提供 Web Mercator（EPSG:3857）TileMatrixSet`)
+  }
+}
+
+/** 仅把“网络不可达/被拦截”视为可降级的错误：内网无 CORS、离线、断网时不阻塞添加。 */
+function isNetworkError(cause: unknown): boolean {
+  if (!(cause instanceof Error)) return false
+  if (cause.name === 'TypeError' || cause.name === 'AbortError' || cause.name === 'NetworkError') return true
+  return /failed to fetch|networkerror|load failed|net::|aborted|network request failed/i.test(cause.message)
+}
+
+/** 保存底图前完成可自动验证的坐标系检查；XYZ/TMS 按界面约定视为 3857。 */
+export async function validateCustomBasemap(basemap: CustomBasemap, signal?: AbortSignal): Promise<void> {
+  const url = requireHttpUrl(basemap.url)
+  if (basemap.type === 'mapserver' || basemap.type === 'imageserver') {
+    const label = basemap.type === 'mapserver' ? 'MapServer' : 'ImageServer'
+    try {
+      const parsed = new URL(url)
+      parsed.searchParams.set('f', 'json')
+      const response = await fetch(parsed.toString(), { signal, credentials: 'same-origin' })
+      if (!response.ok) throw new Error(`${basemap.name}：${label} 元数据请求失败 HTTP ${response.status}`)
+      const meta = await response.json()
+      const cached = basemap.type === 'mapserver' ? meta?.singleFusedMapCache === true : Boolean(meta?.tileInfo)
+      if (!cached) throw new Error(`${basemap.name}：不是缓存 ${label}，不能作为瓦片底图`)
+      assertWebMercatorTileInfo(meta, basemap.name)
+    } catch (cause) {
+      // 内网服务常不带 CORS、或当前断网：元数据探测失败不代表底图不可用。
+      // 用户在内网/离线环境仍需添加自定义底图，故网络级失败放行，仅服务端明确报错才拦截。
+      if (isNetworkError(cause)) {
+        console.warn('[dsh-geo-map] 底图元数据探测跳过（网络不可达）：', basemap.name, cause)
+        return
+      }
+      throw cause
+    }
+    return
+  }
+  if (basemap.type === 'wmts') {
+    try {
+      await assertWmtsWebMercator(url, basemap.layer, basemap.tileMatrixSet, signal)
+    } catch (cause) {
+      if (isNetworkError(cause)) {
+        console.warn('[dsh-geo-map] WMTS 元数据探测跳过（网络不可达）：', basemap.name, cause)
+        return
+      }
+      throw cause
+    }
+  }
+}
+
 /** Build the single tile layer behind a user-configured basemap. */
 export function createCustomBasemapLayer(arcgis: ArcgisModule, basemap: CustomBasemap): any {
   const url = requireHttpUrl(basemap.url)
@@ -123,7 +247,7 @@ export function createCustomBasemapLayer(arcgis: ArcgisModule, basemap: CustomBa
   const title = basemap.name || basemap.type
   const subDomains = basemap.subdomains?.length ? basemap.subdomains : undefined
 
-  if (basemap.type === 'mapserver') {
+  if (basemap.type === 'mapserver' || basemap.type === 'imageserver') {
     return new arcgis.WebTileLayer({
       id,
       title,
@@ -154,9 +278,13 @@ export function createCustomBasemapLayer(arcgis: ArcgisModule, basemap: CustomBa
     })
   }
 
-  // WMTS: a full template can be used verbatim.
+  // WMTS 完整模板与 XYZ 一样，统一转换为 ArcGIS 占位符。
   if (/\{(level|col|row|z|x|y)\}/i.test(url)) {
-    return new arcgis.WebTileLayer({ id, title, urlTemplate: url, subDomains })
+    const template = url
+      .replace(/\{z\}/gi, '{level}')
+      .replace(/\{x\}/gi, '{col}')
+      .replace(/\{y\}/gi, '{row}')
+    return new arcgis.WebTileLayer({ id, title, urlTemplate: template, subDomains })
   }
   const layer = (basemap.layer ?? '').trim()
   if (!layer) throw new Error('WMTS 底图需要填写 Layer 名称')

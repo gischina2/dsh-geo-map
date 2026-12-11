@@ -11,8 +11,13 @@ export interface Materialized {
   cleanup?: () => Promise<void>
 }
 
-async function download(url: URL, maxBytes: number, nameHint?: string): Promise<Materialized> {
-  const response = await fetch(url, { redirect: 'follow' })
+async function download(
+  url: URL,
+  maxBytes: number,
+  nameHint?: string,
+  headers?: Record<string, string>,
+): Promise<Materialized> {
+  const response = await fetch(url, { redirect: 'follow', headers })
   if (!response.ok) {
     throw geoError('NETWORK_ERROR', `下载失败 ${response.status}: ${url.toString()}`)
   }
@@ -89,7 +94,7 @@ export async function materializeRef(ref: GeoRef, maxBytes: number): Promise<Mat
   }
 
   if (ref.kind === 'url') {
-    return download(assertSafeHttpUrl(ref.url), maxBytes, undefined)
+    return download(assertSafeHttpUrl(ref.url), maxBytes, undefined, ref.headers)
   }
 
   throw geoError('INVALID_REF', '未知的数据引用类型')

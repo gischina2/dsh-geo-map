@@ -27,7 +27,7 @@ export interface OfflineConfig {
   fallbackBasemap: 'none' | 'grid'
 }
 
-export type CustomBasemapType = 'wmts' | 'xyz' | 'tms' | 'mapserver'
+export type CustomBasemapType = 'wmts' | 'xyz' | 'tms' | 'mapserver' | 'imageserver'
 
 /** User-defined basemap service; the two Tianditu entries are not stored here. */
 export interface CustomBasemap {
@@ -38,7 +38,7 @@ export interface CustomBasemap {
    * WMTS: service URL or a full template containing {level}/{row}/{col}.
    * XYZ: tile root, `{level}/{col}/{row}` is appended (or `{z}/{x}/{y}` is translated).
    * TMS: tile root, `{level}/{col}/{row}` is appended with a flipped row.
-   * MapServer: cached MapServer root, `/tile/{level}/{row}/{col}` is appended.
+   * MapServer / ImageServer: cached service root, `/tile/{level}/{row}/{col}` is appended.
    */
   url: string
   /** WMTS layer identifier. */
@@ -119,6 +119,43 @@ export interface GdbLayersResponse {
 }
 
 /**
+ * What the panel should do with a queued item.
+ *   - add: append/register the descriptor (geo_render)
+ *   - update: patch an existing descriptor by id (geo_update)
+ *   - remove: drop an existing descriptor by id (geo_remove)
+ */
+export type PendingAction = 'add' | 'update' | 'remove'
+
+/** One item in the host -> panel render queue. */
+export interface PendingItem {
+  /** Monotonic sequence; also the attempt token echoed by the panel. */
+  seq: number
+  ts: number
+  action: PendingAction
+  /** Present for `add`; undefined for `update` / `remove`. */
+  descriptor?: GeoLayerDescriptor
+  /** Target descriptor id for `update` / `remove`. */
+  id?: string
+  /** Partial descriptor applied by `update`. */
+  patch?: Partial<GeoLayerDescriptor>
+  /** Calling session; the sidebar only consumes items for its own session. */
+  sessionId?: string
+}
+
+export interface PendingListResponse {
+  ok: boolean
+  items: PendingItem[]
+}
+
+/** Queue health reported by the lightweight tab watcher. */
+export interface PendingHeadDetails {
+  /** Items dropped because the queue exceeded its hard cap. */
+  dropped?: number
+  /** Items expired by TTL before being consumed. */
+  expired?: number
+}
+
+/**
  * Browser -> host render receipt for one descriptor queued by geo_render.
  * The host cannot know whether ArcGIS actually drew the layer, so the panel
  * reports the outcome back and geo_render waits for it.
@@ -126,6 +163,18 @@ export interface GdbLayersResponse {
 export interface RenderStatusRequest {
   id: string
   state: 'loaded' | 'failed' | 'skipped'
+  /**
+   * Which receipt this is. A terrain-enabled descriptor produces two receipts
+   * (the operational layer and the ground/terrain layer) with the same id.
+   * Defaults to `layer` for older panels.
+   */
+  role?: 'layer' | 'terrain'
+  /**
+   * Queue attempt (`seq`) this receipt answers. The panel echoes the seq of the
+   * pending item it consumed, so a delayed receipt from an older attempt cannot
+   * resolve a newer geo_render call. Undefined for legacy panels.
+   */
+  attempt?: number
   /** Vector layers only; undefined for tiles/services. */
   featureCount?: number
   /** [minX, minY, maxX, maxY] in the view spatial reference. */
@@ -134,6 +183,21 @@ export interface RenderStatusRequest {
   wkid?: number
   error?: GeoError
   note?: string
+}
+
+/**
+ * Lightweight queue probe used by the always-on tab watcher. It deliberately
+ * returns no descriptors: the panel owns consumption and acknowledgement.
+ */
+export interface PendingHeadResponse {
+  ok: boolean
+  /** Unconsumed items visible to the session. */
+  count: number
+  /** Highest sequence among them; 0 when the queue is empty for the session. */
+  latestSeq: number
+  /** Queue health, so the panel can warn instead of silently losing tasks. */
+  dropped?: number
+  expired?: number
 }
 
 /** GeoJSON written to the host temp dir and served through /dsh-geo/files/. */

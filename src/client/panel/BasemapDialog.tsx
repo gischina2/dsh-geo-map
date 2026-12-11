@@ -1,5 +1,6 @@
 import { createElement, useState, type ReactNode } from 'react'
 import type { CustomBasemap, CustomBasemapType } from '@shared/protocol'
+import { validateCustomBasemap } from '../tianditu'
 
 export interface BasemapDialogProps {
   keyMasked?: string
@@ -7,6 +8,9 @@ export interface BasemapDialogProps {
   basemaps: CustomBasemap[]
   saving?: boolean
   error?: string | null
+  /** 天地图底图当前是否不可用（无网络 / 不可达 / 配置禁用），用于固定项置灰提示。 */
+  tiandituDisabled?: boolean
+  tiandituDisabledReason?: string
   onSave: (input: { key?: string; basemaps: CustomBasemap[] }) => void
   onClose: () => void
 }
@@ -20,15 +24,17 @@ export function BasemapDialog(props: BasemapDialogProps) {
   const [key, setKey] = useState('')
   const [basemaps, setBasemaps] = useState<CustomBasemap[]>(props.basemaps)
   const [name, setName] = useState('')
-  const [type, setType] = useState<CustomBasemapType>('wmts')
+  const [type, setType] = useState<CustomBasemapType>('mapserver')
+  const [scheme, setScheme] = useState<'xyz' | 'tms'>('xyz')
   const [url, setUrl] = useState('')
   const [layer, setLayer] = useState('')
   const [style, setStyle] = useState('')
   const [matrixSet, setMatrixSet] = useState('')
   const [format, setFormat] = useState('')
   const [localError, setLocalError] = useState<string | null>(null)
+  const [validating, setValidating] = useState(false)
 
-  function addBasemap() {
+  async function addBasemap() {
     const trimmedName = name.trim()
     const trimmedUrl = url.trim()
     if (trimmedName === '') return setLocalError('请填写底图名称')
@@ -36,30 +42,39 @@ export function BasemapDialog(props: BasemapDialogProps) {
     if (type === 'wmts' && layer.trim() === '' && !/\{(level|col|row|z|x|y)\}/i.test(trimmedUrl)) {
       return setLocalError('WMTS 底图需要填写 Layer，或直接填写含 {level}/{col}/{row} 的模板地址')
     }
+    const resolvedType: CustomBasemapType = type === 'xyz' && scheme === 'tms' ? 'tms' : type
     const item: CustomBasemap = {
       id: newId(),
       name: trimmedName,
-      type,
+      type: resolvedType,
       url: trimmedUrl,
-      ...(type === 'wmts'
+      ...(resolvedType === 'wmts'
         ? {
             layer: layer.trim() || undefined,
             style: style.trim() || undefined,
             tileMatrixSet: matrixSet.trim() || undefined,
             format: format.trim() || undefined,
           }
-        : type === 'tms' || type === 'xyz'
+        : resolvedType === 'tms' || resolvedType === 'xyz'
           ? { format: format.trim() || 'png' }
           : {}),
     }
-    setBasemaps(previous => [...previous, item])
-    setName('')
-    setUrl('')
-    setLayer('')
-    setStyle('')
-    setMatrixSet('')
-    setFormat('')
+    setValidating(true)
     setLocalError(null)
+    try {
+      await validateCustomBasemap(item)
+      setBasemaps(previous => [...previous, item])
+      setName('')
+      setUrl('')
+      setLayer('')
+      setStyle('')
+      setMatrixSet('')
+      setFormat('')
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setValidating(false)
+    }
   }
 
   const field = (label: string, node: ReactNode) =>
@@ -122,8 +137,15 @@ export function BasemapDialog(props: BasemapDialogProps) {
           { className: 'dsh-geo-bm-list' },
           createElement(
             'div',
-            { className: 'dsh-geo-bm-item is-fixed' },
-            createElement('span', { className: 'dsh-geo-bm-name', title: '天地图 矢量底图' }, '天地图 矢量底图'),
+            {
+              className: `dsh-geo-bm-item is-fixed${props.tiandituDisabled ? ' is-disabled' : ''}`,
+              title: props.tiandituDisabled ? props.tiandituDisabledReason ?? '当前不可用' : undefined,
+            },
+            createElement(
+              'span',
+              { className: 'dsh-geo-bm-name', title: '天地图矢量' },
+              props.tiandituDisabled ? '天地图矢量（不可用）' : '天地图矢量',
+            ),
             createElement(
               'span',
               { className: 'dsh-geo-bm-url', title: 'https://t0.tianditu.gov.cn/vec_w/wmts' },
@@ -133,8 +155,15 @@ export function BasemapDialog(props: BasemapDialogProps) {
           ),
           createElement(
             'div',
-            { className: 'dsh-geo-bm-item is-fixed' },
-            createElement('span', { className: 'dsh-geo-bm-name', title: '天地图 影像底图' }, '天地图 影像底图'),
+            {
+              className: `dsh-geo-bm-item is-fixed${props.tiandituDisabled ? ' is-disabled' : ''}`,
+              title: props.tiandituDisabled ? props.tiandituDisabledReason ?? '当前不可用' : undefined,
+            },
+            createElement(
+              'span',
+              { className: 'dsh-geo-bm-name', title: '天地图影像' },
+              props.tiandituDisabled ? '天地图影像（不可用）' : '天地图影像',
+            ),
             createElement(
               'span',
               { className: 'dsh-geo-bm-url', title: 'https://t0.tianditu.gov.cn/img_w/wmts' },
@@ -180,7 +209,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
       createElement(
         'div',
         { className: 'dsh-geo-bm-section' },
-        createElement('h4', null, '添加自定义底图'),
+        createElement('h4', null, '添加自定义底图（仅支持 Web Mercator / EPSG:3857）'),
         createElement(
           'div',
           { className: 'dsh-geo-bm-grid' },
@@ -194,10 +223,10 @@ export function BasemapDialog(props: BasemapDialogProps) {
                 value: type,
                 onChange: (event: { target: { value: CustomBasemapType } }) => setType(event.target.value),
               },
-              createElement('option', { value: 'wmts' }, 'WMTS'),
-              createElement('option', { value: 'xyz' }, 'XYZ'),
-              createElement('option', { value: 'tms' }, 'TMS'),
-              createElement('option', { value: 'mapserver' }, 'ArcGIS MapServer'),
+              createElement('option', { value: 'mapserver' }, 'GeoScene MapServer'),
+              createElement('option', { value: 'imageserver' }, 'GeoScene ImageServer'),
+              createElement('option', { value: 'wmts' }, 'OGC WMTS'),
+              createElement('option', { value: 'xyz' }, 'XYZ/TMS'),
             ),
           ),
         ),
@@ -207,33 +236,61 @@ export function BasemapDialog(props: BasemapDialogProps) {
             url,
             type === 'mapserver'
               ? 'https://server/arcgis/rest/services/x/MapServer'
-              : type === 'tms'
-                ? 'https://server/tiles（不含 /{level}/...）'
-                : type === 'xyz'
-                  ? 'https://server/tiles 或含 {z}/{x}/{y} 的模板'
-                  : 'https://server/wmts 或含 {level}/{col}/{row} 的模板',
+              : type === 'imageserver'
+                ? 'https://server/arcgis/rest/services/x/ImageServer'
+                : type === 'wmts'
+                  ? 'https://server/wmts 或含 {z}/{x}/{y} 的完整 GetTile 模板'
+                  : scheme === 'tms'
+                    ? 'https://server/tiles（不含 /{level}/...）'
+                    : 'https://server/tiles 或含 {z}/{x}/{y} 的模板',
             setUrl,
           ),
         ),
         type === 'wmts'
           ? createElement(
               'div',
-              { className: 'dsh-geo-bm-grid' },
-              field('Layer', input(layer, '如：img_w', setLayer)),
-              field('Style', input(style, '默认 default', setStyle)),
-              field('TileMatrixSet', input(matrixSet, '默认 GoogleMapsCompatible', setMatrixSet)),
-              field('Format', input(format, '默认 image/png', setFormat)),
+              null,
+              createElement(
+                'p',
+                { className: 'dsh-geo-hint' },
+                '服务地址需配合 Layer 等参数；若直接填完整 GetTile 模板，模板内的图层、样式、矩阵集和格式以 URL 为准。',
+              ),
+              createElement(
+                'div',
+                { className: 'dsh-geo-bm-grid' },
+                field('Layer', input(layer, '如：img_w', setLayer)),
+                field('Style', input(style, '默认 default', setStyle)),
+                field('TileMatrixSet', input(matrixSet, '默认 GoogleMapsCompatible', setMatrixSet)),
+                field('Format', input(format, '默认 image/png', setFormat)),
+              ),
             )
-          : type === 'tms' || type === 'xyz'
-            ? field('瓦片扩展名', input(format, 'png 或 jpg', setFormat))
+          : type === 'xyz'
+            ? createElement(
+                'div',
+                { className: 'dsh-geo-bm-grid' },
+                field(
+                  '瓦片方案',
+                  createElement(
+                    'select',
+                    {
+                      className: 'dsh-geo-input dsh-geo-select',
+                      value: scheme,
+                      onChange: (event: { target: { value: 'xyz' | 'tms' } }) => setScheme(event.target.value),
+                    },
+                    createElement('option', { value: 'xyz' }, 'XYZ（左上原点）'),
+                    createElement('option', { value: 'tms' }, 'TMS（左下原点）'),
+                  ),
+                ),
+                field('瓦片扩展名', input(format, 'png 或 jpg', setFormat)),
+              )
             : null,
         createElement(
           'div',
           { className: 'dsh-geo-row is-start' },
           createElement(
             'button',
-            { className: 'dsh-geo-btn', onClick: addBasemap },
-            '添加到底图列表',
+            { className: 'dsh-geo-btn', disabled: validating, onClick: () => void addBasemap() },
+            validating ? '校验中…' : '添加到底图列表',
           ),
         ),
       ),
