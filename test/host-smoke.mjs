@@ -605,6 +605,73 @@ check(
   bmConfig?.config?.basemaps,
 )
 
+// 8. 默认不内置天地图 tk；代理把“无 tk / tk 无效 / 限流 / 上游异常”区分开
+const { classifyTiandituUpstream } = await import('../lib/host/index.js')
+const defaultTd = await get('/dsh-geo/api/config')
+check(defaultTd.config?.tianditu?.hasKey === false, '默认配置不内置天地图 tk', defaultTd.config?.tianditu)
+check(
+  !('fallbackBasemap' in (defaultTd.config?.offline ?? {})),
+  'offline 不再声明未实现的 fallbackBasemap',
+  defaultTd.config?.offline,
+)
+const noKeyTile = await fetch(`${base}/dsh-geo/tianditu/vec/0/0/0.png`)
+const noKeyBody = await noKeyTile.json().catch(() => ({}))
+check(noKeyTile.status === 404 && noKeyBody.code === 'TIANDITU_NO_KEY', '未配置 tk 时代理返回明确错误码', noKeyBody)
+check(classifyTiandituUpstream(200, 'image/png') === null, '正常图片瓦片不误判')
+check(classifyTiandituUpstream(200, 'application/json') === 'TIANDITU_KEY_INVALID', '200 + JSON 错误体识别为 tk 问题')
+check(classifyTiandituUpstream(200, 'text/xml; charset=utf-8') === 'TIANDITU_KEY_INVALID', '200 + XML 错误体识别为 tk 问题')
+check(classifyTiandituUpstream(401, '') === 'TIANDITU_KEY_INVALID', '401 识别为 tk 问题')
+check(classifyTiandituUpstream(403, '') === 'TIANDITU_KEY_INVALID', '403 识别为 tk 问题')
+check(classifyTiandituUpstream(418, '') === 'TIANDITU_KEY_INVALID', '418 识别为 tk 问题（天地图无效 tk 实测返回 418）')
+check(classifyTiandituUpstream(429, '') === 'TIANDITU_RATE_LIMITED', '429 识别为限流（优先于通用 4xx）')
+check(classifyTiandituUpstream(500, '') === 'TIANDITU_UPSTREAM', '5xx 识别为上游异常（网络/服务问题）')
+
+// 9. /api/probe 工作区包含校验（修复前可读取任意本地路径）
+await fs.writeFile(path.join(root, 'outside.geojson'), pointsText)
+const probeOutside = await post('/dsh-geo/api/probe', {
+  path: path.join(root, 'outside.geojson'),
+  session: 'session-a',
+})
+const probeOutsideBody = await probeOutside.json()
+check(
+  probeOutside.status === 400 && probeOutsideBody.error?.code === 'INVALID_REF',
+  'probe 拒绝工作区外路径',
+  probeOutsideBody.error,
+)
+const probeInside = await post('/dsh-geo/api/probe', {
+  path: 'session-only.geojson',
+  session: 'session-a',
+}).then(r => r.json())
+check(probeInside.ok === true, 'probe 允许会话工作区内相对路径', probeInside.ok)
+
+// 10. limits 配置真正生效：conversionTimeoutMs 软超时
+await post('/dsh-geo/api/config', { limits: { conversionTimeoutMs: 1 } }).then(r => r.json())
+const timeoutDescriptor = {
+  id: 'timeout-check',
+  sourceType: 'geojson',
+  ref: { kind: 'workspacePath', path: path.join(workspaceRoot, 'points.geojson') },
+}
+const timedOut = await post('/dsh-geo/api/prepare', { descriptor: timeoutDescriptor }).then(r => r.json())
+check(timedOut.ok === false && timedOut.error?.code === 'CONVERT_TIMEOUT', 'conversionTimeoutMs 软超时生效', timedOut.error)
+await post('/dsh-geo/api/config', { limits: { conversionTimeoutMs: 300000 } }).then(r => r.json())
+const restoredPrepare = await post('/dsh-geo/api/prepare', { descriptor: timeoutDescriptor }).then(r => r.json())
+check(restoredPrepare.ok === true, '恢复超时配置后 prepare 正常', restoredPrepare.ok)
+
+// 12. 自定义底图数量上限（host 与弹窗同为 30 条）
+const manyBasemaps = Array.from({ length: 35 }, (_, index) => ({
+  id: `cap-${index}`,
+  name: `底图${index}`,
+  type: 'xyz',
+  url: 'https://tiles.intranet/{z}/{x}/{y}.png',
+}))
+const capped = await post('/dsh-geo/api/config', { basemaps: manyBasemaps }).then(r => r.json())
+check(capped.config?.basemaps?.length === 30, '自定义底图超过 30 条按上限截断', capped.config?.basemaps?.length)
+
+// 12. 超限请求体返回 413（修复前一律 500，前端看不出真实原因）。
+// 放在最后：9MB 请求被中断后宿主会重置该 keep-alive 连接，避免影响后续用例。
+const oversized = await post('/dsh-geo/api/layers', { layers: [], padding: 'x'.repeat(9 * 1024 * 1024) })
+check(oversized.status === 413, '超限请求体返回 413 而非 500', oversized.status)
+
 server.closeAllConnections?.()
 await new Promise(resolve => server.close(resolve))
 await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })

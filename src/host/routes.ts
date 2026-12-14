@@ -2,7 +2,7 @@ import path from 'node:path'
 import { promises as fs } from 'node:fs'
 import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { GeoLayerDescriptor } from '@shared/types'
+import type { GeoError, GeoLayerDescriptor } from '@shared/types'
 import type { LimitConfig, RenderStatusRequest, SaveConfigRequest, SaveLayersRequest } from '@shared/protocol'
 import { geoError, toGeoError } from '@shared/errors'
 import type { ConfigStore } from './config'
@@ -23,6 +23,18 @@ import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from '.
 
 /** Durable plugin-managed uploads; survives restarts and temp cleanup. */
 const UPLOAD_ROOT = path.join(path.dirname(configPath()), 'uploads')
+
+/** 天地图失败结果的负缓存：上游 429 / 不可达时，避免 ArcGIS 瓦片重试把限流打得更严重。 */
+const TD_FAILURE_TTL_MS = 60 * 1000
+const tdFailureCache = new Map<string, { at: number; status: number; body: Record<string, unknown> }>()
+
+function cacheTdFailure(cacheKey: string, status: number, body: Record<string, unknown>): void {
+  if (tdFailureCache.size > 500) {
+    const oldest = tdFailureCache.keys().next().value
+    if (oldest !== undefined) tdFailureCache.delete(oldest)
+  }
+  tdFailureCache.set(cacheKey, { at: Date.now(), status, body })
+}
 import { geoProbe } from '../client/probe/geoProbe'
 
 export interface GeoRouteDeps {
@@ -33,6 +45,8 @@ export interface GeoRouteDeps {
   jobs: Map<string, RasterJobInternal>
   limits: LimitConfig
   resolveWorkspaceRoot: (sessionId?: string) => Promise<string>
+  /** /api/probe 的工作区包含校验，与 geo_probe 工具共用同一套规则。 */
+  resolveProbeTarget: (input: string, sessionId?: string) => Promise<{ path?: string; error?: GeoError }>
   reject?: (req: IncomingMessage) => number | undefined
 }
 
@@ -59,6 +73,52 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer>
 async function readJson<T>(req: IncomingMessage, maxBytes: number): Promise<T> {
   const body = await readBody(req, maxBytes)
   return JSON.parse(body.toString('utf8')) as T
+}
+
+/**
+ * 分类天地图上游响应：区分“密钥问题 / 限流 / 上游异常”，返回 null 表示正常图片瓦片。
+ * HTTP 200 但 Content-Type 是 JSON/XML/文本时，天地图实际返回的是错误说明（常见于 tk 无效或过期），
+ * 若只看状态码就会把“tk 失效”误判为“服务正常”。
+ */
+export function classifyTiandituUpstream(
+  status: number,
+  contentType: string,
+): 'TIANDITU_KEY_INVALID' | 'TIANDITU_RATE_LIMITED' | 'TIANDITU_UPSTREAM' | null {
+  if (status === 429) return 'TIANDITU_RATE_LIMITED'
+  // 实测：天地图对无效/受限 tk 会返回 401、403，乃至 418。瓦片接口的 4xx 基本都是“请求/密钥被拒绝”，
+  // 与 5xx（上游或网络服务异常）必须分开，否则用户分不清该换 tk 还是该修网络。
+  if (status >= 400 && status < 500) return 'TIANDITU_KEY_INVALID'
+  if (status < 200 || status >= 300) return 'TIANDITU_UPSTREAM'
+  return /json|xml|text/i.test(contentType) ? 'TIANDITU_KEY_INVALID' : null
+}
+
+/**
+ * 转换软超时：超时后给调用方明确错误，而不是无限等待（limits.conversionTimeoutMs 由此真正生效）。
+ * 注意这是“软”超时——底层转换不会被强制中断，只结束本次请求的等待。
+ */
+async function withConversionTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return work
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              geoError(
+                'CONVERT_TIMEOUT',
+                `数据转换超过 ${timeoutMs}ms，已停止等待`,
+                '请改用更小的数据，或调整 config.json 的 limits.conversionTimeoutMs',
+              ),
+            ),
+          timeoutMs,
+        )
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function isPublicAsset(pathname: string): boolean {
@@ -143,10 +203,12 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         return
       }
 
-      // GeoTIFF XYZ tiles.
-      const tileMatch = /^\/dsh-geo\/tiles\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(pathname)
-      if (tileMatch) {
-        const job = deps.jobs.get(tileMatch[1]!)
+      // GeoTIFF XYZ tiles. 路径段顺序 {level}/{col}/{row} 与 host 生成的 tileTemplate 一致，
+      // 用命名分组固定含义，避免与高程路由的 {level}/{row}/{col} 顺序混淆。
+      const tileMatch = /^\/dsh-geo\/tiles\/(?<jobId>[^/]+)\/(?<level>\d+)\/(?<col>\d+)\/(?<row>\d+)\.png$/.exec(pathname)
+      if (tileMatch?.groups) {
+        const { jobId, level, col, row } = tileMatch.groups
+        const job = deps.jobs.get(jobId!)
         if (!job) {
           // job 不存在（可能被用户移除了或 Host 重启了）——返回透明 PNG，
           // ArcGIS WebTileLayer 收到透明瓦片会静默忽略，而不是显示红色破损图标。
@@ -155,7 +217,7 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           res.end(await transparentPng(256))
           return
         }
-        const png = await renderRasterTile(job, Number(tileMatch[2]), Number(tileMatch[3]), Number(tileMatch[4]))
+        const png = await renderRasterTile(job, Number(level), Number(col), Number(row))
         res.statusCode = 200
         res.setHeader('Content-Type', 'image/png')
         res.setHeader('Cache-Control', 'public, max-age=3600')
@@ -164,11 +226,13 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       }
 
       // 本地 DEM 数值高程瓦片：路径顺序为 level/row/col，与 BaseElevationLayer.fetchTile 对齐。
-      const elevationMatch = /^\/dsh-geo\/elevation\/([^/]+)\/(\d+)\/(\d+)\/(\d+)\.bin$/.exec(pathname)
-      if (elevationMatch) {
-        const job = deps.jobs.get(elevationMatch[1]!)
+      const elevationMatch =
+        /^\/dsh-geo\/elevation\/(?<jobId>[^/]+)\/(?<level>\d+)\/(?<row>\d+)\/(?<col>\d+)\.bin$/.exec(pathname)
+      if (elevationMatch?.groups) {
+        const { jobId, level, row, col } = elevationMatch.groups
+        const job = deps.jobs.get(jobId!)
         const data = job
-          ? await renderElevationTile(job, Number(elevationMatch[2]), Number(elevationMatch[4]), Number(elevationMatch[3]))
+          ? await renderElevationTile(job, Number(level), Number(col), Number(row))
           : emptyElevationTile()
         res.statusCode = 200
         res.setHeader('Content-Type', 'application/octet-stream')
@@ -183,8 +247,12 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         const config = await deps.configStore.read()
         const key = config.tianditu.key?.trim()
         if (!key) {
-          res.statusCode = 404
-          res.end('Tianditu key is not configured')
+          // 未配置 tk：返回明确错误码，前端据此提示“去填 tk”，而不是误报为断网。
+          sendJson(res, 404, {
+            ok: false,
+            code: 'TIANDITU_NO_KEY',
+            error: '未配置天地图 tk，请在「底图配置」中填写自己的天地图密钥',
+          })
           return
         }
         const layer = tdMatch[1]!
@@ -215,15 +283,48 @@ export function createGeoHandler(deps: GeoRouteDeps) {
         }
         if (config.tianditu.referer) headers.Referer = config.tianditu.referer
 
-        const upstream = await fetch(upstreamUrl, { headers })
-        if (!upstream.ok) {
-          res.statusCode = 502
-          res.end(`Tianditu upstream ${upstream.status}`)
+        // cacheKey 带上 tk：用户更换密钥后不会命中旧密钥的失败缓存。
+        const cacheKey = `${key}|${layer}/${level}/${row}/${col}`
+        const cachedFailure = tdFailureCache.get(cacheKey)
+        if (cachedFailure && Date.now() - cachedFailure.at < TD_FAILURE_TTL_MS) {
+          sendJson(res, cachedFailure.status, cachedFailure.body)
+          return
+        }
+
+        let upstream: Response
+        try {
+          // 上游挂起时必须有超时，否则每个瓦片请求都会在宿主侧一直挂着。
+          upstream = await fetch(upstreamUrl, { headers, signal: AbortSignal.timeout(8000) })
+        } catch (error) {
+          // 宿主自己连不上天地图：这是网络问题，与 tk 是否有效无关。
+          const body = {
+            ok: false,
+            code: 'TIANDITU_UNREACHABLE',
+            error: `无法连接天地图服务器（无互联网或网络受限）：${error instanceof Error ? error.message : String(error)}`,
+          }
+          cacheTdFailure(cacheKey, 502, body)
+          sendJson(res, 502, body)
+          return
+        }
+        const contentType = upstream.headers.get('content-type') ?? ''
+        const failure = classifyTiandituUpstream(upstream.status, contentType)
+        if (failure) {
+          const detail = upstream.ok ? (await upstream.text()).slice(0, 200) : ''
+          const body = {
+            ok: false,
+            code: failure,
+            error: upstream.ok
+              ? `天地图未返回瓦片图片（tk 无效或已过期）：${detail}`
+              : `天地图上游返回 HTTP ${upstream.status}`,
+          }
+          cacheTdFailure(cacheKey, 502, body)
+          sendJson(res, 502, body)
           return
         }
         const buffer = Buffer.from(await upstream.arrayBuffer())
+        tdFailureCache.delete(cacheKey)
         res.statusCode = 200
-        res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'image/png')
+        res.setHeader('Content-Type', contentType || 'image/png')
         res.setHeader('Cache-Control', 'public, max-age=86400')
         res.end(buffer)
         return
@@ -242,6 +343,8 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       if (pathname === '/dsh-geo/api/config' && req.method === 'POST') {
         const patch = await readJson<SaveConfigRequest>(req, 1024 * 1024)
         const config = await deps.configStore.save(patch)
+        // limits 真正生效：保存后同步到运行中的限额对象（路由与转换共用同一引用）。
+        Object.assign(deps.limits, config.limits)
         sendJson(res, 200, {
           ok: true,
           config: deps.configStore.publicConfig(config),
@@ -256,11 +359,14 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 descriptor') })
           return
         }
-        const result = await prepareDescriptor(body.descriptor, {
-          limits: deps.limits,
-          jobs: deps.jobs,
-          maxUploadBytes: deps.limits.maxUploadBytes,
-        })
+        const result = await withConversionTimeout(
+          prepareDescriptor(body.descriptor, {
+            limits: deps.limits,
+            jobs: deps.jobs,
+            maxUploadBytes: deps.limits.maxUploadBytes,
+          }),
+          deps.limits.conversionTimeoutMs,
+        )
         sendJson(res, result.ok ? 200 : 400, result)
         return
       }
@@ -321,19 +427,30 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       }
 
       if (pathname === '/dsh-geo/api/probe' && req.method === 'POST') {
-        const body = await readJson<{ path?: string }>(req, 1024 * 1024)
+        const body = await readJson<{ path?: string; session?: string }>(req, 1024 * 1024)
         if (!body.path) {
           sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 path') })
           return
         }
-        const stat = await fs.stat(body.path)
+        // 与 geo_probe 工具同一套工作区包含校验：面板不能借此读取工作区外的任意本地文件。
+        const resolved = await deps.resolveProbeTarget(body.path, body.session)
+        if (resolved.error || !resolved.path) {
+          sendJson(res, 400, {
+            ok: false,
+            confidence: 0,
+            warnings: [],
+            error: resolved.error ?? geoError('INVALID_REF', '路径无效'),
+          })
+          return
+        }
+        const stat = await fs.stat(resolved.path)
         const bytes =
           stat.isFile() && stat.size <= 64 * 1024 * 1024
-            ? new Uint8Array(await fs.readFile(body.path))
+            ? new Uint8Array(await fs.readFile(resolved.path))
             : undefined
         const result = await geoProbe({
-          ref: { kind: 'workspacePath', path: body.path },
-          fileName: path.basename(body.path),
+          ref: { kind: 'workspacePath', path: resolved.path },
+          fileName: path.basename(resolved.path),
           bytes,
         })
         sendJson(res, result.ok ? 200 : 400, result)
@@ -460,7 +577,10 @@ export function createGeoHandler(deps: GeoRouteDeps) {
       res.statusCode = 404
       res.end('Not Found')
     } catch (error) {
-      sendJson(res, 500, { ok: false, error: toGeoError(error) })
+      const geo = toGeoError(error)
+      // 超限 / 参数错误不应一律报 500，否则前端只看到“Host 500”，看不出真实原因。
+      const status = geo.code === 'LIMIT_EXCEEDED' ? 413 : geo.code === 'INVALID_REF' ? 400 : 500
+      sendJson(res, status, { ok: false, error: geo })
     }
   }
 }

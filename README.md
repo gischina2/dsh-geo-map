@@ -12,7 +12,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - **Feature popups** for GeoJSON, CSV, Shapefile, FileGDB and FeatureServer.
 - **Export**: GeoJSON for vector layers; Shapefile (`.zip`) when the optional `gdal-async` is installed.
 - **Session scoped and offline**: the layer list persists per chat session; SDK assets, assets and fonts are served by the plugin.
-- **Basemaps**: two fixed Tianditu entries with a replaceable tk, plus custom GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS cached basemaps.
+- **Basemaps**: two fixed Tianditu entries, **tk supplied by the user (no bundled default key)**, plus custom GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS cached basemaps.
 - **Agent tools**: `geo_probe` detects data and returns a descriptor; `geo_render` pushes it to the panel and waits for a render receipt (state, feature count, extent, WKID).
 
 ## Supported data
@@ -70,7 +70,7 @@ dsh plugin add dsh-geo-map
 To pin a version:
 
 ```sh
-dsh plugin add dsh-geo-map@0.4.0
+dsh plugin add dsh-geo-map@0.5.0
 ```
 
 Alternatively install directly from GitHub:
@@ -197,11 +197,18 @@ Export re-reads the original data source on the host, so GeoJSON / CSV added by 
 
 Click **底图配置** in the toolbar:
 
-- **Tianditu tk**: a bundled tk works out of the box; paste a new one to replace it. It stays on the host and is injected by the proxy.
+- **Tianditu tk**: **no default key is bundled** (a shared key would exhaust its quota and can stop working at any time). Apply for your own key on the [Tianditu open platform](https://console.tianditu.gov.cn/) and paste it here. It stays on the host and is injected by the proxy. Without a tk the two Tianditu entries are grayed out with a "tk not configured" hint; custom basemaps are unaffected.
 - **Custom basemaps**: GeoScene MapServer, GeoScene ImageServer, XYZ/TMS or OGC WMTS; add the address to the list and save. Only Web Mercator (EPSG:3857) is supported: XYZ/TMS are treated as 3857, WMTS TileMatrixSet is checked through GetCapabilities, MapServer checks the cache flag and `tileInfo.spatialReference`, and ImageServer checks the cached `tileInfo` and spatial reference; incompatible services are rejected before saving.
 - **Fixed entries**: the Tianditu vector / imagery entries cannot be removed. They use `_w` Web Mercator services; `_c` geographic services are not compatible with the current view.
 - **Address rules**: WMTS takes a service URL plus Layer, or a `{level}/{col}/{row}` template; XYZ/TMS takes a tile root or `{z}/{x}/{y}` template (TMS flips rows); GeoScene MapServer / ImageServer takes a cached service root.
-- **Offline / intranet**: when no network is detected, the Tianditu service is unreachable (e.g. connected to a LAN but not the internet), or `offline.allowOnlineBasemap: false` is set in the config, the **Tianditu Vector** and **Tianditu Imagery** entries in the basemap switcher are grayed out and unselectable. If one of them is currently active, the panel falls back to the first available custom basemap, or clears the basemap with a hint to add an intranet basemap when none exists. You can still add custom intranet basemaps in **Basemap configuration**; a metadata probe that fails due to being offline or missing CORS does not block saving, so basemap setup works in offline environments.
+- **Offline / intranet (reasons are told apart)**: unavailable **Tianditu Vector / Imagery** entries are grayed out, and the tooltip plus panel notice state the exact cause, so a network outage is never confused with an expired key:
+  - **tk not configured**: fill in your own key in **Basemap configuration**;
+  - **network problem**: the browser is offline, or the host cannot reach `tianditu.gov.cn` (LAN without internet) — reported as "no internet / restricted network, unrelated to tk validity";
+  - **tk problem**: Tianditu answers 4xx (an invalid tk has been observed to return 401/403/418), or HTTP 200 with a JSON/XML error body instead of a tile — reported as "tk invalid, expired or unauthorized, network itself is fine";
+  - **rate limited**: HTTP 429 — tk quota exhausted or too many requests.
+
+  Network and rate-limit failures are retried every 60 seconds and the entries recover automatically; an invalid tk is not retried, but changing the tk re-probes immediately. When the active basemap becomes unavailable, the panel falls back to the first available custom basemap, or clears the basemap and explains why.
+- **Adding intranet basemaps never blocks**: custom basemap metadata probes share an 8-second timeout, and network-level failures (offline, missing CORS, an intranet host that stops responding) never block saving — only a service that explicitly reports a non-cached or non-Web-Mercator service is rejected. Up to 30 custom basemaps are kept, and the dialog warns at the limit.
 
 ### Agent tools
 
@@ -221,15 +228,15 @@ All tools have no UI and run only when the agent calls them; duplicate sources a
 Stored at `~/.dsh/dsh-geo-map/config.json`, overridable with `DSH_GEO_CONFIG`; usually managed from the **底图配置** dialog.
 
 - `tianditu.*`: `key` (bundled), `enabled` (`true`), `defaultLayer` (`vec` / `img` / `ter`), `withAnnotation` (`true`), `protocol` (`https`), `proxy` (`true`), `referer` (optional).
-- `offline.*`: `allowOnlineBasemap` (`true`), `fallbackBasemap` (`none` or `grid`).
+- `offline.*`: `allowOnlineBasemap` (`true`).
 - `basemaps`: custom basemap array, up to 30 entries.
-- `limits.*`: `maxUploadBytes` (512 MB), `maxFeatures` (200000), `maxRasterPixels` (500000000), `conversionTimeoutMs` (300000).
+- `limits.*`: `maxUploadBytes` (512 MB), `maxFeatures` (200000), `maxRasterPixels` (500000000), `conversionTimeoutMs` (300000, soft conversion timeout). All limits are enforced by the host and take effect as soon as the config is saved.
 
 Delete the file to restore defaults on the next start.
 
 ## Troubleshooting
 
-- **Blank basemap**: make sure the host can reach `tianditu.gov.cn` and the tk is valid and within quota.
+- **Blank basemap**: read the notice first. "Network problem" means the host cannot reach `tianditu.gov.cn` (no internet or a firewall) — restore connectivity or add an intranet custom basemap. "tk problem" means the key is invalid, expired or over quota — replace the tk. "tk not configured" means no key has been entered yet.
 - **"WebGL2 not supported"**: enable hardware acceleration or use a newer Chromium / Edge / Firefox.
 - **FileGDB fails to load**: follow "Optional: install gdal-async" and restart.
 - **Missing 3D labels**: run `npm run fetch:fonts` and restart.

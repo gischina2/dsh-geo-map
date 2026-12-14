@@ -9,6 +9,8 @@ import { ConfigStore, defaultConfig } from './config'
 import { LayerStore } from './layers'
 import { PendingQueue } from './pending'
 import { createGeoHandler } from './routes'
+// 纯函数导出，供宿主冒烟测试直接断言“网络问题 / tk 问题”的分类逻辑。
+export { classifyTiandituUpstream } from './routes'
 import type { RasterJobInternal } from './tiles/geotiff-tiles'
 import { cleanupOldJobs, ensureTemp, TEMP_ROOT } from './temp'
 import { listGdbLayers } from './convert'
@@ -82,10 +84,10 @@ async function canonicalPath(input: string): Promise<string> {
  */
 async function resolveSessionTarget(
   ctx: any,
-  exec: any,
+  sessionId: string | undefined,
   input: string,
 ): Promise<{ path?: string; error?: GeoError }> {
-  const cwd = await resolveWorkspaceRoot(ctx, exec?.agent?.session?.id)
+  const cwd = await resolveWorkspaceRoot(ctx, sessionId)
   const target = path.isAbsolute(input) ? path.resolve(input) : path.resolve(cwd, input)
   // 符号链接可能指向工作区之外：先用 realpath 归一化再判断包含关系。
   const [realTarget, realCwd, realTemp] = await Promise.all([
@@ -215,7 +217,12 @@ export function apply(ctx: any): void {
   const layerStore = new LayerStore()
   const pending = new PendingQueue()
   const jobs = new Map<string, RasterJobInternal>()
-  const limits = defaultConfig().limits
+  // limits 从配置文件读取；保存配置后 routes 会 Object.assign 同一对象实现热更新。
+  const limits = { ...defaultConfig().limits }
+  void configStore
+    .read()
+    .then(cfg => Object.assign(limits, cfg.limits ?? {}))
+    .catch(() => undefined)
 
   void ensureTemp().then(() => cleanupOldJobs()).catch(() => undefined)
 
@@ -227,6 +234,7 @@ export function apply(ctx: any): void {
     jobs,
     limits,
     resolveWorkspaceRoot: (sessionId?: string) => resolveWorkspaceRoot(ctx, sessionId),
+    resolveProbeTarget: (input: string, sessionId?: string) => resolveSessionTarget(ctx, sessionId, input),
     reject: (req: IncomingMessage) => ctx.connection?.requestRejection?.(req),
   })
 
@@ -293,7 +301,7 @@ export function apply(ctx: any): void {
               ? { ...(args.crs ? { crs: args.crs } : {}), ...(args.sourceType ? { sourceType: args.sourceType as any } : {}) }
               : undefined
           if (args.path) {
-            const resolved = await resolveSessionTarget(ctx, exec, args.path)
+            const resolved = await resolveSessionTarget(ctx, exec?.agent?.session?.id, args.path)
             if (resolved.error) {
               return JSON.stringify({ ok: false, confidence: 0, warnings: [], error: resolved.error })
             }
@@ -419,7 +427,7 @@ export function apply(ctx: any): void {
             id: parsed.id || randomUUID(),
           }
           if (descriptor.ref.kind === 'workspacePath') {
-            const resolved = await resolveSessionTarget(ctx, exec, descriptor.ref.path)
+            const resolved = await resolveSessionTarget(ctx, exec?.agent?.session?.id, descriptor.ref.path)
             if (resolved.error) return JSON.stringify({ ok: false, error: resolved.error })
             const target = resolved.path!
             if (!(await fs.stat(target).catch(() => null))) {
@@ -623,7 +631,7 @@ export function apply(ctx: any): void {
         execute: async (args: { path?: string; url?: string; attachmentId?: string; name?: string }, exec: any) => {
           let ref: GeoLayerDescriptor['ref'] | undefined
           if (args.path) {
-            const resolved = await resolveSessionTarget(ctx, exec, args.path)
+            const resolved = await resolveSessionTarget(ctx, exec?.agent?.session?.id, args.path)
             if (resolved.error) return JSON.stringify({ ok: false, error: resolved.error })
             ref = { kind: 'workspacePath', path: resolved.path! }
           } else if (args.attachmentId) {

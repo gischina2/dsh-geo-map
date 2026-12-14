@@ -195,6 +195,27 @@ export async function assertWmtsWebMercator(
   }
 }
 
+/** 元数据探测超时：内网地址“能解析但不回包”时若不设超时，添加按钮会一直转圈，用户感觉“无法添加”。 */
+const VALIDATE_TIMEOUT_MS = 8000
+
+/** 把外部 signal 与内部超时合并成一个 signal；超时走默认 abort（AbortError），从而被 isNetworkError 放行。 */
+function withTimeout(external: AbortSignal | undefined, ms: number): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ms)
+  const onAbort = () => controller.abort()
+  if (external) {
+    if (external.aborted) controller.abort()
+    else external.addEventListener('abort', onAbort, { once: true })
+  }
+  return {
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer)
+      external?.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
 /** 仅把“网络不可达/被拦截”视为可降级的错误：内网无 CORS、离线、断网时不阻塞添加。 */
 function isNetworkError(cause: unknown): boolean {
   if (!(cause instanceof Error)) return false
@@ -205,38 +226,44 @@ function isNetworkError(cause: unknown): boolean {
 /** 保存底图前完成可自动验证的坐标系检查；XYZ/TMS 按界面约定视为 3857。 */
 export async function validateCustomBasemap(basemap: CustomBasemap, signal?: AbortSignal): Promise<void> {
   const url = requireHttpUrl(basemap.url)
-  if (basemap.type === 'mapserver' || basemap.type === 'imageserver') {
-    const label = basemap.type === 'mapserver' ? 'MapServer' : 'ImageServer'
-    try {
-      const parsed = new URL(url)
-      parsed.searchParams.set('f', 'json')
-      const response = await fetch(parsed.toString(), { signal, credentials: 'same-origin' })
-      if (!response.ok) throw new Error(`${basemap.name}：${label} 元数据请求失败 HTTP ${response.status}`)
-      const meta = await response.json()
-      const cached = basemap.type === 'mapserver' ? meta?.singleFusedMapCache === true : Boolean(meta?.tileInfo)
-      if (!cached) throw new Error(`${basemap.name}：不是缓存 ${label}，不能作为瓦片底图`)
-      assertWebMercatorTileInfo(meta, basemap.name)
-    } catch (cause) {
-      // 内网服务常不带 CORS、或当前断网：元数据探测失败不代表底图不可用。
-      // 用户在内网/离线环境仍需添加自定义底图，故网络级失败放行，仅服务端明确报错才拦截。
-      if (isNetworkError(cause)) {
-        console.warn('[dsh-geo-map] 底图元数据探测跳过（网络不可达）：', basemap.name, cause)
-        return
+  // 添加、保存两条路径都走这里：超时统一在此处理，调用方不需要各自再包一层 AbortController。
+  const { signal: probeSignal, dispose } = withTimeout(signal, VALIDATE_TIMEOUT_MS)
+  try {
+    if (basemap.type === 'mapserver' || basemap.type === 'imageserver') {
+      const label = basemap.type === 'mapserver' ? 'MapServer' : 'ImageServer'
+      try {
+        const parsed = new URL(url)
+        parsed.searchParams.set('f', 'json')
+        const response = await fetch(parsed.toString(), { signal: probeSignal, credentials: 'same-origin' })
+        if (!response.ok) throw new Error(`${basemap.name}：${label} 元数据请求失败 HTTP ${response.status}`)
+        const meta = await response.json()
+        const cached = basemap.type === 'mapserver' ? meta?.singleFusedMapCache === true : Boolean(meta?.tileInfo)
+        if (!cached) throw new Error(`${basemap.name}：不是缓存 ${label}，不能作为瓦片底图`)
+        assertWebMercatorTileInfo(meta, basemap.name)
+      } catch (cause) {
+        // 内网服务常不带 CORS、或当前断网：元数据探测失败不代表底图不可用。
+        // 用户在内网/离线环境仍需添加自定义底图，故网络级失败（含超时）放行，仅服务端明确报错才拦截。
+        if (isNetworkError(cause)) {
+          console.warn('[dsh-geo-map] 底图元数据探测跳过（网络不可达）：', basemap.name, cause)
+          return
+        }
+        throw cause
       }
-      throw cause
+      return
     }
-    return
-  }
-  if (basemap.type === 'wmts') {
-    try {
-      await assertWmtsWebMercator(url, basemap.layer, basemap.tileMatrixSet, signal)
-    } catch (cause) {
-      if (isNetworkError(cause)) {
-        console.warn('[dsh-geo-map] WMTS 元数据探测跳过（网络不可达）：', basemap.name, cause)
-        return
+    if (basemap.type === 'wmts') {
+      try {
+        await assertWmtsWebMercator(url, basemap.layer, basemap.tileMatrixSet, probeSignal)
+      } catch (cause) {
+        if (isNetworkError(cause)) {
+          console.warn('[dsh-geo-map] WMTS 元数据探测跳过（网络不可达）：', basemap.name, cause)
+          return
+        }
+        throw cause
       }
-      throw cause
     }
+  } finally {
+    dispose()
   }
 }
 

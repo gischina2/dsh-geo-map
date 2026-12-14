@@ -192,6 +192,7 @@ export type GeoErrorCode =
   | 'INVALID_CSV'
   | 'MISSING_CRS'
   | 'CONVERT_FAILED'
+  | 'CONVERT_TIMEOUT'
   | 'GDAL_UNAVAILABLE'
   | 'TILE_FAILED'
   | 'NETWORK_ERROR'

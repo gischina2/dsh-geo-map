@@ -4,6 +4,8 @@ import type { GeoLayerDescriptor } from '@shared/types'
 import { configPath } from './config'
 
 const MAX_LAYERS = 200
+/** 会话 scope 上限：长期运行会产生大量已结束会话，保存时裁剪最老的，避免 layers.json 无限膨胀。 */
+const MAX_SCOPES = 50
 const FALLBACK_SCOPE = 'default'
 
 function isDescriptor(value: unknown): value is GeoLayerDescriptor {
@@ -57,7 +59,16 @@ export class LayerStore {
   async save(layers: GeoLayerDescriptor[], scope?: string): Promise<GeoLayerDescriptor[]> {
     const scopes = await this.load()
     const next = layers.filter(isDescriptor).slice(-MAX_LAYERS)
-    scopes[scope || FALLBACK_SCOPE] = next
+    const activeScope = scope || FALLBACK_SCOPE
+    scopes[activeScope] = next
+    // 清理空会话与最老的会话，避免 layers.json 随使用时间无限增长。
+    for (const [key, value] of Object.entries(scopes)) {
+      if (key !== activeScope && value.length === 0) delete scopes[key]
+    }
+    const keys = Object.keys(scopes)
+    if (keys.length > MAX_SCOPES) {
+      for (const key of keys.slice(0, keys.length - MAX_SCOPES)) delete scopes[key]
+    }
     await fs.mkdir(path.dirname(this.file), { recursive: true })
     await fs.writeFile(this.file, JSON.stringify(scopes, null, 2), 'utf8')
     return next

@@ -20,7 +20,7 @@ export interface HostBridge {
   saveConfig(patch: SaveConfigRequest): Promise<HostConfigResponse>
   prepare(descriptor: GeoLayerDescriptor): Promise<PrepareResponse>
   upload(name: string, base64: string, sessionId?: string): Promise<UploadResponse>
-  probePath(path: string): Promise<ProbePathResponse>
+  probePath(path: string, sessionId?: string): Promise<ProbePathResponse>
   gdbLayers(ref: GeoRef): Promise<GdbLayersResponse>
   pending(since: number, sessionId?: string): Promise<{ items: PendingItem[] }>
   /** Cheap probe for the tab watcher; returns counts only, never descriptors. */
@@ -74,7 +74,11 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
         method: 'POST',
         body: JSON.stringify({ name, base64, ...(session ? { session } : {}) }),
       }),
-    probePath: path => request<ProbePathResponse>(`${root}/probe`, { method: 'POST', body: JSON.stringify({ path }) }),
+    probePath: (path, session) =>
+      request<ProbePathResponse>(`${root}/probe`, {
+        method: 'POST',
+        body: JSON.stringify({ path, ...(session ? { session } : {}) }),
+      }),
     gdbLayers: ref =>
       request<GdbLayersResponse>(`${root}/gdb-layers`, {
         method: 'POST',
@@ -117,8 +121,9 @@ const DEMO_LAYERS_KEY = 'dsh-geo-map:demo-layers'
 
 const DEFAULT_CONFIG: HostConfig = {
   tianditu: {
-    key: '783262675be08136d50a56eed114ca97',
-    hasKey: true,
+    // 演示模式同样不内置 tk：由用户在“底图配置”里填写自己的密钥。
+    key: '',
+    hasKey: false,
     enabled: true,
     defaultLayer: 'vec',
     withAnnotation: true,
@@ -127,7 +132,7 @@ const DEFAULT_CONFIG: HostConfig = {
     proxy: false,
   },
   basemaps: [],
-  offline: { allowOnlineBasemap: true, fallbackBasemap: 'none' },
+  offline: { allowOnlineBasemap: true },
   limits: { maxUploadBytes: 512 * 1024 * 1024, maxFeatures: 200000, maxRasterPixels: 500000000, conversionTimeoutMs: 300000 },
 }
 

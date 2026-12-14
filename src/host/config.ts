@@ -6,8 +6,9 @@ import type { CustomBasemap, HostConfig, SaveConfigRequest } from '@shared/proto
 export function defaultConfig(): HostConfig {
   return {
     tianditu: {
-      // 默认 tk 便于开箱即用；用户可在“底图配置”里替换为自己申请的 tk。
-      key: '783262675be08136d50a56eed114ca97',
+      // 不内置默认 tk：天地图要求每个用户使用自己申请的密钥，内置 key 会共享配额、随时可能失效。
+      // 请在地图面板「底图配置」中填写 tk，或直接编辑本配置文件的 tianditu.key。
+      key: '',
       enabled: true,
       defaultLayer: 'vec',
       withAnnotation: true,
@@ -16,7 +17,7 @@ export function defaultConfig(): HostConfig {
       proxy: true,
     },
     basemaps: [],
-    offline: { allowOnlineBasemap: true, fallbackBasemap: 'none' },
+    offline: { allowOnlineBasemap: true },
     limits: {
       maxUploadBytes: 512 * 1024 * 1024,
       maxFeatures: 200000,

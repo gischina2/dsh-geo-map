@@ -12,7 +12,7 @@
 - **属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）。
 - **导出**：矢量图层可导出 GeoJSON；安装可选依赖 `gdal-async` 后支持 Shapefile（`.zip`）。
 - **会话隔离与离线**：图层列表按会话保存并在刷新后恢复；ArcGIS SDK、资源与字体均由插件自身提供。
-- **底图**：内置天地图矢量 / 影像两个不可移除底图，tk 可替换；支持自定义 GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS 缓存底图。
+- **底图**：内置天地图矢量 / 影像两个不可移除底图，**tk 由用户自行填写（不内置默认密钥）**；支持自定义 GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS 缓存底图。
 - **智能体工具**：`geo_probe` 识别数据并返回描述，`geo_render` 推送到面板并等待渲染回执（状态、要素数、范围、WKID）。
 
 ## 支持的数据
@@ -70,7 +70,7 @@ dsh plugin add dsh-geo-map
 需要固定版本时：
 
 ```sh
-dsh plugin add dsh-geo-map@0.4.0
+dsh plugin add dsh-geo-map@0.5.0
 ```
 
 也可以直接从 GitHub 安装：
@@ -197,11 +197,18 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 
 点击工具条 **底图配置**：
 
-- **天地图 tk**：内置可用，粘贴新 tk 即可替换；tk 保存在宿主，代理注入，浏览器不接触明文。
+- **天地图 tk**：**插件不内置默认 tk**（内置密钥会共享配额、随时可能失效）。请在[天地图开放平台](https://console.tianditu.gov.cn/)申请自己的密钥后填入；tk 保存在宿主，由代理注入，浏览器不接触明文。未填写时两个天地图底图置灰并提示“未配置 tk”，不影响添加自定义底图。
 - **自定义底图**：GeoScene MapServer、GeoScene ImageServer、XYZ/TMS 或 OGC WMTS，填写地址加入列表，保存后立即生效。仅支持 Web Mercator（EPSG:3857）；XYZ/TMS 按 3857 处理，WMTS 读取 Capabilities 校验 TileMatrixSet，MapServer 校验缓存标记与 `tileInfo.spatialReference`，ImageServer 校验缓存 `tileInfo` 与坐标系，不兼容时保存前直接报错。
 - **固定项**：天地图矢量 / 影像不可移除；使用 `_w` Web Mercator 服务，`_c` 经纬度服务不适用于当前视图。
 - **地址规则**：WMTS 填服务地址 + Layer 或含 `{level}/{col}/{row}` 的模板；XYZ/TMS 填切片根地址或 `{z}/{x}/{y}` 模板（TMS 行号自动翻转）；GeoScene MapServer / ImageServer 填缓存服务根地址。
-- **离线与内网**：检测到无网络、或天地图服务不可达（例如已接入局域网但未连接互联网）、或在配置中设置了 `offline.allowOnlineBasemap: false` 时，底图切换器中的“天地图矢量”“天地图影像”会自动置灰不可选；若当前正选中它们，会自动回退到第一个可用的自定义底图，没有可用底图时则清空底图并提示添加内网底图。此时仍可在「底图配置」中添加内网自定义底图，当元数据探测因断网或缺少 CORS 而失败时不会阻塞保存，确保离线环境也能完成底图配置。
+- **离线与内网（原因明确区分）**：底图切换器会把不可用“天地图矢量”“天地图影像”置灰，悬浮提示与面板通知会说明具体原因，避免把断网和密钥失效混为一谈：
+  - **未配置 tk**：提示去「底图配置」填写自己的密钥；
+  - **网络问题**：浏览器断网，或宿主无法连接 `tianditu.gov.cn`（只有局域网、没有互联网）——提示“无互联网/网络受限，与 tk 是否有效无关”；
+  - **tk 问题**：天地图返回 4xx（实测无效 tk 会返回 401/403/418），或返回 HTTP 200 但内容是 JSON/XML 错误说明——提示“tk 无效、过期或未授权，网络本身正常”；
+  - **限流**：HTTP 429——提示 tk 配额用尽或请求过于频繁。
+
+  网络异常与限流每 60 秒自动重试，恢复后自动解除置灰；tk 无效不自动重试，更换 tk 后立即重新探测。当前选中的底图变为不可用时，会自动回退到第一个可用的自定义底图；没有可用底图则清空底图并提示原因。
+- **内网添加底图不阻塞**：自定义底图的元数据探测统一带 8 秒超时；断网、缺少 CORS、内网地址不回包等网络级失败一律放行保存，只有服务端明确返回“非缓存服务 / 非 Web Mercator”才拦截，确保离线或纯内网环境也能添加自己的底图。自定义底图最多 30 条，达到上限后弹窗会提示先移除。
 
 ### 智能体工具
 
@@ -221,15 +228,15 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 配置写入 `~/.dsh/dsh-geo-map/config.json`，可用 `DSH_GEO_CONFIG` 覆盖；通常通过 **底图配置** 弹窗管理。
 
 - `tianditu.*`：`key`（内置）、`enabled`（`true`）、`defaultLayer`（`vec` / `img` / `ter`）、`withAnnotation`（`true`）、`protocol`（`https`）、`proxy`（`true`）、`referer`（可选）。
-- `offline.*`：`allowOnlineBasemap`（`true`）、`fallbackBasemap`（`none` 或 `grid`）。
+- `offline.*`：`allowOnlineBasemap`（`true`）。
 - `basemaps`：自定义底图数组，最多 30 条。
-- `limits.*`：`maxUploadBytes`（512 MB）、`maxFeatures`（200000）、`maxRasterPixels`（500000000）、`conversionTimeoutMs`（300000）。
+- `limits.*`：`maxUploadBytes`（512 MB）、`maxFeatures`（200000）、`maxRasterPixels`（500000000）、`conversionTimeoutMs`（300000，转换软超时）。这些限额由宿主实际执行，保存配置后立即生效。
 
 删除配置文件后，下次启动恢复默认。
 
 ## 常见问题
 
-- **底图空白**：确认宿主可访问 `tianditu.gov.cn`，tk 有效且未超配额。
+- **底图空白**：先看提示区分原因——“网络问题”表示宿主连不上 `tianditu.gov.cn`（无互联网或被防火墙限制），应恢复网络或改用内网自定义底图；“tk 问题”表示密钥无效、过期或超配额，应更换 tk；“未配置 tk”则需要先填写密钥。
 - **提示不支持 WebGL2**：开启硬件加速或更换新版 Chromium / Edge / Firefox。
 - **FileGDB 加载失败**：按“可选：安装 gdal-async”复制预编译二进制并重启。
 - **3D 标注缺失**：执行 `npm run fetch:fonts` 后重启。

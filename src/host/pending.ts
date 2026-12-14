@@ -29,8 +29,6 @@ export class PendingQueue {
   private items: PendingItem[] = []
   private statuses = new Map<string, RenderStatusEntry>()
   private waiters = new Map<string, StatusWaiter[]>()
-  /** When the tool last queued this id; guards legacy receipts without attempt. */
-  private pushedAt = new Map<string, number>()
   private nextSeq = 0
   private dropped = 0
   private expired = 0
@@ -56,13 +54,7 @@ export class PendingQueue {
       this.items.shift()
       this.dropped += 1
     }
-    const id = payload.descriptor?.id ?? payload.id
-    if (id) {
-      // 不带 attempt 的旧回执不能唤醒本次等待；带 attempt 的旧回执由 key 隔离。
-      this.statuses.delete(statusKey(id, 'layer'))
-      this.statuses.delete(statusKey(id, 'terrain'))
-      this.pushedAt.set(id, ts)
-    }
+    // 回执按 id + role + attempt 隔离：每次入队的 attempt 都是新值，旧回执不可能串到本次等待。
     return { ts, attempt }
   }
 
@@ -131,22 +123,6 @@ export class PendingQueue {
     this.statuses.set(key, entry)
     this.pruneStatuses()
     this.wake(key, entry)
-    // 兼容不带 attempt 的旧面板：唤醒同一 id/role 的所有等待者。
-    if (status.attempt === undefined) {
-      const prefix = `${id}\u0000${role}\u0000`
-      for (const [waiterKey, list] of [...this.waiters]) {
-        if (waiterKey === key || !waiterKey.startsWith(prefix)) continue
-        this.waiters.delete(waiterKey)
-        for (const waiter of list) waiter.resolve(entry)
-      }
-    }
-  }
-
-  getStatus(id: string, role: RenderRole = 'layer', attempt?: number): RenderStatusEntry | undefined {
-    const exact = this.statuses.get(statusKey(id, role, attempt))
-    if (exact) return exact
-    if (attempt !== undefined) return this.statuses.get(statusKey(id, role))
-    return undefined
   }
 
   /** Snapshot of recent receipts for geo_status. */
@@ -167,15 +143,9 @@ export class PendingQueue {
     role: RenderRole = 'layer',
     attempt?: number,
   ): Promise<RenderStatusEntry | null> {
-    const pushedAt = this.pushedAt.get(id) ?? 0
-    const exact = this.statuses.get(statusKey(id, role, attempt))
-    if (exact && exact.at >= pushedAt) return Promise.resolve(exact)
-    if (attempt !== undefined) {
-      // 旧面板回执没有 attempt，作为兼容结果接受；必须晚于本次入队。
-      const legacy = this.statuses.get(statusKey(id, role))
-      if (legacy && legacy.at >= pushedAt) return Promise.resolve(legacy)
-    }
     const key = statusKey(id, role, attempt)
+    const exact = this.statuses.get(key)
+    if (exact) return Promise.resolve(exact)
     return new Promise<RenderStatusEntry | null>(resolve => {
       let timer: ReturnType<typeof setTimeout>
       const waiter: StatusWaiter = {

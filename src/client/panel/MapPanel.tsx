@@ -42,31 +42,77 @@ function errorText(error: unknown): string {
   return toGeoError(error).message
 }
 
+/**
+ * 天地图健康状态：把“网络问题”和“密钥问题”分开，避免用户分不清到底是断网还是 tk 失效。
+ * unknown = 尚未探测（此时不置灰，避免一进页面就误判）。
+ */
+type TiandituHealth =
+  | 'unknown'
+  | 'ok'
+  | 'offline' // 浏览器无网络
+  | 'no-key' // 未配置 tk
+  | 'unreachable' // 宿主连不上天地图：无互联网 / 网络受限
+  | 'invalid-key' // tk 无效或已过期
+  | 'rate-limited' // tk 配额用尽或被限流
+  | 'error' // 其他服务异常
+
 interface TiandituAvailability {
   disabled: boolean
   reason: string
 }
 
-/**
- * 天地图底图是否在底图切换器中置灰不可选。
- * `reachable` 为 null 表示探测尚未完成，此时不据此禁用（避免一进页面就误判）。
- */
+/** 天地图底图是否在底图切换器中置灰不可选，并给出“网络 / 密钥”明确区分的原因。 */
 function tiandituAvailability(
   cfg: HostConfig | null,
   online: boolean,
-  reachable: boolean | null,
+  health: TiandituHealth,
 ): TiandituAvailability {
   if (!cfg) return { disabled: false, reason: '' }
   if (cfg.offline.allowOnlineBasemap === false) {
-    return { disabled: true, reason: '已在配置中禁用在线底图' }
+    return { disabled: true, reason: '已在配置中禁用在线底图（offline.allowOnlineBasemap=false）' }
+  }
+  if (cfg.tianditu.enabled === false) {
+    return { disabled: true, reason: '天地图底图已在配置中停用（tianditu.enabled=false）' }
+  }
+  // 未配置 tk 是首要阻塞项：与网络无关，必须先让用户知道要去填密钥。
+  if (cfg.tianditu.hasKey === false && !(cfg.tianditu.key ?? '').trim()) {
+    return {
+      disabled: true,
+      reason: '【未配置 tk】插件不再内置默认天地图密钥，请在「底图配置」中填写自己申请的天地图 tk；内网使用可直接添加自定义底图',
+    }
   }
   if (!online) {
-    return { disabled: true, reason: '当前无网络连接，天地图底图不可用' }
+    return {
+      disabled: true,
+      reason: '【网络问题】当前无网络连接，无法访问天地图在线底图（与 tk 是否有效无关）。可在「底图配置」中添加内网自定义底图',
+    }
   }
-  if (reachable === false) {
-    return { disabled: true, reason: '天地图服务不可达（可能未连接互联网），底图不可用' }
+  switch (health) {
+    case 'no-key':
+      return {
+        disabled: true,
+        reason: '【未配置 tk】插件不再内置默认天地图密钥，请在「底图配置」中填写自己申请的天地图 tk',
+      }
+    case 'unreachable':
+      return {
+        disabled: true,
+        reason: '【网络问题】无法连接天地图服务器：无互联网或网络受限（不是 tk 无效）。可在「底图配置」中添加内网自定义底图',
+      }
+    case 'invalid-key':
+      return {
+        disabled: true,
+        reason: '【tk 问题】天地图拒绝了请求（401/403/418 等 4xx，或返回错误说明而非瓦片）：tk 无效、过期或未授权，网络本身正常。请在「底图配置」中更换有效的 tk',
+      }
+    case 'rate-limited':
+      return {
+        disabled: true,
+        reason: '【tk 问题】天地图返回限流：tk 配额用尽或请求过于频繁。请稍后重试，或在「底图配置」中更换 tk',
+      }
+    case 'error':
+      return { disabled: true, reason: '天地图服务返回异常，暂时不可用；可在「底图配置」中添加内网自定义底图' }
+    default:
+      return { disabled: false, reason: '' }
   }
-  return { disabled: false, reason: '' }
 }
 
 /** HTML5 拖拽事件的最小子集，避免在 createElement 场景里引入完整 React 事件类型。 */
@@ -725,8 +771,9 @@ export function MapPanel(props: MapPanelProps) {
   const [basemapId, setBasemapId] = useState('vec')
   // 浏览器连通性：无网络时天地图底图在切换器中置灰不可选。
   const [online, setOnline] = useState<boolean>(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
-  // 天地图真实可达性：null=未探测，true=可达，false=不可达（仅代理模式由宿主探测）。
-  const [tiandituReachable, setTiandituReachable] = useState<boolean | null>(null)
+  // 天地图健康状态：区分“网络不可达”与“tk 无效 / 限流 / 未配置”。probeNonce 用于失败后的定时重试。
+  const [tiandituHealth, setTiandituHealth] = useState<TiandituHealth>('unknown')
+  const [probeNonce, setProbeNonce] = useState(0)
   const [theme, setTheme] = useState<'light' | 'dark'>(
     () => (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
   )
@@ -754,7 +801,6 @@ export function MapPanel(props: MapPanelProps) {
   const basemapItemsRef = useRef<BasemapItem[]>([])
   const basemapInitRef = useRef(false)
   const onlineRef = useRef(online)
-  const reachableRef = useRef<boolean | null>(null)
 
   const [viewMode, setViewMode] = useState<'auto' | '2d' | '3d'>(() => {
     if (typeof localStorage === 'undefined') return 'auto'
@@ -798,8 +844,8 @@ export function MapPanel(props: MapPanelProps) {
   // 两个天地图默认底图始终展示；无网络 / 不可达 / 配置禁用时置灰不可选（而非隐藏），
   // 便于用户理解地图为何空白，并引导去「底图配置」添加内网自定义底图。
   const tdAvail = useMemo(
-    () => tiandituAvailability(config, online, tiandituReachable),
-    [config, online, tiandituReachable],
+    () => tiandituAvailability(config, online, tiandituHealth),
+    [config, online, tiandituHealth],
   )
   const basemapItems = useMemo<BasemapItem[]>(() => {
     if (!config) return []
@@ -814,7 +860,6 @@ export function MapPanel(props: MapPanelProps) {
   }, [config, tdAvail])
   basemapItemsRef.current = basemapItems
   onlineRef.current = online
-  reachableRef.current = tiandituReachable
 
   // 监听浏览器连通性变化：断网/恢复时同步状态，驱动天地图底图置灰与回退。
   useEffect(() => {
@@ -828,17 +873,21 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [])
 
-  // 探测天地图是否真正可达：代理模式下由宿主访问 tianditu.gov.cn，能真实反映
-  // “局域网连通但无互联网”的场景。断网时直接判不可达；网络恢复或配置变更（换 tk）后重探。
+  // 探测天地图是否可用：代理由宿主访问 tianditu.gov.cn，并把失败原因分类返回，
+  // 从而区分“无互联网/网络受限”与“tk 无效 / 限流”。断网时直接判定；网络恢复、换 tk、定时重试都会重探。
   useEffect(() => {
     if (!config) return
+    if (config.tianditu.hasKey === false && !(config.tianditu.key ?? '').trim()) {
+      setTiandituHealth('no-key')
+      return
+    }
     if (!config.tianditu.proxy) {
-      // 直连/演示模式浏览器自行请求，按 online 推断即可，不额外探测。
-      setTiandituReachable(online)
+      // 直连/演示模式由浏览器直接请求天地图，跨域拿不到可信的错误分类，只按连通性推断。
+      setTiandituHealth(online ? 'unknown' : 'offline')
       return
     }
     if (!online) {
-      setTiandituReachable(false)
+      setTiandituHealth('offline')
       return
     }
     let cancelled = false
@@ -850,11 +899,30 @@ export function MapPanel(props: MapPanelProps) {
       credentials: 'same-origin',
       cache: 'no-store',
     })
-      .then(res => {
-        if (!cancelled) setTiandituReachable(res.ok)
+      .then(async res => {
+        if (cancelled) return
+        if (res.ok) {
+          setTiandituHealth('ok')
+          return
+        }
+        // 宿主代理用 JSON 返回分类错误码；拿不到 JSON 时退化为通用异常。
+        let code = ''
+        try {
+          const body = (await res.json()) as { code?: string }
+          code = body?.code ?? ''
+        } catch {
+          code = ''
+        }
+        if (cancelled) return
+        if (res.status === 404) setTiandituHealth('no-key')
+        else if (code === 'TIANDITU_KEY_INVALID') setTiandituHealth('invalid-key')
+        else if (code === 'TIANDITU_RATE_LIMITED' || res.status === 429) setTiandituHealth('rate-limited')
+        else if (code === 'TIANDITU_UNREACHABLE') setTiandituHealth('unreachable')
+        else setTiandituHealth('error')
       })
       .catch(() => {
-        if (!cancelled) setTiandituReachable(false)
+        // 请求本身失败（宿主都连不上）：归类为网络问题，而不是 tk 问题。
+        if (!cancelled) setTiandituHealth('unreachable')
       })
       .finally(() => clearTimeout(timer))
     return () => {
@@ -862,7 +930,16 @@ export function MapPanel(props: MapPanelProps) {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [config, online])
+  }, [config, online, probeNonce])
+
+  // 失败状态每 60s 自动重试：临时限流 / 网络抖动不应把底图永久置灰。
+  // tk 无效不重试（换 tk 会改变 config，自然触发重探）；成功后不再安排重试。
+  useEffect(() => {
+    if (!config || !online) return
+    if (tiandituHealth !== 'unreachable' && tiandituHealth !== 'rate-limited' && tiandituHealth !== 'error') return
+    const timer = setTimeout(() => setProbeNonce(n => n + 1), 60000)
+    return () => clearTimeout(timer)
+  }, [config, online, tiandituHealth, probeNonce])
 
   // 数据源分组：按 groupKeyOf 规则归组。
   //   - FileGDB 特例：同一个 .gdb 内部多图层 → 一组（优先判定）
@@ -1005,9 +1082,8 @@ export function MapPanel(props: MapPanelProps) {
     configRef.current = config
     if (config && !basemapInitRef.current) {
       basemapInitRef.current = true
-      // 天地图不可用时（配置禁用 / 无网络 / 已探测不可达），初始优先落到自定义底图。
-      const tdDisabled =
-        config.offline.allowOnlineBasemap === false || online === false || tiandituReachable === false
+      // 天地图不可用时（配置禁用 / 未配置 tk / 无网络 / 已探测不可达），初始优先落到自定义底图。
+      const tdDisabled = tiandituAvailability(config, online, tiandituHealth).disabled
       const defaultTd = config.tianditu.defaultLayer === 'img' ? 'img' : 'vec'
       const firstCustom = config.basemaps[0] ? `custom:${config.basemaps[0].id}` : null
       const fallback = tdDisabled ? firstCustom ?? defaultTd : defaultTd
@@ -1026,7 +1102,7 @@ export function MapPanel(props: MapPanelProps) {
       basemapIdRef.current = id
       setBasemapId(id)
     }
-  }, [config, online, tiandituReachable])
+  }, [config, online, tiandituHealth])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -1202,9 +1278,9 @@ export function MapPanel(props: MapPanelProps) {
       session.updateBasemapMenu(items, valid)
       const activeNow = items.find(item => item.id === valid)
       if (activeNow?.disabled) {
-        // 选中的是不可用底图（离线且无自定义底图）：清空底图，避免空白瓦片持续报错，菜单项仍置灰提示。
+        // 选中的是不可用底图（离线 / 无 tk / tk 失效且无自定义底图）：清空底图，避免空白瓦片持续报错。
         session.setBasemap(null, null)
-        setNotice('天地图底图不可用且暂无自定义底图，地图暂时空白；可在「底图配置」中添加内网底图。')
+        setNotice(`天地图底图不可用且暂无自定义底图，地图暂时空白。${activeNow.disabledReason ?? ''}`)
       } else {
         applyBasemap(session, valid)
       }
@@ -1969,17 +2045,7 @@ export function MapPanel(props: MapPanelProps) {
           previous.type === basemap.type &&
           previous.layer === basemap.layer &&
           previous.tileMatrixSet === basemap.tileMatrixSet
-        if (!unchanged) {
-          // 元数据探测加 8 秒超时：内网地址不可达时若挂起，会让用户感觉“无法添加”。
-          // 超时产生 AbortError，已被 isNetworkError 视为可降级的网络错误，保存照常进行。
-          const controller = new AbortController()
-          const timer = setTimeout(() => controller.abort(), 8000)
-          try {
-            await validateCustomBasemap(basemap, controller.signal)
-          } finally {
-            clearTimeout(timer)
-          }
-        }
+        if (!unchanged) await validateCustomBasemap(basemap)
       }
       const response = await bridge.saveConfig({
         ...(input.key ? { tianditu: { key: input.key, enabled: true } } : {}),
@@ -2387,7 +2453,7 @@ export function MapPanel(props: MapPanelProps) {
     setBusy(true)
     setDialogError(null)
     try {
-      const probe = await bridge.probePath(entry.absolutePath)
+      const probe = await bridge.probePath(entry.absolutePath, currentSessionId())
       if (!probe.ok || !probe.descriptor) throw new Error(probe.error?.message ?? '无法识别格式')
       const descriptor: GeoLayerDescriptor = {
         ...probe.descriptor,

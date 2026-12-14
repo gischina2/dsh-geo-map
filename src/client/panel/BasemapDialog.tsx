@@ -15,6 +15,9 @@ export interface BasemapDialogProps {
   onClose: () => void
 }
 
+/** 与 host sanitizeBasemaps 的 30 条上限保持一致，避免“加了却被静默截断”。 */
+const MAX_BASEMAPS = 30
+
 function newId(): string {
   const suffix = Math.random().toString(36).slice(2, 8)
   return `bm-${Date.now().toString(36)}-${suffix}`
@@ -38,6 +41,9 @@ export function BasemapDialog(props: BasemapDialogProps) {
     const trimmedName = name.trim()
     const trimmedUrl = url.trim()
     if (trimmedName === '') return setLocalError('请填写底图名称')
+    if (basemaps.length >= MAX_BASEMAPS) {
+      return setLocalError(`最多支持 ${MAX_BASEMAPS} 个自定义底图，请先移除不需要的底图`)
+    }
     if (!/^https?:\/\//i.test(trimmedUrl)) return setLocalError('底图地址必须以 http:// 或 https:// 开头')
     if (type === 'wmts' && layer.trim() === '' && !/\{(level|col|row|z|x|y)\}/i.test(trimmedUrl)) {
       return setLocalError('WMTS 底图需要填写 Layer，或直接填写含 {level}/{col}/{row} 的模板地址')
@@ -201,7 +207,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
         createElement('span', { className: 'dsh-geo-bm-keylabel' }, '天地图 tk'),
         input(
           key,
-          props.keyMasked ? `当前 ${props.keyMasked}，留空不修改` : '输入天地图 tk',
+          props.keyMasked ? `当前 ${props.keyMasked}，留空不修改` : '未配置 tk：请输入自己申请的天地图密钥',
           setKey,
           true,
         ),
@@ -289,7 +295,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
           { className: 'dsh-geo-row is-start' },
           createElement(
             'button',
-            { className: 'dsh-geo-btn', disabled: validating, onClick: () => void addBasemap() },
+            { className: 'dsh-geo-btn', disabled: validating || basemaps.length >= MAX_BASEMAPS, onClick: () => void addBasemap() },
             validating ? '校验中…' : '添加到底图列表',
           ),
         ),

@@ -23,8 +23,6 @@ export interface TiandituConfig {
 export interface OfflineConfig {
   /** When false, the Tianditu basemap is disabled even if a key exists. */
   allowOnlineBasemap: boolean
-  /** Local fallback basemap: 'none' | 'grid'. */
-  fallbackBasemap: 'none' | 'grid'
 }
 
 export type CustomBasemapType = 'wmts' | 'xyz' | 'tms' | 'mapserver' | 'imageserver'
