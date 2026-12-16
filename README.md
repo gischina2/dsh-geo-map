@@ -70,7 +70,7 @@ dsh plugin add dsh-geo-map
 To pin a version:
 
 ```sh
-dsh plugin add dsh-geo-map@0.5.0
+dsh plugin add dsh-geo-map@0.6.0
 ```
 
 Alternatively install directly from GitHub:
