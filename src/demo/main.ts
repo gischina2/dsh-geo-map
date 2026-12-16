@@ -4,7 +4,7 @@ import { MapPanel } from '@client/panel/MapPanel'
 import { createDemoBridge } from '@client/hostBridge'
 import { installPanelStyles } from '@client/panel/styles'
 
-installPanelStyles()
+installPanelStyles('/fonts')
 
 const container = document.getElementById('app')
 if (!container) throw new Error('#app not found')

@@ -11,6 +11,23 @@ export interface BasemapItem {
   disabledReason?: string
 }
 
+/** 底部信息条展示的视图状态（坐标与范围统一转为 WGS84 经纬度）。 */
+export interface ViewState {
+  zoom: number
+  longitude: number | null
+  latitude: number | null
+  /** 视点高度（米）。二维视图用可视范围估算，三维取相机海拔。 */
+  altitude: number | null
+  /** 方位角（度，0 = 正北）。 */
+  heading: number
+  /** 俯仰角（度，0 = 垂直俯视）。 */
+  tilt: number
+  /** 可视范围 [xmin, ymin, xmax, ymax]（WGS84 经纬度）。 */
+  bbox: [number, number, number, number] | null
+  /** 显示坐标系：三维为 Globe，二维为 EPSG 编号。 */
+  crs: string
+}
+
 export interface MapSessionOptions {
   arcgis: ArcgisModule
   container: HTMLElement
@@ -23,21 +40,12 @@ export interface MapSessionOptions {
    * which leaves MapView.when() pending forever.
    */
   initialBasemap?: { base: unknown | null; annotation: unknown | null }
-  /** Entries of the basemap switcher: two Tianditu defaults plus custom ones. */
+  /** 天地图底图是否可用（由面板在底图菜单中展示）。 */
   basemapItems?: BasemapItem[]
   /** Id of the active entry, e.g. `vec`, `img`, `custom:<id>`. */
   basemapKind?: string
-  /** Invoked when the user picks a basemap from the switcher. */
-  onBasemapSelect?: (id: string) => void
-  /** Current 2D/3D preference, highlighted in the view-mode switcher. */
-  viewMode?: 'auto' | '2d' | '3d'
-  /** Invoked when the user picks 自动 / 2D / 3D from the view-mode switcher. */
-  onViewModeSelect?: (mode: 'auto' | '2d' | '3d') => void
-  /**
-   * Custom layer panel element (data-source grouped). When omitted the default
-   * ArcGIS LayerList is used.
-   */
-  layerPanelElement?: HTMLElement
+  /** Invoked when the view state changes, used by the bottom info bar. */
+  onViewStateChange?: (state: ViewState) => void
 }
 
 export interface MapSession {
@@ -46,16 +54,27 @@ export interface MapSession {
   view: any
   viewType: '2d' | '3d'
   setBasemap(base: any | null, annotation: any | null): void
-  /** Rebuild the basemap switcher after custom basemaps are added or removed. */
-  updateBasemapMenu(items: BasemapItem[], activeId: string): void
-  /** Re-highlight the view-mode switcher after the mode changes. */
-  updateViewMode(mode: 'auto' | '2d' | '3d'): void
+  zoomIn(): void
+  zoomOut(): void
+  goHome(): void
+  /** 3D only: toggle between pan and rotate navigation. */
+  toggleNavigationMode(): void
+  /** 3D only: current navigation mode. */
+  navigationMode(): 'pan' | 'rotate'
+  /** 3D only: reset camera heading/orientation to north-up. */
+  resetOrientation(): void
   addLayer(layer: any): void
   removeLayer(layer: any): void
   /** Re-apply draw order for operational layers (basemap stays at the bottom). */
   reorderLayers(layers: any[]): void
   zoomToBBox(bbox?: BBox): Promise<void>
   zoomToLayer(layer: any): Promise<void>
+  /**
+   * 按属性表行号高亮图层要素（行号对应数据源原始顺序）；传入空数组清除高亮。
+   * 单个要素时同时将视图定位到该要素。
+   */
+  highlightFeatures(layer: any, indices: number[]): Promise<void>
+  clearHighlight(): void
   resize(): void
   destroy(): void
 }
@@ -84,6 +103,114 @@ export function pickViewType(descriptors: GeoLayerDescriptor[], requested: ViewT
       d.terrainEnabled === true,
   )
   return has3d ? '3d' : '2d'
+}
+
+const WEB_MERCATOR_LIMIT = 20037508.342789244
+
+function spatialRefWkid(sr: any): number | null {
+  const wkid = sr?.latestWkid ?? sr?.wkid
+  return typeof wkid === 'number' && Number.isFinite(wkid) ? wkid : null
+}
+
+function isGeographicWkid(wkid: number | null): boolean {
+  return wkid === 4326 || wkid === 4490 || wkid === 4269 || wkid === 4258
+}
+
+function mercatorToLngLat(x: number, y: number): [number, number] {
+  const longitude = (x / 6378137) * (180 / Math.PI)
+  const clampedY = Math.max(-WEB_MERCATOR_LIMIT, Math.min(WEB_MERCATOR_LIMIT, y))
+  const latitude = (2 * Math.atan(Math.exp(clampedY / 6378137)) - Math.PI / 2) * (180 / Math.PI)
+  return [longitude, latitude]
+}
+
+function pointToLngLat(point: any, view: any): [number, number] | null {
+  if (!point) return null
+  const x = Number.isFinite(point.x) ? point.x : point.longitude
+  const y = Number.isFinite(point.y) ? point.y : point.latitude
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  const wkid = spatialRefWkid(point.spatialReference ?? view?.spatialReference)
+  const geographic = isGeographicWkid(wkid) || (wkid == null && Math.abs(x) <= 180 && Math.abs(y) <= 90)
+  return geographic ? [x, y] : mercatorToLngLat(x, y)
+}
+
+function extentToBbox(extent: any, view: any): [number, number, number, number] | null {
+  if (!extent) return null
+  const { xmin, ymin, xmax, ymax } = extent
+  if (![xmin, ymin, xmax, ymax].every((value: unknown) => typeof value === 'number' && Number.isFinite(value))) {
+    return null
+  }
+  const wkid = spatialRefWkid(extent.spatialReference ?? view?.spatialReference)
+  const geographic =
+    isGeographicWkid(wkid) ||
+    (wkid == null &&
+      Math.abs(xmin) <= 180 &&
+      Math.abs(xmax) <= 180 &&
+      Math.abs(ymin) <= 90 &&
+      Math.abs(ymax) <= 90)
+  if (geographic) return [xmin, ymin, xmax, ymax]
+  const [west, south] = mercatorToLngLat(xmin, ymin)
+  const [east, north] = mercatorToLngLat(xmax, ymax)
+  return [west, south, east, north]
+}
+
+function readZoom(view: any): number {
+  const raw = view?.zoom
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw
+  // 无底图时视图未就绪，zoom 会停在 -1；用 scale 反推缩放级别。
+  const scale = view?.scale
+  if (typeof scale === 'number' && Number.isFinite(scale) && scale > 0) {
+    return Math.max(0, Math.log2(591657527.591555 / scale))
+  }
+  return 0
+}
+
+function readViewState(view: any, viewType: '2d' | '3d'): ViewState {
+  const center = pointToLngLat(view?.center, view)
+  const longitude = center ? center[0] : null
+  const latitude = center ? center[1] : null
+  const zoom = readZoom(view)
+
+  let heading = 0
+  let tilt = 0
+  let altitude: number | null = null
+  if (viewType === '3d') {
+    const camera = view?.camera
+    if (Number.isFinite(camera?.heading)) heading = camera.heading
+    if (Number.isFinite(camera?.tilt)) tilt = camera.tilt
+    const z = camera?.position?.z
+    if (Number.isFinite(z)) altitude = z
+  } else {
+    if (Number.isFinite(view?.rotation)) heading = view.rotation
+    tilt = 0
+  }
+  if (altitude == null) {
+    // 二维 MapView 没有相机高度：用可视范围高度估算视点高度。
+    const extent = view?.extent
+    if (extent && Number.isFinite(extent.ymin) && Number.isFinite(extent.ymax)) {
+      const height = Math.abs(extent.ymax - extent.ymin)
+      const latRad = ((latitude ?? 0) * Math.PI) / 180
+      const groundHeight = height * Math.cos(latRad)
+      // 垂直视场按 55° 估算：视点高度 ≈ 可视地面高度 / (2 tan(fov/2))
+      const fov = (55 * Math.PI) / 180
+      const estimate = groundHeight / (2 * Math.tan(fov / 2))
+      if (Number.isFinite(estimate) && estimate > 0) altitude = estimate
+    }
+  }
+
+  const wkid = spatialRefWkid(view?.spatialReference)
+  const crs =
+    viewType === '3d' ? 'Globe' : `EPSG:${wkid === 102100 || wkid === 102113 ? 3857 : (wkid ?? 3857)}`
+
+  return {
+    zoom,
+    longitude,
+    latitude,
+    altitude,
+    heading: ((heading % 360) + 360) % 360,
+    tilt,
+    bbox: extentToBbox(view?.extent, view),
+    crs,
+  }
 }
 
 export async function createMapSession(options: MapSessionOptions): Promise<MapSession> {
@@ -139,116 +266,12 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
   // 注意：不要在无底图（首次未配置 tk）时 await view.when()。
   // Map 没有空间参考时视图初始化会一直挂起，导致会话永远不就绪，
   // 之后保存 Key 也无法把底图加进来。控件可以在视图就绪前添加。
-  const widgets = [new arcgis.Zoom({ view }), new arcgis.Home({ view })]
-  if (viewType === '3d') {
-    // 三维导航：平移/旋转模式切换 + 指南针（重置地图方向），放在缩放按钮下方。
-    widgets.push(new arcgis.NavigationToggle({ view }))
-    widgets.push(new arcgis.Compass({ view }))
-  }
-  for (const widget of widgets) view.ui.add(widget, 'top-left')
-
-  const layerList = new arcgis.Expand({
-    view,
-    content: options.layerPanelElement ?? new arcgis.LayerList({ view }),
-    expanded: false,
-    group: 'top-right',
-    expandIcon: 'layers',
-    expandTooltip: '图层管理',
-  })
-
-  const basemapPanel = document.createElement('div')
-  basemapPanel.className = 'dsh-geo-basemap-expand'
-  const renderBasemapMenu = (items: BasemapItem[], activeId: string) => {
-    basemapPanel.textContent = ''
-    for (const item of items) {
-      const btn = document.createElement('button')
-      const isActive = item.id === activeId
-      btn.className = `dsh-geo-menu-item${isActive ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}`
-      btn.textContent = item.label
-      if (item.disabled) {
-        btn.disabled = true
-        btn.title = item.disabledReason ?? '当前不可用'
-      } else {
-        btn.addEventListener('click', () => {
-          basemapPanel.querySelectorAll('.dsh-geo-menu-item').forEach(el => el.classList.remove('is-active'))
-          btn.classList.add('is-active')
-          options.onBasemapSelect?.(item.id)
-        })
-      }
-      basemapPanel.append(btn)
-    }
-  }
-  const initialItems = options.basemapItems?.length
-    ? options.basemapItems
-    : [
-        { id: 'vec', label: '天地图矢量' },
-        { id: 'img', label: '天地图影像' },
-      ]
-  renderBasemapMenu(initialItems, options.basemapKind ?? 'vec')
-
-  // 4.34 的 Expand.icon 是只读的，toggle 按钮实际读取 expandIcon（Calcite 图标名）。
-  // 'globe' 对应离线资产 assets/components/assets/icon/globe16|24|32.json。
-  const basemapExpand = new arcgis.Expand({
-    view,
-    content: basemapPanel,
-    expanded: false,
-    group: 'bottom-right',
-    expandIcon: 'globe',
-    expandTooltip: '底图切换',
-  })
-  view.ui.add(layerList, 'top-right')
-  view.ui.add(basemapExpand, 'bottom-right')
-
-  // 二三维切换：图层管理按钮正下方，与图层管理同样的 calcite-action 按钮，
-  // 文字直接显示当前模式（自动 / 2D / 3D），点击弹出切换菜单。
-  const viewModePanel = document.createElement('div')
-  viewModePanel.className = 'dsh-geo-viewmode-menu'
-  viewModePanel.hidden = true
-  const viewModeButton = document.createElement('button')
-  viewModeButton.type = 'button'
-  viewModeButton.className = 'dsh-geo-viewmode-btn'
-  viewModeButton.title = '二三维切换'
-  viewModeButton.setAttribute('aria-expanded', 'false')
-  const viewModeLabel = document.createElement('span')
-  viewModeLabel.className = 'dsh-geo-viewmode-label'
-  viewModeButton.append(viewModeLabel)
-  const closeViewModeMenu = () => {
-    viewModePanel.hidden = true
-    viewModeButton.setAttribute('aria-expanded', 'false')
-  }
-  const renderViewModeMenu = (mode: 'auto' | '2d' | '3d') => {
-    viewModeLabel.textContent = mode === 'auto' ? '自动' : mode === '2d' ? '2D' : '3D'
-    viewModePanel.textContent = ''
-    for (const item of [
-      { id: 'auto' as const, label: '自动', hint: '三维图层或地形 DEM 触发三维' },
-      { id: '2d' as const, label: '2D', hint: '强制二维 MapView' },
-      { id: '3d' as const, label: '3D', hint: '强制三维 SceneView' },
-    ]) {
-      const btn = document.createElement('button')
-      btn.className = `dsh-geo-menu-item${item.id === mode ? ' is-active' : ''}`
-      btn.textContent = item.label
-      btn.title = item.hint
-      btn.addEventListener('click', () => {
-        closeViewModeMenu()
-        options.onViewModeSelect?.(item.id)
-      })
-      viewModePanel.append(btn)
-    }
-  }
-  renderViewModeMenu(options.viewMode ?? 'auto')
-  viewModeButton.addEventListener('click', () => {
-    if (viewModePanel.hidden) {
-      viewModePanel.hidden = false
-      viewModeButton.setAttribute('aria-expanded', 'true')
-    } else {
-      closeViewModeMenu()
-    }
-  })
-  const viewModeWidget = document.createElement('div')
-  viewModeWidget.className = 'dsh-geo-viewmode'
-  viewModeWidget.append(viewModeButton, viewModePanel)
-  // 后 add 的控件排在图层管理下面。
-  view.ui.add(viewModeWidget, 'top-right')
+  // 控件实例只保留能力，不再挂到 view.ui：地图画面保持干净，
+  // 缩放 / 主页 / 导航模式 / 指北 / 二三维切换 / 底图切换统一由面板底部操作条驱动。
+  const zoomWidget = new arcgis.Zoom({ view })
+  const homeWidget = new arcgis.Home({ view })
+  const navigationToggle = viewType === '3d' ? new arcgis.NavigationToggle({ view }) : null
+  const compass = viewType === '3d' ? new arcgis.Compass({ view }) : null
 
   let basemapBase: any | null = initBase
   let basemapAnnotation: any | null = initAnnotation
@@ -265,6 +288,87 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
         })
   observer?.observe(container)
 
+  // 底部信息条：合并 center / zoom / extent / rotation / camera 变化，120ms 节流后上报。
+  const emitViewState = () => {
+    try {
+      options.onViewStateChange?.(readViewState(view, viewType))
+    } catch {
+      // 视图销毁过程中读取状态可能抛错，忽略。
+    }
+  }
+  let stateTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleViewState = () => {
+    if (stateTimer !== null) return
+    stateTimer = setTimeout(() => {
+      stateTimer = null
+      emitViewState()
+    }, 120)
+  }
+  const watchView = (property: string) => {
+    try {
+      return view.watch?.(property, scheduleViewState) ?? null
+    } catch {
+      // 某些视图不支持该属性（如二维没有 camera），跳过即可。
+      return null
+    }
+  }
+  const stateWatches = ['center', 'zoom', 'extent', 'rotation', 'camera']
+    .map(watchView)
+    .filter(Boolean)
+  emitViewState()
+  void Promise.resolve(view.when?.())
+    .then(() => emitViewState())
+    .catch(() => {
+      // 无底图时 view.when 可能一直挂起或被拒绝，忽略。
+    })
+
+  // 属性表选中联动：缓存图层要素（按数据源顺序），用 layerView.highlight 高亮。
+  let highlightHandle: any = null
+  let highlightSeq = 0
+  const featureCache = new WeakMap<object, Promise<{ layerView: any | null; features: any[] }>>()
+
+  const loadLayerFeatures = (layer: any): Promise<{ layerView: any | null; features: any[] }> => {
+    if (!layer || typeof layer !== 'object') return Promise.resolve({ layerView: null, features: [] })
+    const cached = featureCache.get(layer)
+    if (cached) return cached
+    const pending = (async () => {
+      try {
+        const layerView = await view.whenLayerView(layer)
+        if (!layerView) return { layerView: null, features: [] }
+        // 图层/视图刚创建或尺寸变化期间 queryFeatures 可能暂时失败或返回空，重试几次。
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            // 优先查整个图层（layerView.queryFeatures 只返回视图内的要素，会和属性表行号错位）。
+            const result = await layer.queryFeatures({ where: '1=1', outFields: ['*'], returnGeometry: true })
+            const features = result?.features ?? []
+            if (features.length > 0) return { layerView, features }
+          } catch {
+            // 稍后重试
+          }
+          await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)))
+        }
+        featureCache.delete(layer)
+        return { layerView, features: [] }
+      } catch {
+        featureCache.delete(layer)
+        return { layerView: null, features: [] }
+      }
+    })()
+    featureCache.set(layer, pending)
+    return pending
+  }
+
+  const clearHighlight = () => {
+    highlightSeq++
+    if (!highlightHandle) return
+    try {
+      highlightHandle.remove?.()
+    } catch {
+      // layerView 可能已随图层销毁
+    }
+    highlightHandle = null
+  }
+
   return {
     arcgis,
     map,
@@ -278,11 +382,43 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
       if (base) map.add(base, 0)
       if (annotation) map.add(annotation, base ? 1 : 0)
     },
-    updateBasemapMenu(items, activeId) {
-      renderBasemapMenu(items, activeId)
+    zoomIn() {
+      try {
+        zoomWidget.viewModel?.zoomIn?.()
+      } catch {
+        // 视图尚未就绪时忽略
+      }
     },
-    updateViewMode(mode) {
-      renderViewModeMenu(mode)
+    zoomOut() {
+      try {
+        zoomWidget.viewModel?.zoomOut?.()
+      } catch {
+        // 视图尚未就绪时忽略
+      }
+    },
+    goHome() {
+      try {
+        homeWidget.viewModel?.go?.()
+      } catch {
+        // 视图尚未就绪时忽略
+      }
+    },
+    toggleNavigationMode() {
+      try {
+        navigationToggle?.toggle?.()
+      } catch {
+        // 非三维或视图未就绪时忽略
+      }
+    },
+    navigationMode() {
+      return navigationToggle?.viewModel?.navigationMode === 'rotate' ? 'rotate' : 'pan'
+    },
+    resetOrientation() {
+      try {
+        compass?.viewModel?.reset?.()
+      } catch {
+        // 非三维或视图未就绪时忽略
+      }
     },
     addLayer(layer) {
       map.add(layer)
@@ -314,11 +450,83 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
       }
       if (layer?.fullExtent) await view.goTo(layer.fullExtent)
     },
+    async highlightFeatures(layer, indices) {
+      clearHighlight()
+      const seq = highlightSeq
+      const unique = [...new Set(indices)].filter(index => Number.isInteger(index) && index >= 0)
+      if (unique.length === 0) return
+      const { layerView, features } = await loadLayerFeatures(layer)
+      if (seq !== highlightSeq || !layerView || features.length === 0) return
+      const picked = unique.map(index => features[index]).filter(Boolean)
+      if (picked.length === 0) return
+      let handle: any = null
+      try {
+        handle = layerView.highlight(picked)
+      } catch {
+        return
+      }
+      if (seq !== highlightSeq) {
+        try {
+          handle?.remove?.()
+        } catch {
+          // 已被后续选择替换
+        }
+        return
+      }
+      highlightHandle = handle
+      if (picked.length !== 1) return
+      const geometry = picked[0]?.geometry
+      if (!geometry) return
+      try {
+        if (geometry.type === 'point') {
+          // 无底图时 MapView 的 zoom 目标可能不生效，改用点周围的小范围 Extent 定位。
+          const x = Number.isFinite(geometry.x) ? geometry.x : geometry.longitude
+          const y = Number.isFinite(geometry.y) ? geometry.y : geometry.latitude
+          const wkid = spatialRefWkid(geometry.spatialReference ?? view.spatialReference) ?? 3857
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            const half = isGeographicWkid(wkid) ? 0.04 : 4500
+            const extent = new arcgis.Extent({
+              xmin: x - half,
+              ymin: y - half,
+              xmax: x + half,
+              ymax: y + half,
+              spatialReference: { wkid },
+            })
+            await view.goTo(extent, { duration: 350 })
+          } else {
+            await view.goTo({ center: geometry }, { duration: 350 })
+          }
+        } else {
+          await view.goTo(geometry, { duration: 350 })
+        }
+      } catch {
+        // 视图未就绪或无法定位时保留高亮即可
+      }
+    },
+    clearHighlight,
     resize() {
       view.resize()
     },
     destroy() {
       observer?.disconnect()
+      if (stateTimer !== null) {
+        clearTimeout(stateTimer)
+        stateTimer = null
+      }
+      for (const watch of stateWatches) {
+        try {
+          ;(watch as any)?.remove?.()
+        } catch {
+          // watch may already be removed with the view
+        }
+      }
+      for (const widget of [zoomWidget, homeWidget, navigationToggle, compass]) {
+        try {
+          widget?.destroy?.()
+        } catch {
+          // widget may already be destroyed with the view
+        }
+      }
       try {
         view.destroy()
         map.destroy()

@@ -13,10 +13,12 @@ import {
   supportsWebGL2,
   type BasemapItem,
   type MapSession,
+  type ViewState,
 } from '../map/view'
 import { createBasemapLayers, validateCustomBasemap } from '../tianditu'
 import { geoProbe } from '../probe/geoProbe'
 import { BasemapDialog } from './BasemapDialog'
+import { AttributeTable } from './AttributeTable'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -40,6 +42,12 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 function errorText(error: unknown): string {
   return toGeoError(error).message
+}
+
+function formatInfoAltitude(meters: number): string {
+  if (!Number.isFinite(meters)) return '—'
+  if (meters >= 1000) return `${Math.round(meters / 1000).toLocaleString('en-US')} km`
+  return `${Math.round(meters)} m`
 }
 
 /**
@@ -142,12 +150,6 @@ const ICON_JSON = [
   'M9.9 3.2c1.3 0 1.9.8 1.9 1.9v1.3c0 .9.5 1.4 1.4 1.6-.9.2-1.4.7-1.4 1.6V11c0 1-.6 1.8-1.9 1.8',
 ]
 
-const ICON_BASEMAP = [
-  'M2.2 4.6 5.8 3.2l4.4 1.4 3.6-1.4v8.2l-3.6 1.4-4.4-1.4-3.6 1.4V4.6Z',
-  'M5.8 3.2v8.2',
-  'M10.2 4.6v8.2',
-]
-
 const ICON_UPLOAD = [
   'M8 3.6v6.9',
   'M5.3 6.3 8 3.6l2.7 2.7',
@@ -160,6 +162,85 @@ const ICON_FOLDER = [
 
 /* 拖拽手柄（三条竖线），仅绘制顺序视图可拖拽时显示 */
 const ICON_GRIP = ['M5 3v10', 'M8 3v10', 'M11 3v10']
+
+/* 布局与配色工具条图标 */
+const ICON_ADD = ['M8 3v10', 'M3 8h10']
+
+const ICON_LAYERS = [
+  'M8 2.2 13.8 5 8 7.8 2.2 5Z',
+  'M2.2 8 8 10.8 13.8 8',
+  'M2.2 11 8 13.8 13.8 11',
+]
+const ICON_STYLE = [
+  'M8 2s4 4.1 4 6.6A4 4 0 0 1 4 8.6C4 6.1 8 2 8 2Z',
+  'M6.2 10.6c.4 1 1.1 1.6 2 1.8',
+]
+const ICON_TRASH = ['M2.8 4.3h10.4', 'M6 4.3V2.6h4v1.7', 'M4.4 4.3l.6 9.1h6l.6-9.1']
+const ICON_EYE = [
+  'M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z',
+  'M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z',
+]
+const ICON_EYE_OFF = [
+  'M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z',
+  'M2.5 2.5l11 11',
+]
+/* 底部操作条：地图控件图标 */
+const ICON_BASEMAP_SWITCH = [
+  'M8 2.2a5.8 5.8 0 1 0 0 11.6A5.8 5.8 0 0 0 8 2.2Z',
+  'M2.4 8h11.2',
+  'M8 2.2c2.2 1.8 2.2 9.8 0 11.6',
+  'M8 2.2c-2.2 1.8-2.2 9.8 0 11.6',
+]
+const ICON_ZOOM_IN = [
+  'M6.8 2.6a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4Z',
+  'M10 10l3.4 3.4',
+  'M6.8 4.9v3.8',
+  'M4.9 6.8h3.8',
+]
+const ICON_ZOOM_OUT = [
+  'M6.8 2.6a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4Z',
+  'M10 10l3.4 3.4',
+  'M4.9 6.8h3.8',
+]
+const ICON_HOME = [
+  'M2.4 7.8 8 2.8l5.6 5',
+  'M4.2 6.6v6.4h7.6V6.6',
+]
+const ICON_PAN = [
+  'M8 2v12',
+  'M2 8h12',
+  'M6.2 3.8 8 2l1.8 1.8',
+  'M6.2 12.2 8 14l1.8-1.8',
+  'M3.8 6.2 2 8l1.8 1.8',
+  'M12.2 6.2 14 8l-1.8 1.8',
+]
+const ICON_ROTATE = ['M13 8a5 5 0 1 1-1.6-3.6', 'M13.2 2.6v3.2H10']
+const ICON_COMPASS = [
+  'M8 2.2a5.8 5.8 0 1 0 0 11.6A5.8 5.8 0 0 0 8 2.2Z',
+  'M10.4 5.6 9.1 9.1 5.6 10.4 6.9 6.9Z',
+]
+
+/* 主题切换图标：按钮用日月混合，菜单项用自动/浅色/深色 */
+const ICON_THEME = [
+  'M8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z',
+  'M8 1.4v1.6', 'M8 13v1.6', 'M1.4 8h1.6', 'M13 8h1.6',
+  'M3.3 3.3l1.2 1.2', 'M11.5 11.5l1.2 1.2', 'M12.7 3.3l-1.2 1.2', 'M4.5 11.5l-1.2 1.2',
+]
+const ICON_THEME_AUTO = ['M2.4 3h11.2v7.6H2.4z', 'M6.3 12.8h3.4', 'M8 10.6v2.2']
+const ICON_THEME_LIGHT = ICON_THEME
+const ICON_THEME_DARK = ['M12.6 9.5A5.2 5.2 0 0 1 6.5 3.4 5.4 5.4 0 1 0 12.6 9.5Z']
+
+type ThemeChoice = 'auto' | 'light' | 'dark'
+const THEME_STORAGE_KEY = 'dsh-geo-map.theme'
+function readThemeChoice(): ThemeChoice {
+  if (typeof localStorage === 'undefined') return 'auto'
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY)
+    return saved === 'light' || saved === 'dark' || saved === 'auto' ? (saved as ThemeChoice) : 'auto'
+  } catch {
+    return 'auto'
+  }
+}
 
 type LayerGeometry = 'point' | 'line' | 'polygon' | 'raster'
 
@@ -181,6 +262,23 @@ const GEOMETRY_GLYPHS: Record<LayerGeometry, string[]> = {
   line: GLYPH_LINE,
   polygon: GLYPH_POLYGON,
   raster: GLYPH_RASTER,
+}
+
+/** 图层卡片右侧的短类型标签（参照 GeoLibre 的 layerTypeLabel）。 */
+const LAYER_TYPE_LABEL: Record<SourceType, string> = {
+  geojson: 'GeoJSON',
+  shapefile: 'SHP',
+  filegdb: 'GDB',
+  csv: 'CSV',
+  geotiff: 'TIFF',
+  xyz: 'XYZ',
+  wms: 'WMS',
+  wmts: 'WMTS',
+  tiles3d: '3D Tiles',
+  mapserver: 'ArcGIS',
+  featureserver: 'ArcGIS',
+  imageserver: 'ArcGIS',
+  sceneserver: 'ArcGIS',
 }
 
 function layerGlyph(descriptor: GeoLayerDescriptor, geometry?: LayerGeometry): string[] {
@@ -740,6 +838,7 @@ export function MapPanel(props: MapPanelProps) {
   const [exportingId, setExportingId] = useState<string | null>(null)
   const [exportMenuId, setExportMenuId] = useState<string | null>(null)
   const [stylingId, setStylingId] = useState<string | null>(null)
+  const [attrTableId, setAttrTableId] = useState<string | null>(null)
   const [layerView, setLayerView] = useState<'drawing' | 'source'>('drawing')
   const [jsonTab, setJsonTab] = useState<'edit' | 'help'>('edit')
   const [layerMenu, setLayerMenu] = useState<{ id: string; left: number; top: number } | null>(null)
@@ -756,11 +855,6 @@ export function MapPanel(props: MapPanelProps) {
   const [layerStates, setLayerStates] = useState<
     Record<string, { state: 'loading' | 'loaded' | 'failed'; message?: string; geometry?: LayerGeometry }>
   >({})
-  const layerPanelRef = useRef<HTMLDivElement | null>(null)
-  if (!layerPanelRef.current && typeof document !== 'undefined') {
-    layerPanelRef.current = document.createElement('div')
-    layerPanelRef.current.className = 'dsh-geo-layer-panel'
-  }
   const hiddenRef = useRef<Set<string>>(new Set())
   const [sessionReady, setSessionReady] = useState(false)
   const [layersReady, setLayersReady] = useState(false)
@@ -777,6 +871,21 @@ export function MapPanel(props: MapPanelProps) {
   const [theme, setTheme] = useState<'light' | 'dark'>(
     () => (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'),
   )
+  // 新布局：宽面板三栏常驻，窄面板左右抽屉；按钮与对应面板互斥显示。
+  const [layersOpen, setLayersOpen] = useState(false)
+  const [styleOpen, setStyleOpen] = useState(false)
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(readThemeChoice)
+  const [themeMenu, setThemeMenu] = useState<{ left: number; top: number } | null>(null)
+  const themeMenuRef = useRef<HTMLDivElement | null>(null)
+  const [addMenu, setAddMenu] = useState<{ left: number; top: number } | null>(null)
+  const addMenuRef = useRef<HTMLDivElement | null>(null)
+  const [basemapMenu, setBasemapMenu] = useState<{ left: number; top: number } | null>(null)
+  const basemapMenuRef = useRef<HTMLDivElement | null>(null)
+  const [viewModeMenu, setViewModeMenu] = useState<{ left: number; top: number } | null>(null)
+  const viewModeMenuRef = useRef<HTMLDivElement | null>(null)
+  const [navMode, setNavMode] = useState<'pan' | 'rotate'>('pan')
+  const [viewState, setViewState] = useState<ViewState | null>(null)
+  const [styleSectionOpen, setStyleSectionOpen] = useState(true)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -813,9 +922,12 @@ export function MapPanel(props: MapPanelProps) {
     } catch {
       // 隐私模式下不可写，忽略。
     }
-    sessionRef.current?.updateViewMode(viewMode)
   }, [viewMode])
   const viewType = useMemo(() => pickViewType(descriptors, viewMode), [descriptors, viewMode])
+  // 视图重建后 ArcGIS 的导航模式会回到平移，面板状态同步复位。
+  useEffect(() => {
+    setNavMode('pan')
+  }, [viewType, sessionVersion])
   // 自动模式下，三维图层/地形会把整个面板提升为 SceneView；给用户一条说明。
   const viewNoticeRef = useRef<string | null>(null)
   useEffect(() => {
@@ -833,7 +945,7 @@ export function MapPanel(props: MapPanelProps) {
     if (viewType === '3d' && has3d) {
       if (viewNoticeRef.current !== '3d') {
         viewNoticeRef.current = '3d'
-        setNotice('检测到三维图层或地形，已自动切换到三维视图；可在顶部视图按钮切回二维。')
+        setNotice('检测到三维图层或地形，已自动切换到三维视图；可在底部操作条切回二维。')
       }
     } else if (viewNoticeRef.current === '3d') {
       viewNoticeRef.current = '2d'
@@ -1065,6 +1177,103 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [symbolMenu])
 
+  useEffect(() => {
+    if (typeof localStorage === 'undefined') return
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeChoice)
+    } catch {
+      // 隐私模式下写入失败不影响使用。
+    }
+  }, [themeChoice])
+
+  // 主题下拉：点击外部、Esc、滚动或窗口缩放时关闭。
+  useEffect(() => {
+    if (!themeMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!themeMenuRef.current?.contains(event.target as Node)) setThemeMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setThemeMenu(null)
+    }
+    const onScrollOrResize = () => setThemeMenu(null)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [themeMenu])
+
+  // 添加数据下拉：点击外部、Esc、滚动或窗口缩放时关闭。
+  useEffect(() => {
+    if (!addMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!addMenuRef.current?.contains(event.target as Node)) setAddMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAddMenu(null)
+    }
+    const onScrollOrResize = () => setAddMenu(null)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [addMenu])
+
+  // 底图切换下拉：点击外部、Esc、滚动或窗口缩放时关闭。
+  useEffect(() => {
+    if (!basemapMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!basemapMenuRef.current?.contains(event.target as Node)) setBasemapMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBasemapMenu(null)
+    }
+    const onScrollOrResize = () => setBasemapMenu(null)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [basemapMenu])
+
+  // 二三维切换下拉：点击外部、Esc、滚动或窗口缩放时关闭。
+  useEffect(() => {
+    if (!viewModeMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (!viewModeMenuRef.current?.contains(event.target as Node)) setViewModeMenu(null)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setViewModeMenu(null)
+    }
+    const onScrollOrResize = () => setViewModeMenu(null)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [viewModeMenu])
+
   // 右侧边栏按会话渲染，祖先节点上带有当前会话 id；工作区与图层都按它隔离。
   function currentSessionId(): string | undefined {
     const owner = containerRef.current?.closest('[data-sidebar-right-session]')
@@ -1187,6 +1396,7 @@ export function MapPanel(props: MapPanelProps) {
 
     rememberViewPosition()
     setSessionReady(false)
+    setViewState(null)
     layersRef.current.clear()
     terrainRef.current = null
     sessionRef.current?.destroy()
@@ -1218,12 +1428,7 @@ export function MapPanel(props: MapPanelProps) {
           center: viewCenterRef.current,
           zoom: viewZoomRef.current,
           initialBasemap,
-          basemapItems: basemapItemsRef.current,
-          basemapKind: basemapIdRef.current,
-          onBasemapSelect: id => selectBasemap(id),
-          viewMode,
-          onViewModeSelect: mode => setViewMode(mode),
-          layerPanelElement: layerPanelRef.current ?? undefined,
+          onViewStateChange: value => setViewState(value),
         })
         if (cancelled) {
           session.destroy()
@@ -1275,7 +1480,6 @@ export function MapPanel(props: MapPanelProps) {
     }
     const session = sessionRef.current
     if (session && sessionVersion > 0) {
-      session.updateBasemapMenu(items, valid)
       const activeNow = items.find(item => item.id === valid)
       if (activeNow?.disabled) {
         // 选中的是不可用底图（离线 / 无 tk / tk 失效且无自定义底图）：清空底图，避免空白瓦片持续报错。
@@ -1989,6 +2193,15 @@ export function MapPanel(props: MapPanelProps) {
     setDraggedId(id)
     setDragOverPos(null)
     event.dataTransfer.effectAllowed = 'move'
+    // 以整张卡片作为拖拽预览图，避免只显示手柄图标。
+    const card = event.currentTarget.closest('.dsh-geo-layer-item')
+    if (card) {
+      try {
+        event.dataTransfer.setDragImage(card, 16, 16)
+      } catch {
+        // 某些环境不支持自定义拖拽图，忽略即可。
+      }
+    }
     try {
       event.dataTransfer.setData('text/plain', id)
     } catch {
@@ -2508,16 +2721,20 @@ export function MapPanel(props: MapPanelProps) {
     title: string
     label: string
     paths: string | string[]
-    onClick: () => void
+    onClick: (event: { currentTarget: HTMLElement }) => void
     accent?: boolean
+    active?: boolean
+    disabled?: boolean
+    panelKey?: 'layers' | 'style'
+    extraClass?: string
   }) =>
     createElement(
       'button',
       {
-        className: `dsh-geo-tool${opts.accent ? ' is-accent' : ''}`,
+        className: `dsh-geo-tool${opts.accent ? ' is-accent' : ''}${opts.active ? ' is-active' : ''}${opts.panelKey ? ` dsh-geo-tool-${opts.panelKey}` : ''}${opts.extraClass ? ` ${opts.extraClass}` : ''}`,
         title: opts.title,
         'aria-label': opts.title,
-        disabled: busy,
+        disabled: busy || Boolean(opts.disabled),
         onClick: opts.onClick,
       },
       icon(opts.paths, 15),
@@ -2585,7 +2802,6 @@ export function MapPanel(props: MapPanelProps) {
     const renderer = item.renderer
     const simpleColor = !renderer || renderer.type === 'simple'
     const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
-    const opacity = Math.round((item.opacity ?? 1) * 100)
     // 符号选择：按已加载图层的几何类型给出点/线/面常用符号。
     const geometry = layerStates[item.id]?.geometry
     const symbolConfig = geometry === 'raster' || !geometry ? null : SYMBOL_OPTIONS[geometry]
@@ -2642,19 +2858,6 @@ export function MapPanel(props: MapPanelProps) {
         onChange: (event: { target: { value: string } }) =>
           updateLayerStyle(item.id, { color: event.target.value }),
       }),
-      createElement('span', { className: 'dsh-geo-style-label' }, '透明度'),
-      createElement('input', {
-        type: 'range',
-        className: 'dsh-geo-range',
-        min: 0,
-        max: 100,
-        step: 5,
-        value: String(opacity),
-        title: '图层透明度',
-        onChange: (event: { target: { value: string } }) =>
-          updateLayerStyle(item.id, { opacity: Number(event.target.value) / 100 }),
-      }),
-      createElement('span', { className: 'dsh-geo-style-value' }, `${opacity}%`),
       ...(item.sourceType === 'geotiff' || item.sourceType === 'imageserver'
         ? [
             createElement('span', { className: 'dsh-geo-style-label', key: 'raster-role-label' }, '数据用途'),
@@ -2707,18 +2910,76 @@ export function MapPanel(props: MapPanelProps) {
     )
   }
 
+  /** 样式面板仅由图层「···」菜单触发：同一图层再次点击则收起。 */
+  const toggleStylePanel = (id: string) => {
+    if (stylingId === id && styleOpen) {
+      setStyleOpen(false)
+      return
+    }
+    setThemeMenu(null)
+    setAddMenu(null)
+    setBasemapMenu(null)
+    setViewModeMenu(null)
+    setExportMenuId(null)
+    setLayerMenu(null)
+    setStylingId(id)
+    setStyleOpen(true)
+  }
+
   const openLayerMenu = (id: string, event: { currentTarget: HTMLElement }) => {
     if (layerMenu?.id === id) {
       setLayerMenu(null)
       return
     }
     const rect = event.currentTarget.getBoundingClientRect()
-    const width = 128
-    const height = 150
+    const width = 132
+    const height = 176
     const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
     const top =
       rect.bottom + height + 8 > window.innerHeight ? Math.max(8, rect.top - height - 4) : rect.bottom + 4
     setLayerMenu({ id, left, top })
+  }
+
+  /** 图层卡片底部的图标操作按钮（GeoLibre 风格：ghost 方形按钮）。 */
+  const layerCardButton = (opts: {
+    title: string
+    label: string
+    paths?: string[]
+    text?: string
+    onClick: (event: { currentTarget: HTMLElement }) => void
+    active?: boolean
+    danger?: boolean
+    extraClass?: string
+  }) =>
+    createElement(
+      'button',
+      {
+        type: 'button',
+        className: `dsh-geo-card-btn${opts.active ? ' is-active' : ''}${opts.danger ? ' is-danger' : ''}${opts.extraClass ? ` ${opts.extraClass}` : ''}`,
+        title: opts.title,
+        'aria-label': opts.label,
+        'aria-pressed': opts.active,
+        onClick: opts.onClick,
+      },
+      opts.paths ? icon(opts.paths, 14) : opts.text,
+    )
+
+  /** GeoLibre 风格图层色块：按几何类型 + 渲染颜色显示点/线/面，栅格回退为类型图标。 */
+  const renderLayerSwatch = (item: GeoLayerDescriptor, geometry?: LayerGeometry) => {
+    if (!geometry || geometry === 'raster') {
+      return createElement(
+        'span',
+        { className: 'dsh-geo-layer-icon', title: item.sourceType },
+        icon(layerGlyph(item, geometry), 13),
+      )
+    }
+    const renderer = item.renderer
+    const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
+    return createElement(
+      'span',
+      { className: `dsh-geo-swatch is-${geometry}`, title: item.sourceType, 'aria-hidden': true },
+      createElement('span', { className: 'dsh-geo-swatch-mark', style: { background: color } }),
+    )
   }
 
   const renderLayerRow = (
@@ -2728,8 +2989,11 @@ export function MapPanel(props: MapPanelProps) {
     const state = layerStates[item.id]
     const hidden = hiddenIds.has(item.id)
     const title = item.title ?? sourceNameOf(item)
+    const styleActive = stylingId === item.id && styleOpen
+    const opacity = Math.min(1, Math.max(0, item.opacity ?? 1))
     const rowClasses = [
       'dsh-geo-layer-item',
+      styleActive ? 'is-active-row' : '',
       hidden ? 'is-hidden' : '',
       options?.draggable && draggedId === item.id ? 'is-dragging' : '',
       options?.draggable && dragOverPos === options.index ? 'is-drop-before' : '',
@@ -2737,13 +3001,11 @@ export function MapPanel(props: MapPanelProps) {
     ]
       .filter(Boolean)
       .join(' ')
+    // 仅左侧手柄可发起拖拽，避免滑块、按钮、重命名输入框等交互被 HTML5 拖拽抢占。
     const dragProps = options?.draggable
       ? {
-          draggable: true,
-          onDragStart: (event: DragEventLike) => handleDragStart(event, item.id),
           onDragOver: (event: DragEventLike) => handleDragOver(event, options.index ?? 0),
           onDrop: (event: DragEventLike) => handleDrop(event),
-          onDragEnd: handleDragEnd,
         }
       : {}
     return createElement(
@@ -2755,8 +3017,15 @@ export function MapPanel(props: MapPanelProps) {
         options?.draggable
           ? createElement(
               'span',
-              { className: 'dsh-geo-grip', title: '拖拽调整绘制顺序', 'aria-hidden': true },
-              icon(ICON_GRIP, 12),
+              {
+                className: 'dsh-geo-grip',
+                title: '拖拽调整绘制顺序',
+                'aria-hidden': true,
+                draggable: true,
+                onDragStart: (event: DragEventLike) => handleDragStart(event, item.id),
+                onDragEnd: handleDragEnd,
+              },
+              icon(ICON_GRIP, 14),
             )
           : null,
         state && state.state !== 'loaded'
@@ -2764,12 +3033,19 @@ export function MapPanel(props: MapPanelProps) {
               className: `dsh-geo-state is-${state.state}`,
               title: state.state === 'failed' ? state.message ?? '图层加载失败' : '图层加载中',
             })
-          : createElement('span', { className: 'dsh-geo-state is-idle', 'aria-hidden': true }),
+          : null,
         createElement(
-          'span',
-          { className: 'dsh-geo-layer-icon', title: item.sourceType },
-          icon(layerGlyph(item, state?.geometry), 12),
+          'button',
+          {
+            type: 'button',
+            className: `dsh-geo-icon-btn dsh-geo-eye${hidden ? ' is-off' : ''}`,
+            title: hidden ? '显示图层' : '隐藏图层',
+            'aria-label': hidden ? '显示图层' : '隐藏图层',
+            onClick: () => toggleVisible(item.id),
+          },
+          icon(hidden ? ICON_EYE_OFF : ICON_EYE, 14),
         ),
+        renderLayerSwatch(item, state?.geometry),
         renaming?.id === item.id
           ? createElement('input', {
               className: 'dsh-geo-rename',
@@ -2793,37 +3069,52 @@ export function MapPanel(props: MapPanelProps) {
               title,
             ),
         createElement(
-          'div',
-          { className: 'dsh-geo-layer-actions' },
-          createElement(
-            'button',
-            {
-              className: `dsh-geo-icon-btn dsh-geo-eye${hidden ? ' is-off' : ''}`,
-              title: hidden ? '显示图层' : '隐藏图层',
-              'aria-label': hidden ? '显示图层' : '隐藏图层',
-              onClick: () => toggleVisible(item.id),
-            },
-            icon(
-              hidden
-                ? ['M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z', 'M2.5 2.5l11 11']
-                : [
-                    'M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8Z',
-                    'M8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z',
-                  ],
-              14,
-            ),
-          ),
-          createElement(
-            'button',
-            {
-              className: 'dsh-geo-icon-btn dsh-geo-more',
-              title: '更多操作',
-              'aria-label': '更多操作',
-              onClick: (event: { currentTarget: HTMLElement }) => openLayerMenu(item.id, event),
-            },
-            '···',
-          ),
+          'span',
+          { className: 'dsh-geo-type', title: item.sourceType },
+          LAYER_TYPE_LABEL[item.sourceType] ?? item.sourceType,
         ),
+      ),
+      createElement(
+        'div',
+        { className: 'dsh-geo-layer-opacity' },
+        createElement('span', { className: 'dsh-geo-opacity-label' }, '不透明度'),
+        createElement('input', {
+          type: 'range',
+          className: 'dsh-geo-opacity-slider',
+          min: 0,
+          max: 100,
+          step: 5,
+          value: String(Math.round(opacity * 100)),
+          title: '图层不透明度',
+          'aria-label': `${title} 不透明度`,
+          onChange: (event: { target: { value: string } }) =>
+            updateLayerStyle(item.id, { opacity: Number(event.target.value) / 100 }),
+        }),
+        createElement('span', { className: 'dsh-geo-opacity-value' }, opacity.toFixed(2)),
+      ),
+      createElement(
+        'div',
+        { className: 'dsh-geo-layer-actions' },
+        layerCardButton({
+          title: '定位到图层',
+          label: '定位到图层',
+          paths: ICON_ZOOM_IN,
+          onClick: () => zoomLayer(item.id),
+        }),
+        layerCardButton({
+          title: '更多操作',
+          label: '更多操作',
+          text: '···',
+          extraClass: 'dsh-geo-more',
+          onClick: (event: { currentTarget: HTMLElement }) => openLayerMenu(item.id, event),
+        }),
+        layerCardButton({
+          title: '移除图层',
+          label: '移除图层',
+          paths: ICON_TRASH,
+          danger: true,
+          onClick: () => removeDescriptorIds([item.id]),
+        }),
       ),
       exportMenuId === item.id
         ? createElement(
@@ -2853,7 +3144,6 @@ export function MapPanel(props: MapPanelProps) {
               : null,
           )
         : null,
-      stylingId === item.id ? renderStyleEditor(item) : null,
     )
   }
 
@@ -2907,12 +3197,20 @@ export function MapPanel(props: MapPanelProps) {
         ),
         entry(
           '样式',
-          ['M8 2s4 4.1 4 6.6A4 4 0 0 1 4 8.6C4 6.1 8 2 8 2Z'],
-          () => {
-            setExportMenuId(null)
-            setStylingId(stylingId === item.id ? null : item.id)
+          ICON_STYLE,
+          () => toggleStylePanel(item.id),
+          { title: '颜色与符号', active: stylingId === item.id && styleOpen },
+        ),
+        entry(
+          '属性表',
+          ['M2.2 3.2h11.6v9.6H2.2Z', 'M2.2 6.4h11.6', 'M6.4 3.2v9.6', 'M10.4 3.2v9.6'],
+          () => setAttrTableId(item.id),
+          {
+            disabled: !EXPORTABLE.has(item.sourceType),
+            title: EXPORTABLE.has(item.sourceType)
+              ? '查看图层属性表'
+              : `${item.sourceType} 暂不支持属性表`,
           },
-          { title: '颜色、透明度与符号', active: stylingId === item.id },
         ),
         entry(
           exportingId === item.id ? '导出中…' : '导出',
@@ -2928,12 +3226,6 @@ export function MapPanel(props: MapPanelProps) {
               ? '导出 GeoJSON 或 Shapefile'
               : `${item.sourceType} 暂不支持导出`,
           },
-        ),
-        entry(
-          '移除',
-          ['M2.8 4.3h10.4', 'M6 4.3V2.6h4v1.7', 'M4.4 4.3l.6 9.1h6l.6-9.1'],
-          () => removeDescriptorIds([item.id]),
-          { danger: true, title: '移除图层' },
         ),
       ),
       containerRef.current ?? document.body,
@@ -3047,31 +3339,18 @@ export function MapPanel(props: MapPanelProps) {
         'div',
         { className: 'dsh-geo-layer-scroll' },
         descriptors.length === 0
-          ? createElement('p', { className: 'dsh-geo-layer-empty' }, '暂无图层，可通过对话或工具条添加空间数据。')
+          ? createElement('p', { className: 'dsh-geo-layer-empty' }, '没有数据图层。请从底部工具条添加数据。')
           : layerView === 'drawing'
             ? createElement(
                 'div',
                 { className: 'dsh-geo-layer-list' },
-                [
-                  createElement(
-                    'p',
-                    { className: 'dsh-geo-layer-hint', key: 'hint' },
-                    '拖拽左侧手柄调整绘制顺序：上方图层覆盖下方。',
-                  ),
-                  ...drawingOrder.map((item, index) => renderLayerRow(item, { draggable: true, index })),
-                ],
+                drawingOrder.map((item, index) => renderLayerRow(item, { draggable: true, index })),
               )
             : createElement(
                 'div',
                 { className: 'dsh-geo-groups' },
-                [
+                layerGroups.map(group =>
                   createElement(
-                    'p',
-                    { className: 'dsh-geo-layer-hint', key: 'hint' },
-                    '同一数据源归为一组，标题直接显示数据源路径；悬停可查看完整内容。',
-                  ),
-                  ...layerGroups.map(group =>
-                    createElement(
                       'div',
                       { className: 'dsh-geo-group', key: group.key },
                       createElement(
@@ -3109,9 +3388,229 @@ export function MapPanel(props: MapPanelProps) {
                       ),
                     ),
                   ),
-                ],
               ),
       ),
+    )
+  }
+
+  const renderStylePanel = () => {
+    const item = descriptors.find(descriptor => descriptor.id === stylingId)
+    const geometry = item ? layerStates[item.id]?.geometry : undefined
+    const geometryLabel = geometry ? geometry.charAt(0).toUpperCase() + geometry.slice(1) : 'Layer'
+    return createElement(
+      'div',
+      { className: 'dsh-geo-style-panel' },
+      createElement(
+        'div',
+        { className: 'dsh-geo-side-head dsh-geo-style-head' },
+        createElement('span', null, '样式 Style'),
+        createElement('span', { className: 'dsh-geo-geom-badge' }, geometryLabel),
+        createElement(
+          'button',
+          {
+            className: 'dsh-geo-side-close',
+            title: '关闭样式面板',
+            'aria-label': '关闭样式面板',
+            onClick: () => setStyleOpen(false),
+          },
+          '×',
+        ),
+      ),
+      item
+        ? createElement('div', { className: 'dsh-geo-style-sub' }, `${item.title ?? sourceNameOf(item)} · ${item.sourceType}`)
+        : null,
+      createElement(
+        'div',
+        { className: 'dsh-geo-side-body' },
+        item
+          ? [
+              createElement(
+                'div',
+                { className: `dsh-geo-style-section${styleSectionOpen ? '' : ' is-collapsed'}`, key: 'section' },
+                createElement(
+                  'button',
+                  {
+                    className: 'dsh-geo-style-section-head',
+                    'aria-expanded': styleSectionOpen,
+                    onClick: () => setStyleSectionOpen(open => !open),
+                  },
+                  createElement('span', { className: 'dsh-geo-style-chev' }, '▾'),
+                  createElement('span', null, '符号与颜色'),
+                  createElement('span', { className: 'dsh-geo-style-sec-badge' }, 'Simple'),
+                ),
+                styleSectionOpen
+                  ? createElement(
+                      'div',
+                      { className: 'dsh-geo-style-section-body' },
+                      createElement(
+                        'p',
+                        { className: 'dsh-geo-style-empty' },
+                        '当前支持单值符号与颜色；分类/分级渲染沿用数据源自身配置。修改即时生效。',
+                      ),
+                      renderStyleEditor(item),
+                    )
+                  : null,
+              ),
+            ]
+          : createElement(
+              'p',
+              { className: 'dsh-geo-style-empty' },
+              '点击图层「···」菜单中的「样式」，即可在此调整颜色与符号。',
+            ),
+      ),
+      createElement('div', { className: 'dsh-geo-style-footer' }, '修改即时生效 · 无需应用'),
+    )
+  }
+
+  const renderThemeMenu = () => {
+    if (!themeMenu) return null
+    const entries: { id: ThemeChoice; label: string; paths: string[] }[] = [
+      { id: 'auto', label: '跟随宿主', paths: ICON_THEME_AUTO },
+      { id: 'light', label: '浅色', paths: ICON_THEME_LIGHT },
+      { id: 'dark', label: '深色', paths: ICON_THEME_DARK },
+    ]
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-theme-menu',
+          ref: themeMenuRef,
+          style: { left: themeMenu.left, top: themeMenu.top },
+        },
+        ...entries.map(entry =>
+          createElement(
+            'button',
+            {
+              key: entry.id,
+              className: `dsh-geo-theme-menu-item${themeChoice === entry.id ? ' is-active' : ''}`,
+              title: entry.label,
+              'aria-label': `主题：${entry.label}`,
+              onClick: () => {
+                setThemeChoice(entry.id)
+                setThemeMenu(null)
+              },
+            },
+            icon(entry.paths, 14),
+            createElement('span', null, entry.label),
+          ),
+        ),
+      ),
+      containerRef.current ?? document.body,
+    )
+  }
+
+  const renderAddMenu = () => {
+    if (!addMenu) return null
+    const entries: { label: string; paths: string[]; action: () => void }[] = [
+      { label: '从文件添加', paths: ICON_FILE, action: () => openDialog('file') },
+      { label: '从 URL 添加', paths: ICON_URL, action: () => openDialog('url') },
+      { label: '从工作区添加', paths: ICON_FOLDER, action: () => openDialog('workspace') },
+      { label: '从 JSON 添加', paths: ICON_JSON, action: () => openDialog('json') },
+    ]
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-add-menu',
+          ref: addMenuRef,
+          style: { left: addMenu.left, top: addMenu.top },
+        },
+        ...entries.map(entry =>
+          createElement(
+            'button',
+            {
+              key: entry.label,
+              className: 'dsh-geo-add-menu-item',
+              disabled: busy,
+              onClick: () => {
+                setAddMenu(null)
+                entry.action()
+              },
+            },
+            icon(entry.paths, 14),
+            createElement('span', null, entry.label),
+          ),
+        ),
+      ),
+      containerRef.current ?? document.body,
+    )
+  }
+
+  const renderBasemapMenu = () => {
+    if (!basemapMenu) return null
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-basemap-menu',
+          ref: basemapMenuRef,
+          style: { left: basemapMenu.left, top: basemapMenu.top },
+        },
+        ...basemapItems.map(item =>
+          createElement(
+            'button',
+            {
+              key: item.id,
+              className: `dsh-geo-menu-item${item.id === basemapId ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}`,
+              disabled: item.disabled,
+              title: item.disabled ? (item.disabledReason ?? '当前不可用') : item.label,
+              onClick: () => {
+                setBasemapMenu(null)
+                selectBasemap(item.id)
+              },
+            },
+            item.label,
+          ),
+        ),
+        createElement('div', { className: 'dsh-geo-menu-sep' }),
+        createElement(
+          'button',
+          {
+            className: 'dsh-geo-menu-item',
+            onClick: () => {
+              setBasemapMenu(null)
+              openDialog('basemap')
+            },
+          },
+          '底图配置…',
+        ),
+      ),
+      containerRef.current ?? document.body,
+    )
+  }
+
+  const renderViewModeMenu = () => {
+    if (!viewModeMenu) return null
+    const entries: { id: 'auto' | '2d' | '3d'; label: string; hint: string }[] = [
+      { id: 'auto', label: '自动', hint: '三维图层或地形 DEM 触发三维' },
+      { id: '2d', label: '2D', hint: '强制二维 MapView' },
+      { id: '3d', label: '3D', hint: '强制三维 SceneView' },
+    ]
+    return createPortal(
+      createElement(
+        'div',
+        {
+          className: 'dsh-geo-viewmode-menu',
+          ref: viewModeMenuRef,
+          style: { left: viewModeMenu.left, top: viewModeMenu.top },
+        },
+        ...entries.map(entry =>
+          createElement(
+            'button',
+            {
+              key: entry.id,
+              className: `dsh-geo-menu-item${viewMode === entry.id ? ' is-active' : ''}`,
+              title: entry.hint,
+              onClick: () => {
+                setViewMode(entry.id)
+                setViewModeMenu(null)
+              },
+            },
+            entry.label,
+          ),
+        ),
+      ),
+      containerRef.current ?? document.body,
     )
   }
 
@@ -3742,44 +4241,232 @@ export function MapPanel(props: MapPanelProps) {
 
   const hasKey = Boolean(config?.tianditu.hasKey || config?.tianditu.key)
   const activeTerrain = descriptors.find(item => item.terrainEnabled && item.rasterRole === 'elevation')
+  // 面板主题：手动选择优先，'auto' 时跟随宿主 data-theme。
+  const effectiveTheme = themeChoice === 'auto' ? theme : themeChoice
+  const panelClasses = [
+    'dsh-geo-panel',
+    effectiveTheme === 'dark' ? 'calcite-mode-dark' : '',
+    layersOpen ? 'layers-open' : '',
+    styleOpen ? 'style-open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const themeLabel = themeChoice === 'auto' ? '跟随宿主' : themeChoice === 'dark' ? '深色' : '浅色'
+  const viewModeLabel = viewMode === 'auto' ? '自动' : viewMode === '2d' ? '2D' : '3D'
+  const styledLayer = descriptors.find(descriptor => descriptor.id === stylingId)
+  const attrLayer = attrTableId ? descriptors.find(descriptor => descriptor.id === attrTableId) : undefined
+  const infoCoord =
+    viewState && viewState.longitude != null && viewState.latitude != null
+      ? `${viewState.longitude.toFixed(4)}, ${viewState.latitude.toFixed(4)}`
+      : '—'
+  const infoZoom = viewState ? viewState.zoom.toFixed(2) : '—'
+  const infoAltitude = viewState?.altitude != null ? formatInfoAltitude(viewState.altitude) : '—'
+  const infoHeading = viewState ? `${viewState.heading.toFixed(1)}°` : '—'
+  const infoTilt = viewState ? `${viewState.tilt.toFixed(1)}°` : '—'
+  const infoBbox = viewState?.bbox ? viewState.bbox.map(value => value.toFixed(4)).join(', ') : '—'
+  const infoCrs = viewState?.crs ?? (viewType === '3d' ? 'Globe' : 'EPSG:3857')
 
   return createElement(
     'div',
-    { className: `dsh-geo-panel${theme === 'dark' ? ' calcite-mode-dark' : ''}`, 'data-basemap': basemapId },
+    { className: panelClasses, 'data-basemap': basemapId },
     createElement(
       'div',
-      { className: 'dsh-geo-toolbar' },
-      toolButton({
-        title: '从文件添加图层（FileGDB(zip) / Shapefile(zip) / GeoTIFF / GeoJSON / CSV）',
-        label: '从文件添加',
-        paths: ICON_FILE,
-        onClick: () => openDialog('file'),
-      }),
-      toolButton({
-        title: '从URL添加图层（GeoScene Server / 3D Tiles / OGC WMS / OGC WMTS / XYZ·TMS / GeoJSON / CSV）',
-        label: '从URL添加',
-        paths: ICON_URL,
-        onClick: () => openDialog('url'),
-      }),
-      toolButton({
-        title: '从工作区添加图层',
-        label: '从工作区添加',
-        paths: ICON_FOLDER,
-        onClick: () => openDialog('workspace'),
-      }),
-      toolButton({
-        title: '从JSON添加图层（GeoLayerDescriptor）',
-        label: '从JSON添加',
-        paths: ICON_JSON,
-        onClick: () => openDialog('json'),
-      }),
-      toolButton({
-        title: '底图配置：天地图 tk 与自定义底图',
-        label: '底图配置',
-        paths: ICON_BASEMAP,
-        accent: !hasKey,
-        onClick: () => openDialog('basemap'),
-      }),
+      { className: 'dsh-geo-workbench' },
+      createElement(
+        'aside',
+        { className: 'dsh-geo-side dsh-geo-side-layers', hidden: !layersOpen, 'aria-label': '图层面板' },
+        createElement(
+          'div',
+          { className: 'dsh-geo-side-head' },
+          createElement('span', null, '图层'),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-side-close',
+              title: '关闭图层面板',
+              'aria-label': '关闭图层面板',
+              onClick: () => setLayersOpen(false),
+            },
+            '×',
+          ),
+        ),
+        createElement('div', { className: 'dsh-geo-side-body' }, renderLayerPanel()),
+      ),
+      createElement(
+        'div',
+        { className: 'dsh-geo-map-wrap' },
+        createElement('div', { ref: containerRef, className: 'dsh-geo-map' }),
+        createElement(
+          'button',
+          {
+            className: 'dsh-geo-map-toggle dsh-geo-map-toggle-layers',
+            title: '打开图层面板',
+            'aria-label': '打开图层面板',
+            onClick: () => {
+              setThemeMenu(null)
+              setAddMenu(null)
+              setBasemapMenu(null)
+              setViewModeMenu(null)
+              setLayersOpen(open => !open)
+            },
+          },
+          icon(ICON_LAYERS, 14),
+          createElement('span', null, '图层'),
+        ),
+        createElement(
+          'div',
+          { className: 'dsh-geo-toolbar' },
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-tool dsh-geo-tool-add',
+              title: '添加数据（文件 / URL / 工作区 / JSON）',
+              'aria-label': '添加数据',
+              disabled: busy,
+              onClick: (event: { currentTarget: HTMLElement }) => {
+                const wasOpen = Boolean(addMenu)
+                setThemeMenu(null)
+                setBasemapMenu(null)
+                setViewModeMenu(null)
+                if (wasOpen) {
+                  setAddMenu(null)
+                  return
+                }
+                const rect = event.currentTarget.getBoundingClientRect()
+                const width = 176
+                const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8))
+                setAddMenu({ left, top: Math.max(8, rect.top - 150) })
+              },
+            },
+            icon(ICON_ADD, 15),
+            createElement('span', { className: 'dsh-geo-tool-label' }, '添加数据'),
+          ),
+          createElement('span', { className: 'dsh-geo-divider' }),
+          toolButton({
+            title: '底图切换与配置（天地图 / 自定义底图）',
+            label: '底图',
+            paths: ICON_BASEMAP_SWITCH,
+            accent: !hasKey,
+            disabled: basemapItems.length === 0,
+            onClick: event => {
+              const wasOpen = Boolean(basemapMenu)
+              setAddMenu(null)
+              setThemeMenu(null)
+              setViewModeMenu(null)
+              if (wasOpen) {
+                setBasemapMenu(null)
+                return
+              }
+              const rect = event.currentTarget.getBoundingClientRect()
+              const width = 148
+              const height = (basemapItems.length + 1) * 30 + 18
+              const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8))
+              setBasemapMenu({ left, top: Math.max(8, rect.top - height - 6) })
+            },
+          }),
+          toolButton({
+            title: '放大',
+            label: '放大',
+            paths: ICON_ZOOM_IN,
+            disabled: !sessionReady,
+            onClick: () => sessionRef.current?.zoomIn(),
+          }),
+          toolButton({
+            title: '缩小',
+            label: '缩小',
+            paths: ICON_ZOOM_OUT,
+            disabled: !sessionReady,
+            onClick: () => sessionRef.current?.zoomOut(),
+          }),
+          toolButton({
+            title: '回到初始范围',
+            label: '主页',
+            paths: ICON_HOME,
+            disabled: !sessionReady,
+            onClick: () => sessionRef.current?.goHome(),
+          }),
+          viewType === '3d'
+            ? toolButton({
+                title: navMode === 'rotate' ? '导航模式：旋转（点击切换为平移）' : '导航模式：平移（点击切换为旋转）',
+                label: '导航',
+                paths: navMode === 'rotate' ? ICON_ROTATE : ICON_PAN,
+                active: navMode === 'rotate',
+                disabled: !sessionReady,
+                onClick: () => {
+                  const session = sessionRef.current
+                  if (!session) return
+                  session.toggleNavigationMode()
+                  setNavMode(session.navigationMode())
+                },
+              })
+            : null,
+          viewType === '3d'
+            ? toolButton({
+                title: '重置方向（指北）',
+                label: '指北',
+                paths: ICON_COMPASS,
+                disabled: !sessionReady,
+                onClick: () => sessionRef.current?.resetOrientation(),
+              })
+            : null,
+          createElement('span', { className: 'dsh-geo-divider' }),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-tool dsh-geo-tool-viewmode',
+              title: `二三维切换：${viewModeLabel}（点击切换）`,
+              'aria-label': `二三维切换：${viewModeLabel}`,
+              onClick: (event: { currentTarget: HTMLElement }) => {
+                const wasOpen = Boolean(viewModeMenu)
+                setAddMenu(null)
+                setThemeMenu(null)
+                setBasemapMenu(null)
+                if (wasOpen) {
+                  setViewModeMenu(null)
+                  return
+                }
+                const rect = event.currentTarget.getBoundingClientRect()
+                const width = 96
+                const height = 3 * 30 + 16
+                const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8))
+                setViewModeMenu({ left, top: Math.max(8, rect.top - height - 6) })
+              },
+            },
+            createElement('span', { className: 'dsh-geo-tool-label' }, viewModeLabel),
+          ),
+          createElement('span', { className: 'dsh-geo-divider' }),
+          createElement(
+            'button',
+            {
+              className: 'dsh-geo-tool dsh-geo-tool-theme',
+              title: `主题：${themeLabel}（点击切换）`,
+              'aria-label': `主题：${themeLabel}`,
+              disabled: busy,
+              onClick: (event: { currentTarget: HTMLElement }) => {
+                const wasOpen = Boolean(themeMenu)
+                setAddMenu(null)
+                setBasemapMenu(null)
+                setViewModeMenu(null)
+                if (wasOpen) {
+                  setThemeMenu(null)
+                  return
+                }
+                const rect = event.currentTarget.getBoundingClientRect()
+                const width = 132
+                const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8))
+                setThemeMenu({ left, top: Math.max(8, rect.top - 96) })
+              },
+            },
+            icon(effectiveTheme === 'dark' ? ICON_THEME_LIGHT : ICON_THEME_DARK, 15),
+            createElement('span', { className: 'dsh-geo-tool-label' }, '主题'),
+          ),
+        ),
+      ),
+      createElement(
+        'aside',
+        { className: 'dsh-geo-side dsh-geo-side-style', hidden: !styleOpen, 'aria-label': '样式面板' },
+        renderStylePanel(),
+      ),
     ),
     error
       ? createElement(
@@ -3810,10 +4497,50 @@ export function MapPanel(props: MapPanelProps) {
           }, '×'),
         )
       : null,
+    attrLayer
+      ? createElement(AttributeTable, {
+          key: attrLayer.id,
+          descriptor: attrLayer,
+          title: attrLayer.title ?? sourceNameOf(attrLayer),
+          bridge,
+          onSelectionChange: (indices: number[]) => {
+            const session = sessionRef.current
+            if (!session) return
+            const entry = layersRef.current.get(attrLayer.id)
+            if (indices.length === 0 || !entry) {
+              session.clearHighlight()
+              return
+            }
+            void session.highlightFeatures(entry.layer, indices).catch(() => undefined)
+          },
+          onClose: () => {
+            sessionRef.current?.clearHighlight()
+            setAttrTableId(null)
+          },
+        })
+      : null,
     createElement(
-      'div',
-      { className: 'dsh-geo-map-wrap' },
-      createElement('div', { ref: containerRef, className: 'dsh-geo-map' }),
+      'footer',
+      { className: 'dsh-geo-footer', 'aria-label': '地图信息' },
+      createElement(
+        'span',
+        { className: 'dsh-geo-info-coord', title: '地图中心坐标（WGS84 经纬度）' },
+        `坐标: ${infoCoord}`,
+      ),
+      createElement('span', { className: 'dsh-geo-info-zoom' }, `缩放: ${infoZoom}`),
+      createElement(
+        'span',
+        { className: 'dsh-geo-info-alt', title: '视点高度（二维视图按可视范围估算）' },
+        `视点高度: ${infoAltitude}`,
+      ),
+      createElement('span', { className: 'dsh-geo-info-heading' }, `方位角: ${infoHeading}`),
+      createElement('span', { className: 'dsh-geo-info-tilt' }, `俯仰角: ${infoTilt}`),
+      createElement(
+        'span',
+        { className: 'dsh-geo-info-bbox', title: infoBbox === '—' ? '当前可视范围' : `边界框: ${infoBbox}` },
+        `边界框: ${infoBbox}`,
+      ),
+      createElement('span', { className: 'dsh-geo-info-crs', title: '地图显示坐标系' }, `Map CRS: ${infoCrs}`),
     ),
     createElement('input', {
       ref: fileInputRef,
@@ -3826,6 +4553,9 @@ export function MapPanel(props: MapPanelProps) {
     renderDialog(),
     renderLayerMenu(),
     renderSymbolMenu(),
-    layerPanelRef.current ? createPortal(renderLayerPanel(), layerPanelRef.current) : null,
+    renderThemeMenu(),
+    renderAddMenu(),
+    renderBasemapMenu(),
+    renderViewModeMenu(),
   )
 }

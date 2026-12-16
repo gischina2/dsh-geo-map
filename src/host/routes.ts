@@ -8,7 +8,7 @@ import { geoError, toGeoError } from '@shared/errors'
 import type { ConfigStore } from './config'
 import type { LayerStore } from './layers'
 import type { PendingQueue } from './pending'
-import { prepareDescriptor, exportDescriptor, listGdbLayers } from './convert'
+import { prepareDescriptor, exportDescriptor, listGdbLayers, readDescriptorAttributes, ATTRIBUTE_ROW_LIMIT } from './convert'
 import { listWorkspace } from './workspace'
 import {
   emptyElevationTile,
@@ -510,6 +510,28 @@ export function createGeoHandler(deps: GeoRouteDeps) {
             maxUploadBytes: deps.limits.maxUploadBytes,
           },
           format,
+        )
+        sendJson(res, result.ok ? 200 : 400, result)
+        return
+      }
+
+      if (pathname === '/dsh-geo/api/attributes' && req.method === 'POST') {
+        const body = await readJson<{ descriptor?: GeoLayerDescriptor; limit?: number }>(req, 4 * 1024 * 1024)
+        if (!body.descriptor) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 descriptor') })
+          return
+        }
+        const limit =
+          typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit > 0
+            ? Math.min(Math.floor(body.limit), ATTRIBUTE_ROW_LIMIT)
+            : ATTRIBUTE_ROW_LIMIT
+        const result = await readDescriptorAttributes(
+          body.descriptor,
+          {
+            limits: deps.limits,
+            maxUploadBytes: deps.limits.maxUploadBytes,
+          },
+          limit,
         )
         sendJson(res, result.ok ? 200 : 400, result)
         return

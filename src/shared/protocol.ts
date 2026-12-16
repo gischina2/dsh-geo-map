@@ -215,6 +215,20 @@ export interface LayersResponse {
   error?: GeoError
 }
 
+/** Vector layer attributes for the attribute table. */
+export interface LayerAttributesResponse {
+  ok: boolean
+  /** Property keys in discovery order. */
+  columns?: string[]
+  /** Row objects keyed by column name. */
+  rows?: Array<Record<string, unknown>>
+  /** Total feature count in the source layer (may exceed rows.length). */
+  total?: number
+  /** True when rows were capped at the response limit. */
+  truncated?: boolean
+  error?: GeoError
+}
+
 export interface SaveLayersRequest {
   layers: GeoLayerDescriptor[]
   /** Session scope; each conversation keeps its own layer list. */

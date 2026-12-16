@@ -413,6 +413,30 @@ const unsupported = await post('/dsh-geo/api/export', {
 }).then(r => r.json())
 check(unsupported.ok === false && unsupported.error?.code === 'UNSUPPORTED_FORMAT', '不支持类型拒绝导出', unsupported)
 
+// 2a. attributes
+const attributes = await post('/dsh-geo/api/attributes', { descriptor }).then(r => r.json())
+check(
+  attributes.ok &&
+    Array.isArray(attributes.columns) &&
+    attributes.columns.includes('name') &&
+    attributes.rows?.length === 3 &&
+    attributes.rows[0]?.name === '北京' &&
+    attributes.total === 3 &&
+    attributes.truncated === false,
+  '读取图层属性表',
+  attributes,
+)
+const attributesLimited = await post('/dsh-geo/api/attributes', { descriptor, limit: 1 }).then(r => r.json())
+check(
+  attributesLimited.ok && attributesLimited.rows?.length === 1 && attributesLimited.total === 3 && attributesLimited.truncated === true,
+  '属性表行数上限与截断标记',
+  attributesLimited,
+)
+const attributesUnsupported = await post('/dsh-geo/api/attributes', {
+  descriptor: { id: 'x', sourceType: 'wms', ref: { kind: 'url', url: 'https://example.com/wms' }, wms: { layers: ['a'] } },
+}).then(r => r.json())
+check(attributesUnsupported.ok === false && attributesUnsupported.error?.code === 'UNSUPPORTED_FORMAT', '不支持类型拒绝属性表', attributesUnsupported)
+
 // 2b. CRS normalisation: local/remote GeoJSON and ordinary coordinate CSV.
 const preparedLocalGeoJson = await post('/dsh-geo/api/prepare', {
   descriptor: {

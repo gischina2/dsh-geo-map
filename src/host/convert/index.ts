@@ -6,7 +6,7 @@ import { unzipSync, zipSync } from 'fflate'
 import { writeShapefileZip } from './shapefileExport'
 import type { Feature, FeatureCollection } from 'geojson'
 import type { BBox, GeoError, GeoLayerDescriptor } from '@shared/types'
-import type { LimitConfig, PrepareResponse } from '@shared/protocol'
+import type { LayerAttributesResponse, LimitConfig, PrepareResponse } from '@shared/protocol'
 import { geoError, toGeoError } from '@shared/errors'
 import { materializeRef } from '../resolveRef'
 import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from '../temp'
@@ -463,6 +463,56 @@ function exportBaseName(descriptor: GeoLayerDescriptor): string {
   return stripped || descriptor.sourceType
 }
 
+/** Load a vector descriptor as a GeoJSON FeatureCollection (shared by export and attributes). */
+async function loadVectorCollection(descriptor: GeoLayerDescriptor, deps: ExportDeps): Promise<FeatureCollection> {
+  switch (descriptor.sourceType) {
+    case 'geojson': {
+      const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+      const text = await fs.readFile(materialized.path, 'utf8')
+      return toFeatureCollection(JSON.parse(text))
+    }
+
+    case 'csv': {
+      const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+      const bytes = await fs.readFile(materialized.path)
+      const text = new TextDecoder(descriptor.csv?.encoding ?? 'utf-8').decode(bytes)
+      return convertCsvToGeoJson(
+        text,
+        descriptor.csv ?? { geometryKind: 'coordinates' },
+        deps.limits.maxFeatures,
+        descriptor.crs ?? 'EPSG:4326',
+      )
+    }
+
+    case 'shapefile': {
+      const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
+      const buffer = await fs.readFile(materialized.path)
+      return convertShapefileZip(new Uint8Array(buffer), deps.limits.maxFeatures)
+    }
+
+    case 'filegdb': {
+      const workspaceGdb =
+        descriptor.ref.kind === 'workspacePath' && /\.gdb$/i.test(descriptor.ref.path)
+          ? descriptor.ref.path
+          : undefined
+      const materialized = workspaceGdb
+        ? { path: workspaceGdb }
+        : await materializeRef(descriptor.ref, deps.maxUploadBytes)
+      const isZip = !workspaceGdb && materialized.path.toLowerCase().endsWith('.zip')
+      const jobId = newJobId()
+      const gdbPath = isZip ? await extractGdb(materialized.path, jobId) : materialized.path
+      return convertFileGdb(gdbPath, descriptor.filegdb?.layerName, deps.limits.maxFeatures)
+    }
+
+    default:
+      throw geoError(
+        'UNSUPPORTED_FORMAT',
+        `${descriptor.sourceType} 不支持读取矢量属性`,
+        '仅支持 GeoJSON / CSV / Shapefile / FileGDB；栅格与在线服务请直接使用原始地址',
+      )
+  }
+}
+
 /** Convert any supported vector descriptor into a downloadable GeoJSON or Shapefile. */
 export async function exportDescriptor(
   descriptor: GeoLayerDescriptor,
@@ -470,60 +520,17 @@ export async function exportDescriptor(
   format: ExportFormat = 'geojson',
 ): Promise<ExportResult> {
   try {
-    let collection: FeatureCollection
-    switch (descriptor.sourceType) {
-      case 'geojson': {
-        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-        const text = await fs.readFile(materialized.path, 'utf8')
-        collection = toFeatureCollection(JSON.parse(text))
-        break
+    if (descriptor.sourceType !== 'geojson' && descriptor.sourceType !== 'csv' && descriptor.sourceType !== 'shapefile' && descriptor.sourceType !== 'filegdb') {
+      return {
+        ok: false,
+        error: geoError(
+          'UNSUPPORTED_FORMAT',
+          `${descriptor.sourceType} 不支持导出 GeoJSON`,
+          '仅支持 GeoJSON / CSV / Shapefile / FileGDB；栅格与在线服务请直接使用原始地址',
+        ),
       }
-
-      case 'csv': {
-        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-        const bytes = await fs.readFile(materialized.path)
-        const text = new TextDecoder(descriptor.csv?.encoding ?? 'utf-8').decode(bytes)
-        collection = convertCsvToGeoJson(
-          text,
-          descriptor.csv ?? { geometryKind: 'coordinates' },
-          deps.limits.maxFeatures,
-          descriptor.crs ?? 'EPSG:4326',
-        )
-        break
-      }
-
-      case 'shapefile': {
-        const materialized = await materializeRef(descriptor.ref, deps.maxUploadBytes)
-        const buffer = await fs.readFile(materialized.path)
-        collection = await convertShapefileZip(new Uint8Array(buffer), deps.limits.maxFeatures)
-        break
-      }
-
-      case 'filegdb': {
-        const workspaceGdb =
-          descriptor.ref.kind === 'workspacePath' && /\.gdb$/i.test(descriptor.ref.path)
-            ? descriptor.ref.path
-            : undefined
-        const materialized = workspaceGdb
-          ? { path: workspaceGdb }
-          : await materializeRef(descriptor.ref, deps.maxUploadBytes)
-        const isZip = !workspaceGdb && materialized.path.toLowerCase().endsWith('.zip')
-        const jobId = newJobId()
-        const gdbPath = isZip ? await extractGdb(materialized.path, jobId) : materialized.path
-        collection = await convertFileGdb(gdbPath, descriptor.filegdb?.layerName, deps.limits.maxFeatures)
-        break
-      }
-
-      default:
-        return {
-          ok: false,
-          error: geoError(
-            'UNSUPPORTED_FORMAT',
-            `${descriptor.sourceType} 不支持导出 GeoJSON`,
-            '仅支持 GeoJSON / CSV / Shapefile / FileGDB；栅格与在线服务请直接使用原始地址',
-          ),
-        }
     }
+    const collection = await loadVectorCollection(descriptor, deps)
 
     const jobId = newJobId()
     const dir = await ensureJobDir(jobId)
@@ -543,6 +550,63 @@ export async function exportDescriptor(
       featureCount,
       bbox,
     }
+  } catch (error) {
+    return { ok: false, error: toGeoError(error) }
+  }
+}
+
+/** Upper bound for rows returned to the attribute table in one response. */
+export const ATTRIBUTE_ROW_LIMIT = 5000
+
+function isVectorDescriptor(descriptor: GeoLayerDescriptor): boolean {
+  return (
+    descriptor.sourceType === 'geojson' ||
+    descriptor.sourceType === 'csv' ||
+    descriptor.sourceType === 'shapefile' ||
+    descriptor.sourceType === 'filegdb'
+  )
+}
+
+/** Read attribute columns/rows for a vector descriptor, used by the attribute table. */
+export async function readDescriptorAttributes(
+  descriptor: GeoLayerDescriptor,
+  deps: ExportDeps,
+  limit = ATTRIBUTE_ROW_LIMIT,
+): Promise<LayerAttributesResponse> {
+  try {
+    if (!isVectorDescriptor(descriptor)) {
+      return {
+        ok: false,
+        error: geoError(
+          'UNSUPPORTED_FORMAT',
+          `${descriptor.sourceType} 不支持属性表`,
+          '仅支持 GeoJSON / CSV / Shapefile / FileGDB 等矢量数据',
+        ),
+      }
+    }
+    const collection = await loadVectorCollection(descriptor, deps)
+    const columns: string[] = []
+    const seen = new Set<string>()
+    for (const feature of collection.features) {
+      const properties = (feature.properties ?? {}) as Record<string, unknown>
+      for (const key of Object.keys(properties)) {
+        if (!seen.has(key)) {
+          seen.add(key)
+          columns.push(key)
+        }
+      }
+    }
+    const total = collection.features.length
+    const maxRows = Math.max(0, Math.min(Math.floor(limit), total))
+    const rows = collection.features.slice(0, maxRows).map(feature => {
+      const properties = (feature.properties ?? {}) as Record<string, unknown>
+      const row: Record<string, unknown> = {}
+      for (const column of columns) {
+        row[column] = properties[column] ?? null
+      }
+      return row
+    })
+    return { ok: true, columns, rows, total, truncated: total > maxRows }
   } catch (error) {
     return { ok: false, error: toGeoError(error) }
   }

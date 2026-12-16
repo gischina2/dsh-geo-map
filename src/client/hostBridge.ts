@@ -3,6 +3,7 @@ import type {
   GdbLayersResponse,
   HostConfig,
   HostConfigResponse,
+  LayerAttributesResponse,
   LayersResponse,
   PendingHeadResponse,
   PendingItem,
@@ -30,6 +31,8 @@ export interface HostBridge {
   /** Render receipt: tells the host whether a queued layer actually loaded. */
   renderStatus(status: RenderStatusRequest): Promise<{ ok: boolean }>
   exportLayer(descriptor: GeoLayerDescriptor, format: 'geojson' | 'shapefile'): Promise<ExportResponse>
+  /** Read vector attributes (columns + rows) for the attribute table. */
+  attributes(descriptor: GeoLayerDescriptor, limit?: number): Promise<LayerAttributesResponse>
   /** Persisted layer list per session, so the map survives refresh / restart. */
   getLayers(sessionId?: string): Promise<LayersResponse>
   saveLayers(layers: GeoLayerDescriptor[], sessionId?: string): Promise<LayersResponse>
@@ -101,6 +104,11 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
       request<{ ok: boolean }>(`${root}/render-status`, { method: 'POST', body: JSON.stringify(status) }),
     exportLayer: (descriptor, format) =>
       request<ExportResponse>(`${root}/export`, { method: 'POST', body: JSON.stringify({ descriptor, format }) }),
+    attributes: (descriptor, limit) =>
+      request<LayerAttributesResponse>(`${root}/attributes`, {
+        method: 'POST',
+        body: JSON.stringify({ descriptor, ...(limit ? { limit } : {}) }),
+      }),
     getLayers: session =>
       request<LayersResponse>(`${root}/layers${session ? `?session=${encodeURIComponent(session)}` : ''}`),
     saveLayers: (layers, session) =>
@@ -134,6 +142,92 @@ const DEFAULT_CONFIG: HostConfig = {
   basemaps: [],
   offline: { allowOnlineBasemap: true },
   limits: { maxUploadBytes: 512 * 1024 * 1024, maxFeatures: 200000, maxRasterPixels: 500000000, conversionTimeoutMs: 300000 },
+}
+
+/** Decode a data: URI (base64 or percent-encoded) into UTF-8 text. */
+function decodeDataUriText(dataUri: string): string {
+  const comma = dataUri.indexOf(',')
+  if (comma < 0) throw new Error('无效的 data URI')
+  const meta = dataUri.slice(0, comma)
+  const payload = dataUri.slice(comma + 1)
+  if (/;base64/i.test(meta)) {
+    const binary = atob(payload)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return new TextDecoder().decode(bytes)
+  }
+  return decodeURIComponent(payload)
+}
+
+function columnsAndRowsFromFeatures(features: Array<{ properties?: Record<string, unknown> | null }>): LayerAttributesResponse {
+  const columns: string[] = []
+  const seen = new Set<string>()
+  for (const feature of features) {
+    for (const key of Object.keys(feature.properties ?? {})) {
+      if (!seen.has(key)) {
+        seen.add(key)
+        columns.push(key)
+      }
+    }
+  }
+  const rows = features.map(feature => {
+    const properties = feature.properties ?? {}
+    const row: Record<string, unknown> = {}
+    for (const column of columns) row[column] = properties[column] ?? null
+    return row
+  })
+  return { ok: true, columns, rows, total: rows.length, truncated: false }
+}
+
+/** Parse one CSV line respecting double quotes; used by the demo bridge only. */
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const cells: string[] = []
+  let current = ''
+  let quoted = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    if (quoted) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"'
+          i++
+        } else quoted = false
+      } else current += ch
+    } else if (ch === '"') quoted = true
+    else if (ch === delimiter) {
+      cells.push(current)
+      current = ''
+    } else current += ch
+  }
+  cells.push(current)
+  return cells
+}
+
+function demoCsvAttributes(text: string, delimiter = ','): LayerAttributesResponse {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => line.trim() !== '')
+  if (lines.length === 0) return { ok: true, columns: [], rows: [], total: 0, truncated: false }
+  const header = splitCsvLine(lines[0]!, delimiter).map(cell => cell.trim())
+  const lower = header.map(cell => cell.toLowerCase())
+  const excluded = new Set<number>()
+  const wktIndex = lower.findIndex(name => ['wkt', 'geometry', 'geom', 'the_geom', 'shape'].includes(name))
+  if (wktIndex >= 0) excluded.add(wktIndex)
+  const lonIndex = lower.findIndex(name => ['lon', 'lng', 'long', 'longitude', 'x'].includes(name))
+  const latIndex = lower.findIndex(name => ['lat', 'latitude', 'y'].includes(name))
+  if (lonIndex >= 0) excluded.add(lonIndex)
+  if (latIndex >= 0) excluded.add(latIndex)
+  const keep = header.map((_, index) => index).filter(index => !excluded.has(index))
+  const columns = keep.map(index => header[index]!)
+  const rows = lines.slice(1).map(line => {
+    const cells = splitCsvLine(line, delimiter)
+    const row: Record<string, unknown> = {}
+    for (const index of keep) {
+      const raw = cells[index] ?? ''
+      const num = Number(raw)
+      row[header[index]!] = raw.trim() !== '' && Number.isFinite(num) ? num : raw
+    }
+    return row
+  })
+  return { ok: true, columns, rows, total: rows.length, truncated: false }
 }
 
 /**
@@ -197,6 +291,54 @@ export function createDemoBridge(): HostBridge {
     },
     async exportLayer() {
       return { ok: false, error: { code: 'HOST_UNAVAILABLE', message: '演示模式不支持导出' } }
+    },
+    async attributes(descriptor, limit) {
+      try {
+        if (descriptor.sourceType !== 'geojson' && descriptor.sourceType !== 'csv') {
+          return {
+            ok: false,
+            error: { code: 'UNSUPPORTED_FORMAT', message: `${descriptor.sourceType} 不支持属性表` },
+          }
+        }
+        const ref = descriptor.ref
+        let text: string
+        if (ref.kind === 'dataUri') text = decodeDataUriText(ref.dataUri)
+        else if (ref.kind === 'url' || ref.kind === 'hostAsset') {
+          const res = await fetch(ref.url, { credentials: 'same-origin' })
+          if (!res.ok) throw new Error(`读取数据失败（HTTP ${res.status}）`)
+          text = await res.text()
+        } else {
+          return {
+            ok: false,
+            error: { code: 'HOST_UNAVAILABLE', message: '演示模式仅支持 GeoJSON / CSV 数据源的属性表' },
+          }
+        }
+        if (descriptor.sourceType === 'csv') {
+          return demoCsvAttributes(text, descriptor.csv?.delimiter ?? ',')
+        }
+        const parsed = JSON.parse(text) as any
+        const features: Array<{ properties?: Record<string, unknown> | null }> =
+          parsed?.type === 'FeatureCollection' && Array.isArray(parsed.features)
+            ? parsed.features
+            : parsed?.type === 'Feature'
+              ? [parsed]
+              : []
+        const result = columnsAndRowsFromFeatures(features)
+        if (limit && result.rows && result.rows.length > limit) {
+          return {
+            ...result,
+            rows: result.rows.slice(0, limit),
+            truncated: true,
+            total: result.rows.length,
+          }
+        }
+        return result
+      } catch (error) {
+        return {
+          ok: false,
+          error: { code: 'INVALID_GEOJSON', message: error instanceof Error ? error.message : '读取属性失败' },
+        }
+      }
     },
     async getLayers(sessionId) {
       try {

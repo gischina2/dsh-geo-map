@@ -107,7 +107,7 @@ export function BasemapDialog(props: BasemapDialogProps) {
   return createElement(
     'div',
     {
-      className: 'dsh-geo-mask',
+      className: 'dsh-geo-mask is-blur',
       onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
         if (event.target === event.currentTarget) props.onClose()
       },
