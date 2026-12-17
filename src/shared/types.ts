@@ -111,18 +111,131 @@ export interface GeoJsonOptions {
   sourceCrs?: string
 }
 
+/** Reference to a locally bundled, self-authored CIM symbol. */
+export interface GeoCimSymbolRef {
+  /** Path relative to the symbols asset root, e.g. `cim/point/circle.json`. */
+  src: string
+  /** Stable symbol id from the manifest. */
+  id: string
+  /** Human-readable label. */
+  title?: string
+  /** Geometry bucket the symbol belongs to; point/line/polygon never cross-load. */
+  geometry?: 'point' | 'line' | 'polygon'
+}
+
+/**
+ * 已选 CIM 符号的详细样式覆盖（在线符号样式面板）：
+ * - 颜色：主色整体重着色 / 填充颜色 / 笔划颜色
+ * - 透明度：填充、笔划、矢量标记（0 = 不透明，100 = 完全透明）
+ * - 几何：笔划宽度、矢量标记大小与旋转、标记分布方式
+ */
+export interface GeoCimStyleOverrides {
+  /** 主色：按色相/饱和度整体重着色（矢量标记颜色），保留明暗层次。 */
+  color?: string
+  /** 实心填充颜色。 */
+  fill?: string
+  /** 实线笔划 / 轮廓颜色。 */
+  stroke?: string
+  /** 填充透明度 0-100。 */
+  fillTransparency?: number
+  /** 笔划透明度 0-100。 */
+  strokeTransparency?: number
+  /** 矢量标记透明度 0-100（作用于标记图形内部的填充与描边）。 */
+  markerTransparency?: number
+  /** 笔划 / 轮廓宽度（px）。 */
+  strokeWidth?: number
+  /** 矢量标记大小（px）。 */
+  markerSize?: number
+  /** 矢量标记旋转角度（度，0-360）。 */
+  markerRotation?: number
+  /** 图案化面符号的标记分布：固定网格 / 随机分布。 */
+  markerPlacement?: 'fixed' | 'random'
+}
+
+/** @deprecated 旧名称，保留兼容；等价于 GeoCimStyleOverrides。 */
+export type GeoCimColorOverrides = GeoCimStyleOverrides
+
+/** 标注类锚点（3×3 位置网格），点/线/面三种几何复用同一套 LabelClass 语义。 */
+export type GeoLabelPlacement =
+  | 'above-left'
+  | 'above-center'
+  | 'above-right'
+  | 'center-left'
+  | 'center-center'
+  | 'center-right'
+  | 'below-left'
+  | 'below-center'
+  | 'below-right'
+
+/** 标注样式（对应在线「标注样式」面板：字体 / 大小 / 颜色 / 透明度 / 晕圈 / 背景 / 偏移）。 */
+export interface GeoLabelClassStyle {
+  /** 字体族，例如 `Microsoft YaHei`。 */
+  fontFamily: string
+  fontWeight: 'normal' | 'bold'
+  fontStyle: 'normal' | 'italic'
+  /** 字号（points）。 */
+  fontSize: number
+  /** 文字颜色 #rrggbb。 */
+  color: string
+  /** 文字透明度 0-100（0 = 不透明）。 */
+  transparency: number
+  /** 文字晕圈（描边）。 */
+  haloEnabled: boolean
+  haloColor: string
+  haloTransparency: number
+  /** 晕圈大小（points）。 */
+  haloSize: number
+  /** 文字背景框。 */
+  backgroundEnabled: boolean
+  backgroundColor: string
+  backgroundTransparency: number
+  /** 3×3 位置网格选择的锚点。 */
+  placement: GeoLabelPlacement
+  /** 偏移（points），正值向右 / 向下。 */
+  offsetX: number
+  offsetY: number
+}
+
+/** 单个标注类：字段/表达式 + 过滤器 + 样式 + 可见比例范围。 */
+export interface GeoLabelClassSpec {
+  id: string
+  /** 标注类显示名（默认跟随字段名，可重命名）。 */
+  name: string
+  /** 标注字段；`expression` 为空时自动生成 `$feature.<field>`。 */
+  field?: string
+  /** Arcade 表达式；非空时优先于 `field`。 */
+  expression?: string
+  /** SQL 过滤器（对应 LabelClass.where）。 */
+  where?: string
+  style: GeoLabelClassStyle
+  /** 可见范围：minScale 为世界端（放大超过该比例隐藏），0 表示不限制。 */
+  minScale?: number
+  /** 可见范围：maxScale 为房间端（缩小超过该比例隐藏），0 表示不限制。 */
+  maxScale?: number
+}
+
+/** 图层标注配置：点 / 线 / 面共享同一结构与渲染逻辑。 */
+export interface GeoLabelingSpec {
+  enabled: boolean
+  classes: GeoLabelClassSpec[]
+}
+
 /** 可选的符号样式：按几何类型选择点形状、线型或面填充图案。 */
 export type GeoSymbolSpec = {
-  /** 点符号形状 */
+  /** 点符号形状（旧版内置形状，向后兼容） */
   marker?: 'circle' | 'square' | 'triangle' | 'diamond' | 'cross'
-  /** 线符号样式 */
+  /** 线符号样式（旧版内置线型，向后兼容） */
   line?: 'solid' | 'dash' | 'dot' | 'dash-dot'
-  /** 面符号填充图案 */
+  /** 面符号填充图案（旧版内置图案，向后兼容） */
   fill?: 'solid' | 'diagonal' | 'cross' | 'horizontal'
   /** 点符号大小（px） */
   size?: number
   /** 线符号宽度（px） */
   width?: number
+  /** 自建 CIM 符号引用；存在时优先于上面的内置形状。 */
+  cimRef?: GeoCimSymbolRef
+  /** 自建 CIM 符号的详细样式覆盖（颜色 / 透明度 / 宽度 / 标记参数）。 */
+  cimColors?: GeoCimStyleOverrides
 }
 
 export type GeoRendererSpec =
@@ -162,6 +275,14 @@ export interface GeoLayerDescriptor {
   crs?: string
   bbox?: BBox
   renderer?: GeoRendererSpec
+  /** 标注要素配置（标注类 / 标注样式）；点、线、面向量图层复用同一实现。 */
+  labeling?: GeoLabelingSpec
+  /**
+   * Serialized ArcGIS renderer JSON snapshot for session restore.
+   * When present, buildLayer applies this verbatim instead of re-deriving the
+   * renderer from `renderer`, so CIM/smart-mapping symbols survive reloads.
+   */
+  rendererJSON?: unknown
   viewType?: ViewType
   /** 栅格用途：普通影像或高程数据；不能仅凭单波段自动判定。 */
   rasterRole?: 'imagery' | 'elevation'

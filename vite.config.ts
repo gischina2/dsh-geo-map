@@ -25,6 +25,27 @@ function serveArcgisVendor(): Plugin {
     name: 'dsh-geo-serve-arcgis-vendor',
     apply: 'serve',
     configureServer(server) {
+      // 字形页等二进制静态资源缺失时必须返回 404，而不是 Vite 默认的
+      // index.html 回退（200 text/html）。SDK 会把 HTML 当 PBF 解析失败，
+      // 判定整个字体不可用；回退字体也失败时整个图层都不会绘制。
+      const fontRoot = path.join(root, 'public/fonts')
+      server.middlewares.use((req, res, next) => {
+        let pathname = ''
+        try {
+          pathname = decodeURIComponent((req.url ?? '').split('?')[0] ?? '')
+        } catch {
+          return next()
+        }
+        if (!pathname.startsWith('/fonts/')) return next()
+        const file = path.resolve(fontRoot, pathname.slice('/fonts/'.length))
+        if (!file.startsWith(fontRoot + path.sep) || !existsSync(file) || !statSync(file).isFile()) {
+          res.statusCode = 404
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+          res.end('Not Found')
+          return
+        }
+        next()
+      })
       const candidates = [
         path.join(root, 'public/vendor/arcgis.js'),
         path.join(root, 'dist/arcgis.js'),

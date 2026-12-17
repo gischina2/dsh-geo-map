@@ -1,4 +1,4 @@
-import type { BBox, GeoError, GeoLayerDescriptor, SourceType, ViewType } from './types'
+import type { BBox, GeoError, GeoLayerDescriptor, GeoRef, SourceType, ViewType } from './types'
 
 /** Persisted in the DSH profile workspace; the browser never receives the key in plaintext. */
 export interface TiandituConfig {
@@ -91,7 +91,8 @@ export interface PrepareResponse {
 
 export interface UploadResponse {
   ok: boolean
-  ref?: { kind: 'hostAsset'; url: string; name?: string }
+  /** Host uploads return a hostAsset URL; the demo bridge returns an attachment ref backed by IndexedDB. */
+  ref?: GeoRef
   error?: GeoError
 }
 

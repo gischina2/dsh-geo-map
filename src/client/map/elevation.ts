@@ -1,6 +1,7 @@
 import type { GeoLayerDescriptor } from '@shared/types'
 import type { ArcgisModule } from '../arcgis'
 import type { HostBridge } from '../hostBridge'
+import { getDemoRaster } from './demoRaster'
 
 const ORIGIN = 20037508.342789244
 
@@ -89,6 +90,29 @@ function localElevationLayer(
   })
 }
 
+/** Demo-mode terrain: elevation tiles are sampled in the browser from the decoded GeoTIFF. */
+function demoElevationLayer(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor, rasterId: string): any {
+  const Base = arcgis.BaseElevationLayer
+  if (!Base?.createSubclass) {
+    throw new Error('当前 ArcGIS 离线包不支持自定义高程图层，请重新执行 npm run build:arcgis')
+  }
+  const DemoElevationLayer = Base.createSubclass({
+    properties: { rasterId: {} },
+    fetchTile(level: number, row: number, col: number) {
+      const source = getDemoRaster(this.rasterId as string)
+      if (!source) return Promise.reject(new Error('演示模式栅格数据已失效，请重新添加该 GeoTIFF'))
+      return source.elevationTile(level, row, col, 256)
+    },
+  })
+  return new DemoElevationLayer({
+    rasterId,
+    title: `${descriptor.title ?? 'DEM'}（地形）`,
+    tileInfo: tileInfo(arcgis),
+    fullExtent: fullExtent(arcgis, descriptor.bbox),
+    spatialReference: { wkid: 3857 },
+  })
+}
+
 /** 地形图层与普通业务图层分开构建，由 MapPanel 加入 map.ground.layers。 */
 export async function buildTerrainLayer(
   descriptor: GeoLayerDescriptor,
@@ -110,12 +134,14 @@ export async function buildTerrainLayer(
 
   let prepared = descriptor
   let jobId = jobIdOf(prepared)
-  if (!jobId) {
+  if (!jobId && typeof prepared.metadata?.demoRasterId !== 'string') {
     const response = await bridge.prepare(descriptor)
     if (!response.ok || !response.descriptor) throw new Error(response.error?.message ?? 'DEM 预处理失败')
     prepared = response.descriptor
     jobId = jobIdOf(prepared)
   }
+  const demoRasterId = typeof prepared.metadata?.demoRasterId === 'string' ? prepared.metadata.demoRasterId : undefined
+  if (demoRasterId) return demoElevationLayer(arcgis, prepared, demoRasterId)
   if (!jobId) throw new Error('DEM 预处理未返回高程 jobId')
   return localElevationLayer(arcgis, prepared, jobId)
 }

@@ -23,6 +23,13 @@ const client = check('dist/client.js', 'DSH client bundle')
 const arcgis = check('dist/arcgis.js', 'ArcGIS vendor bundle')
 const theme = check('public/assets/esri/themes/light/main.css', 'ArcGIS light theme')
 const font = check('public/fonts/woff2/arial-unicode-ms-regular.woff2', 'ArcGIS 3D label font (arial-unicode-ms)')
+// 每套字体的全部 256 个码位段（0–65535）都必须有文件：SDK 的字体探测会按任意
+// 码位请求字形页，缺一段（或返回 HTML/404）就会把整层标注连同要素一起拖垮。
+for (const fontStack of ['arial-unicode-ms-regular', 'arial-unicode-ms-bold']) {
+  for (let start = 0; start <= 0xffff; start += 256) {
+    check(`public/fonts/${fontStack}/${start}-${start + 255}.pbf`, `ArcGIS 2D label glyphs (${fontStack} ${start}-${start + 255})`)
+  }
+}
 const demoHtml = check('src/demo/index.html', 'Demo HTML')
 
 let fatal = false

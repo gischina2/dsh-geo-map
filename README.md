@@ -57,7 +57,7 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 - `dsh` >= 0.2.1-rc.2 (developed against 0.2.1-rc.5), Node.js >= 22.
 - A browser with **WebGL2** (both 2D and 3D views need it).
 - Optional: `gdal-async` for FileGDB reading and Shapefile export; everything else works without it.
-- 3D text labels need Esri fonts. The npm package ships them; a git install or development checkout downloads them into `public/fonts/woff2` (about 19 MB, once); a failed download does not break installation and `npm run fetch:fonts` can retry. 2D labels are unaffected.
+- Text labels need Esri fonts. 3D labels use woff2 fonts (`public/fonts/woff2`, about 19 MB); 2D labels fetch glyph pages (`public/fonts/arial-unicode-ms-regular/*.pbf` and `...-bold`, about 38 MB, all 256 codepoint ranges per font so the SDK never hits a missing page; Chinese and Latin glyphs are real, Hangul ranges are empty placeholders). The npm package ships them; a git install or development checkout downloads both via `npm run fetch:fonts` (once); a failed download does not break installation and can be retried.
 
 ## Install
 
@@ -239,7 +239,7 @@ Delete the file to restore defaults on the next start.
 - **Blank basemap**: read the notice first. "Network problem" means the host cannot reach `tianditu.gov.cn` (no internet or a firewall) — restore connectivity or add an intranet custom basemap. "tk problem" means the key is invalid, expired or over quota — replace the tk. "tk not configured" means no key has been entered yet.
 - **"WebGL2 not supported"**: enable hardware acceleration or use a newer Chromium / Edge / Firefox.
 - **FileGDB fails to load**: follow "Optional: install gdal-async" and restart.
-- **Missing 3D labels**: run `npm run fetch:fonts` and restart.
+- **Missing or blank labels (2D/3D)**: run `npm run fetch:fonts` and restart; this fills `public/fonts/woff2` (3D) and the 2D glyph pages.
 - **Remote URL 403 / CORS**: vector data is fetched by the browser; use a CORS-enabled URL or download the file into the workspace first.
 - **Only some GeoJSON features render**: when a file mixes points, lines and polygons, ArcGIS GeoJSONLayer loads only the first geometry type (the receipt's feature count and extent also cover just that type). Split the file by geometry type and load each part separately; Shapefile export has the same single-geometry requirement.
 
@@ -255,6 +255,8 @@ npm run dev          # standalone demo at 127.0.0.1:5173
 ```
 
 `lib/`, `dist/`, `dist-demo/`, `public/vendor/`, `public/assets/` and `public/fonts/` are generated and git-ignored.
+
+The standalone demo has no host, so uploads and conversions run in the browser: GeoJSON, CSV (lon/lat or WKT), Shapefile (zip) and GeoTIFF (EPSG:4326 / 4490 / 4214 / 3857 only; 2D imagery and 3D terrain) can be uploaded directly. GeoTIFF tiles are rendered on demand in the browser, and uploaded files are kept in IndexedDB so layers survive a refresh. FileGDB needs GDAL and is still only available in the DSH plugin.
 
 ## Marketplace
 

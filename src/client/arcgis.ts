@@ -34,9 +34,25 @@ export interface ArcgisModule {
   TileInfo: any
   ElevationLayer: any
   BaseElevationLayer: any
+  /** Custom tile layer base used by the demo bridge to render local GeoTIFFs. */
+  BaseTileLayer: any
   SimpleMarkerSymbol: any
   SimpleLineSymbol: any
   SimpleFillSymbol: any
+  /** Labeling (point / line / polygon share one implementation). */
+  LabelClass: any
+  TextSymbol: any
+  LabelSymbol3D: any
+  TextSymbol3DLayer: any
+  /** CIM symbol parsing; used by the self-authored symbol gallery. */
+  CIMSymbol: {
+    fromJSON(json: unknown): any
+    new (properties?: Record<string, any>): any
+  }
+  /** Symbol preview rendering for the gallery thumbnails. */
+  symbolUtils: {
+    renderPreviewHTML(symbol: any, options?: Record<string, any>): Promise<HTMLElement>
+  }
   SimpleRenderer: any
   UniqueValueRenderer: any
   ClassBreaksRenderer: any

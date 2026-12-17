@@ -57,7 +57,7 @@
 - `dsh` >= 0.2.1-rc.2（开发环境 0.2.1-rc.5），Node.js >= 22。
 - 支持 **WebGL2** 的浏览器（ArcGIS SDK 的 2D / 3D 都依赖 WebGL2）。
 - 可选：`gdal-async`，用于 FileGDB 读取与 Shapefile 导出，安装方式见下文；未安装时其他格式不受影响。
-- 3D 文本标注依赖 Esri 字体，npm 包已内置；从 Git 安装或开发环境由脚本下载到 `public/fonts/woff2`（约 19 MB，一次即可），失败不影响安装，可执行 `npm run fetch:fonts` 补齐。2D 标注不受影响。
+- 文本标注依赖 Esri 字体：3D 标注使用 woff2 字体（`public/fonts/woff2`，约 19 MB）；2D 标注使用字形页（`public/fonts/arial-unicode-ms-regular/*.pbf` 与 `...-bold`，约 38 MB；每套字体覆盖全部 256 个码位段，中文字形与拉丁字符为真实字形，谚文段为空占位页，避免 SDK 因缺页导致整层不显示）。npm 包已内置；从 Git 安装或开发环境由 `npm run fetch:fonts` 一次性下载这两类字体，失败不影响安装，可重试补齐。
 
 ## 安装
 
@@ -239,7 +239,7 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 - **底图空白**：先看提示区分原因——“网络问题”表示宿主连不上 `tianditu.gov.cn`（无互联网或被防火墙限制），应恢复网络或改用内网自定义底图；“tk 问题”表示密钥无效、过期或超配额，应更换 tk；“未配置 tk”则需要先填写密钥。
 - **提示不支持 WebGL2**：开启硬件加速或更换新版 Chromium / Edge / Firefox。
 - **FileGDB 加载失败**：按“可选：安装 gdal-async”复制预编译二进制并重启。
-- **3D 标注缺失**：执行 `npm run fetch:fonts` 后重启。
+- **标注缺失或空白（2D/3D）**：执行 `npm run fetch:fonts` 后重启，将补齐 `public/fonts/woff2`（3D）与二维字形页。
 - **远程 URL 403 / CORS**：矢量数据由浏览器直接请求，请改用支持 CORS 的地址，或先下载到工作区再加载。
 - **GeoJSON 只显示部分要素**：同一文件的点、线、面混合时，ArcGIS GeoJSONLayer 只渲染第一个几何类型（回执的要素数与范围也只统计该类型）。请按几何类型拆分后分别加载；Shapefile 导出同样要求单一几何类型。
 
@@ -255,6 +255,8 @@ npm run dev          # 独立演示页 127.0.0.1:5173
 ```
 
 `lib/`、`dist/`、`dist-demo/`、`public/vendor/`、`public/assets/`、`public/fonts/` 为生成目录，已被 git 忽略。
+
+独立演示页没有 Host，文件上传与转换在浏览器内完成：GeoJSON、CSV（经纬度或 WKT）、Shapefile（zip）、GeoTIFF（仅 EPSG:4326 / 4490 / 4214 / 3857，支持二维影像与三维地形）可直接上传；GeoTIFF 瓦片由浏览器按需渲染，上传文件保存在 IndexedDB，刷新后仍能恢复图层。FileGDB 依赖 GDAL，仍需在 DSH 插件中使用。
 
 ## 市场
 

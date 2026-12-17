@@ -1,5 +1,6 @@
 import type { ArcgisModule } from '../arcgis'
 import type { GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
+import { loadCimSymbol, type SymbolGeometry } from './symbols'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -42,6 +43,22 @@ function markerStyleOf(value?: GeoSymbolSpec['marker']): string {
   }
 }
 
+/** ArcGIS layer geometryType -> symbol geometry bucket (point / line / polygon). */
+function symbolGeometryOf(geometryType: string): SymbolGeometry | undefined {
+  switch (geometryType) {
+    case 'point':
+    case 'multipoint':
+      return 'point'
+    case 'polyline':
+      return 'line'
+    case 'polygon':
+    case 'multipolygon':
+      return 'polygon'
+    default:
+      return undefined
+  }
+}
+
 function symbolFor(
   arcgis: ArcgisModule,
   geometryType: string,
@@ -75,7 +92,12 @@ function symbolFor(
  * Renderer inference. We wait for the layer to load so geometryType is known;
  * otherwise a point symbol silently fails to draw polygons.
  */
-export async function applyRenderer(arcgis: ArcgisModule, layer: any, spec?: GeoRendererSpec): Promise<void> {
+export async function applyRenderer(
+  arcgis: ArcgisModule,
+  layer: any,
+  spec?: GeoRendererSpec,
+  assetsBase?: string,
+): Promise<void> {
   try {
     await layer.load?.()
   } catch {
@@ -90,6 +112,22 @@ export async function applyRenderer(arcgis: ArcgisModule, layer: any, spec?: Geo
   }
 
   if (spec.type === 'simple') {
+    // A self-authored CIM symbol takes precedence over built-in shapes.
+    // GeoScene Online scopes symbols by geometry: a CIM symbol is only applied
+    // when its CIM type matches the layer geometry; mismatches fall through.
+    const cimRef = spec.symbol?.cimRef
+    const geometry = symbolGeometryOf(geometryType)
+    if (cimRef && assetsBase && geometry) {
+      const cim = await loadCimSymbol(arcgis, assetsBase, cimRef, geometry, spec.symbol?.cimColors)
+      if (cim) {
+        layer.renderer = new arcgis.SimpleRenderer({
+          symbol: cim,
+          ...(spec.opacity === undefined ? {} : { opacity: spec.opacity }),
+        })
+        return
+      }
+      // CIM failed to load or belongs to another geometry — fall through to the built-in symbol below.
+    }
     layer.renderer = new arcgis.SimpleRenderer({
       symbol: symbolFor(
         arcgis,

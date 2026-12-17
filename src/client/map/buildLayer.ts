@@ -3,6 +3,8 @@ import type { GeoLayerDescriptor, GeoRef } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
 import type { HostBridge } from '../hostBridge'
 import { applyRenderer } from './renderers'
+import { applyLabeling } from './labeling'
+import { blankTileCanvas, getDemoRaster } from './demoRaster'
 import { assertWebMercatorTileInfo, assertWmtsWebMercator } from '../tianditu'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -12,6 +14,8 @@ export interface BuildLayerOptions {
   bridge: HostBridge
   signal?: AbortSignal
   viewType?: '2d' | '3d'
+  /** Asset root used to resolve self-authored CIM symbols under `/symbols/`. */
+  assetsBase?: string
 }
 
 export function refUrl(ref: GeoRef): string {
@@ -115,6 +119,56 @@ function tmsLayer(arcgis: ArcgisModule, props: Record<string, unknown>): any {
     }
   }
   return new TmsWebTileLayer(props)
+}
+
+/**
+ * Demo-mode GeoTIFF layer: tiles are rendered in the browser by the demo
+ * bridge (geotiff.js, see `src/client/demo/geotiff.ts`) and pulled from the
+ * `demoRaster` registry instead of a host `/dsh-geo/tiles/...` URL.
+ */
+function buildDemoRasterLayer(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor, rasterId: string): any {
+  const Base = arcgis.BaseTileLayer
+  if (!Base?.createSubclass) {
+    throw geoError('OFFLINE_ASSET_MISSING', '当前离线包缺少自定义瓦片图层支持', '请重新执行 npm run build:arcgis')
+  }
+  const DemoRasterLayer = Base.createSubclass({
+    properties: { rasterId: {} },
+    fetchTile(level: number, row: number, col: number) {
+      const source = getDemoRaster(this.rasterId as string)
+      if (!source) return Promise.resolve(blankTileCanvas(256))
+      return source
+        .renderTile(level, row, col, 256)
+        .then(canvas => canvas ?? blankTileCanvas(256))
+        .catch(() => blankTileCanvas(256))
+    },
+  })
+  const fullExtent = descriptor.bbox
+    ? (() => {
+        const [xmin, ymin] = wgs84ToWebMercator(descriptor.bbox![0], descriptor.bbox![1])
+        const [xmax, ymax] = wgs84ToWebMercator(descriptor.bbox![2], descriptor.bbox![3])
+        return new arcgis.Extent({ xmin, ymin, xmax, ymax, spatialReference: { wkid: 3857 } })
+      })()
+    : undefined
+  const tileInfo = new arcgis.TileInfo({
+    dpi: 96,
+    rows: 256,
+    cols: 256,
+    origin: { x: -WEB_MERCATOR_ORIGIN, y: WEB_MERCATOR_ORIGIN, spatialReference: { wkid: 3857 } },
+    spatialReference: { wkid: 3857 },
+    lods: Array.from({ length: 19 }, (_, level) => ({
+      level,
+      resolution: 156543.03392800014 / 2 ** level,
+      scale: 591657527.591555 / 2 ** level,
+    })),
+  })
+  return new DemoRasterLayer({
+    rasterId,
+    title: descriptor.title,
+    opacity: descriptor.opacity,
+    visible: descriptor.visible,
+    tileInfo,
+    fullExtent,
+  })
 }
 
 interface SimpleField {
@@ -265,6 +319,8 @@ async function buildVector(
   url: string,
   kind: 'geojson' | 'csv' | 'feature',
   headers?: Record<string, string>,
+  assetsBase?: string,
+  scene = false,
 ): Promise<any> {
   const title = descriptor.title
   const opacity = descriptor.opacity
@@ -281,7 +337,9 @@ async function buildVector(
       popupEnabled: descriptor.popupEnabled ?? true,
     })
     applyPopup(descriptor, layer, fields)
-    await applyRenderer(arcgis, layer, descriptor.renderer)
+    await applyRenderer(arcgis, layer, descriptor.renderer, assetsBase)
+    // 点/线/面复用同一个标注入口。
+    applyLabeling(arcgis, layer, descriptor.labeling, { scene })
     return layer
   }
 
@@ -314,7 +372,8 @@ async function buildVector(
         }
       })
       .catch(() => undefined)
-    await applyRenderer(arcgis, layer, descriptor.renderer)
+    await applyRenderer(arcgis, layer, descriptor.renderer, assetsBase)
+    applyLabeling(arcgis, layer, descriptor.labeling, { scene })
     return layer
   }
 
@@ -331,7 +390,8 @@ async function buildVector(
     popupEnabled: descriptor.popupEnabled ?? true,
   })
   applyPopup(descriptor, layer, csvFields)
-  await applyRenderer(arcgis, layer, descriptor.renderer)
+  await applyRenderer(arcgis, layer, descriptor.renderer, assetsBase)
+  applyLabeling(arcgis, layer, descriptor.labeling, { scene })
   return layer
 }
 
@@ -343,7 +403,7 @@ async function buildVector(
  *   - everything else can live in either view, but is created for MapView by default.
  */
 export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: BuildLayerOptions): Promise<any> {
-  const { arcgis, bridge, signal } = options
+  const { arcgis, bridge, signal, assetsBase } = options
   let d = descriptor
 
   if (options.viewType === '2d' && (d.sourceType === 'sceneserver' || d.sourceType === 'tiles3d')) {
@@ -393,19 +453,22 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
   try {
     switch (d.sourceType) {
       case 'geojson':
-        return await buildVector(arcgis, d, url, 'geojson', headers)
+        return await buildVector(arcgis, d, url, 'geojson', headers, assetsBase, options.viewType === '3d')
 
       case 'csv':
         if (d.csv?.geometryKind === 'wkt') {
           throw geoError('CONVERT_FAILED', 'WKT CSV 必须由 Host 转换为 GeoJSON')
         }
-        return await buildVector(arcgis, d, url, 'csv', headers)
+        return await buildVector(arcgis, d, url, 'csv', headers, assetsBase, options.viewType === '3d')
 
       case 'shapefile':
       case 'filegdb':
         throw geoError('CONVERT_FAILED', 'Shapefile / FileGDB 必须由 Host 转换为 GeoJSON')
 
       case 'geotiff': {
+        if (typeof d.metadata?.demoRasterId === 'string') {
+          return buildDemoRasterLayer(arcgis, d, d.metadata.demoRasterId)
+        }
         const rawTemplate = (d.metadata?.tileTemplate as string | undefined) ?? url
         // ArcGIS WebTileLayer urlTemplate 要求完整 URL，相对路径基于当前页面 origin 解析。
         const template = rawTemplate.startsWith('http')
@@ -569,7 +632,7 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         const layerId = d.arcgis?.layerId ?? 0
         const base = serviceUrl.replace(/\/+$/, '')
         const featureUrl = /\/\d+$/.test(base) ? base : `${base}/${layerId}`
-        return await buildVector(arcgis, d, featureUrl, 'feature', headers)
+        return await buildVector(arcgis, d, featureUrl, 'feature', headers, assetsBase, options.viewType === '3d')
       }
 
       case 'imageserver': {

@@ -1,12 +1,36 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { SOURCE_TYPES, type GeoError, type GeoLayerDescriptor, type GeoRef, type GeoSymbolSpec, type SourceType } from '@shared/types'
+import {
+  SOURCE_TYPES,
+  type GeoCimStyleOverrides,
+  type GeoError,
+  type GeoLabelClassStyle,
+  type GeoLabelingSpec,
+  type GeoLayerDescriptor,
+  type GeoRef,
+  type GeoSymbolSpec,
+  type SourceType,
+} from '@shared/types'
 import type { CustomBasemap, HostConfig, RenderStatusRequest, WorkspaceEntry } from '@shared/protocol'
 import { toGeoError } from '@shared/errors'
 import { loadArcgis, configureArcgis, ensureArcgisCss, removeArcgisCss, type ArcgisModule } from '../arcgis'
 import { createHostBridge, type HostBridge } from '../hostBridge'
 import { buildArcGisLayer } from '../map/buildLayer'
 import { buildTerrainLayer } from '../map/elevation'
+import { applyRenderer } from '../map/renderers'
+import { applyLabeling, normalizeLabeling } from '../map/labeling'
+import {
+  loadSymbolManifest,
+  loadCimSymbol,
+  hasCimStyleOverrides,
+  renderSymbolThumbHTML,
+  groupsForGeometry,
+  symbolsForGroup,
+  geometryTitleOf,
+  type SymbolManifest,
+  type SymbolManifestEntry,
+  type SymbolGeometry,
+} from '../map/symbols'
 import {
   createMapSession,
   pickViewType,
@@ -19,6 +43,7 @@ import { createBasemapLayers, validateCustomBasemap } from '../tianditu'
 import { geoProbe } from '../probe/geoProbe'
 import { BasemapDialog } from './BasemapDialog'
 import { AttributeTable } from './AttributeTable'
+import { LabelingSection, LabelStyleEditor } from './LabelingEditor'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -318,8 +343,24 @@ function layerGeometryOf(layer: any): LayerGeometry | undefined {
   if (geometry === 'point' || geometry === 'multipoint') return 'point'
   if (geometry === 'polyline') return 'line'
   if (geometry === 'polygon' || geometry === 'multipolygon') return 'polygon'
-  if (layer?.type === 'tile' || layer?.type === 'web-tile' || layer?.type === 'imagery') return 'raster'
+  if (layer?.type === 'tile' || layer?.type === 'web-tile' || layer?.type === 'base-tile' || layer?.type === 'imagery') return 'raster'
   return undefined
+}
+
+/** 标注字段下拉可用的字段（点 / 线 / 面统一从图层 fields 提取）。 */
+function labelFieldsOf(layer: any): { name: string; alias: string }[] {
+  const raw: any[] = Array.isArray(layer?.fields) ? layer.fields : []
+  const list: { name: string; alias: string }[] = []
+  const seen = new Set<string>()
+  for (const field of raw) {
+    const name = field?.name
+    if (typeof name !== 'string' || !name || seen.has(name)) continue
+    if (field.type === 'geometry' || field.type === 'blob' || field.type === 'raster') continue
+    if (name.startsWith('__')) continue
+    seen.add(name)
+    list.push({ name, alias: typeof field.alias === 'string' && field.alias ? field.alias : name })
+  }
+  return list
 }
 
 /** 数据源视图直接展示来源路径或地址，不暴露内部数据承载方式。 */
@@ -640,6 +681,13 @@ function parseArcgisQuery(value: string): Record<string, string> | undefined {
   return Object.keys(result).length > 0 ? result : undefined
 }
 
+/** 按图层几何类型选择符号库：点/线/面各自独立，互不串用。 */
+const SYMBOL_GEOMETRY_LABEL: Record<SymbolGeometry, string> = {
+  point: '点符号',
+  line: '线符号',
+  polygon: '面符号',
+}
+
 /* 常用符号备选：点选形状、线选线型、面选填充图案 */
 const SYMBOL_OPTIONS: Record<
   'point' | 'line' | 'polygon',
@@ -744,6 +792,52 @@ function symbolSwatch(geometry: 'point' | 'line' | 'polygon', value: string, col
 
 type TimeoutResult<T> = { timedOut: true } | { timedOut: false; value?: T; error?: unknown }
 
+const formatCimNumber = (value: number): string =>
+  Number.isFinite(value) ? (Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100)) : '0'
+
+/** 样式面板数值输入：滑杆与数字框联动，输入非法值时回退到当前生效值。 */
+function CimNumberField(props: {
+  value: number
+  min: number
+  max: number
+  step: number
+  unit?: string
+  title?: string
+  disabled?: boolean
+  onChange: (value: number) => void
+}): any {
+  const [text, setText] = useState(formatCimNumber(props.value))
+  useEffect(() => {
+    setText(formatCimNumber(props.value))
+  }, [props.value])
+  return createElement(
+    'span',
+    { className: 'dsh-geo-cim-num' },
+    createElement('input', {
+      type: 'number',
+      className: 'dsh-geo-cim-num-input',
+      value: text,
+      min: props.min,
+      max: props.max,
+      step: props.step,
+      disabled: props.disabled,
+      title: props.title,
+      onChange: (event: { target: { value: string } }) => {
+        const raw = event.target.value
+        setText(raw)
+        const parsed = Number.parseFloat(raw)
+        if (!Number.isFinite(parsed)) return
+        props.onChange(Math.min(props.max, Math.max(props.min, parsed)))
+      },
+      onBlur: () => setText(formatCimNumber(props.value)),
+      onKeyDown: (event: { key: string; currentTarget: { blur: () => void } }) => {
+        if (event.key === 'Enter') event.currentTarget.blur()
+      },
+    }),
+    props.unit ? createElement('span', { className: 'dsh-geo-cim-unit' }, props.unit) : null,
+  )
+}
+
 function raceWithTimeout<T>(promise: Promise<T>, ms: number): Promise<TimeoutResult<T>> {
   return new Promise(resolve => {
     const timer = setTimeout(() => resolve({ timedOut: true }), ms)
@@ -842,9 +936,21 @@ export function MapPanel(props: MapPanelProps) {
   const [layerView, setLayerView] = useState<'drawing' | 'source'>('drawing')
   const [jsonTab, setJsonTab] = useState<'edit' | 'help'>('edit')
   const [layerMenu, setLayerMenu] = useState<{ id: string; left: number; top: number } | null>(null)
-  // 符号下拉框：记录展开的图层与浮层位置（浮层为 portal，避免被面板滚动容器裁剪）。
-  const [symbolMenu, setSymbolMenu] = useState<{ id: string; left: number; top: number } | null>(null)
+  // 符号库画廊浮层：记录展开的图层、浮层位置与几何类型（portal 避免被滚动容器裁剪）。
+  const [symbolMenu, setSymbolMenu] = useState<{
+    id: string
+    left: number
+    top: number
+    geometry: 'point' | 'line' | 'polygon'
+  } | null>(null)
   const symbolMenuRef = useRef<HTMLDivElement | null>(null)
+  // 符号库：manifest、当前分组、网格/列表视图、缩略图 HTML 缓存。
+  const [symbolManifest, setSymbolManifest] = useState<SymbolManifest | null>(null)
+  const [symbolGroup, setSymbolGroup] = useState<string>('')
+  const [symbolGridView, setSymbolGridView] = useState(true)
+  const [symbolThumbs, setSymbolThumbs] = useState<Record<string, string>>({})
+  // 已选 CIM 符号改色后的实时缩略图预览（key = src + 颜色覆盖）。
+  const [cimPreview, setCimPreview] = useState<{ key: string; html: string } | null>(null)
   // 数据源分组整组移除的二次确认：记录待移除的图层 id 与分组信息。
   const [confirmRemove, setConfirmRemove] = useState<{ ids: string[]; label: string; count: number } | null>(null)
   // 绘制顺序视图的拖拽排序：draggedId 为正在拖拽的图层，dragOverPos 为插入点（0..length，表示插到第 i 项之前）。
@@ -886,6 +992,15 @@ export function MapPanel(props: MapPanelProps) {
   const [navMode, setNavMode] = useState<'pan' | 'rotate'>('pan')
   const [viewState, setViewState] = useState<ViewState | null>(null)
   const [styleSectionOpen, setStyleSectionOpen] = useState(true)
+  const [cimBlocksOpen, setCimBlocksOpen] = useState<Record<'stroke' | 'marker' | 'fill', boolean>>({
+    stroke: true,
+    marker: true,
+    fill: true,
+  })
+  // 标注要素：图层字段列表（供标注字段下拉）、分区展开状态、正在编辑样式的标注类。
+  const [layerFields, setLayerFields] = useState<Record<string, { name: string; alias: string }[]>>({})
+  const [labelSectionOpen, setLabelSectionOpen] = useState(true)
+  const [labelStyleTarget, setLabelStyleTarget] = useState<{ layerId: string; classId: string } | null>(null)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -893,7 +1008,9 @@ export function MapPanel(props: MapPanelProps) {
   const viewCenterRef = useRef<[number, number] | undefined>(undefined)
   const viewZoomRef = useRef<number | undefined>(undefined)
   const arcgisRef = useRef<ArcgisModule | null>(null)
-  const layersRef = useRef<Map<string, { layer: any; sig: string }>>(new Map())
+  const layersRef = useRef<Map<string, { layer: any; sig: string; renderSig: string }>>(new Map())
+  // 每个图层的渲染器更新串行队列：样式面板连续改色时保证「最后一次」生效，且只在原图层上换 renderer。
+  const renderQueueRef = useRef<Map<string, Promise<void>>>(new Map())
   const renderedLayerIdsRef = useRef<Set<string>>(new Set())
   const terrainRef = useRef<{ id: string; sig: string; layer: any } | null>(null)
   // 二维视图下地形不加载：只回执一次 skipped，避免轮询期间重复发送。
@@ -1164,7 +1281,11 @@ export function MapPanel(props: MapPanelProps) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setSymbolMenu(null)
     }
-    const onScrollOrResize = () => setSymbolMenu(null)
+    const onScrollOrResize = (event: Event) => {
+      // 画廊内部滚动不应关闭浮层。
+      if (event.target instanceof Node && symbolMenuRef.current?.contains(event.target)) return
+      setSymbolMenu(null)
+    }
     document.addEventListener('mousedown', onDown, true)
     document.addEventListener('keydown', onKey)
     document.addEventListener('scroll', onScrollOrResize, true)
@@ -1176,6 +1297,111 @@ export function MapPanel(props: MapPanelProps) {
       window.removeEventListener('resize', onScrollOrResize)
     }
   }, [symbolMenu])
+
+  // 打开画廊时加载 manifest，并选定分组：严格限定当前图层的几何类型，
+  // 优先当前符号所在分组，其次取该几何类型的第一个分组（与 GeoScene Online 一致）。
+  useEffect(() => {
+    if (!symbolMenu) return
+    const geometry = symbolMenu.geometry
+    let cancelled = false
+    void loadSymbolManifest(assetsBase).then(manifest => {
+      if (cancelled || !manifest) return
+      setSymbolManifest(manifest)
+      const item = descriptors.find(descriptor => descriptor.id === symbolMenu.id)
+      const renderer = item?.renderer
+      const currentCim = renderer?.type === 'simple' ? renderer.symbol?.cimRef : undefined
+      const geometryGroups = groupsForGeometry(manifest, geometry)
+      const currentEntry =
+        currentCim && (currentCim.geometry === undefined || currentCim.geometry === geometry)
+          ? manifest.symbols.find(
+              entry =>
+                entry.geometry === geometry && (entry.src === currentCim.src || entry.id === currentCim.id),
+            )
+          : undefined
+      const group = geometryGroups.find(g => g.id === currentEntry?.group) ?? geometryGroups[0]
+      setSymbolGroup(group?.id ?? '')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [symbolMenu, assetsBase, descriptors])
+
+  // 当前分组的符号异步渲染缩略图：只取当前几何类型 + 当前类别，整组并发后一次性写入缓存。
+  useEffect(() => {
+    if (!symbolMenu || !symbolManifest || !symbolGroup) return
+    const arcgis = arcgisRef.current
+    if (!arcgis) return
+    let cancelled = false
+    const entries = symbolsForGroup(symbolManifest, symbolMenu.geometry, symbolGroup)
+    if (entries.length === 0) return
+    void Promise.all(
+      entries.map(async entry => {
+        const symbol = await loadCimSymbol(
+          arcgis,
+          assetsBase,
+          { src: entry.src, id: entry.id, title: entry.title },
+          entry.geometry,
+        )
+        if (!symbol) return null
+        const html = await renderSymbolThumbHTML(arcgis, symbol, 36)
+        return html ? ([entry.src, html] as const) : null
+      }),
+    ).then(pairs => {
+      if (cancelled) return
+      const loaded = pairs.filter((pair): pair is readonly [string, string] => pair !== null)
+      if (loaded.length === 0) return
+      setSymbolThumbs(current => {
+        const merged = { ...current }
+        for (const [src, html] of loaded) merged[src] = html
+        return merged
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [symbolMenu, symbolManifest, symbolGroup, assetsBase])
+
+  // 样式面板显示已选 CIM 符号的颜色属性，需要清单中的颜色角色/默认色，因此预先加载。
+  useEffect(() => {
+    let cancelled = false
+    void loadSymbolManifest(assetsBase).then(manifest => {
+      if (!cancelled && manifest) setSymbolManifest(manifest)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [assetsBase])
+
+  const styleDescriptorForPreview = descriptors.find(descriptor => descriptor.id === stylingId)
+  const styleRendererForPreview = styleDescriptorForPreview?.renderer
+  const styleCimRefForPreview = styleRendererForPreview?.type === 'simple' ? styleRendererForPreview.symbol?.cimRef : undefined
+  const styleCimColorsForPreview = styleRendererForPreview?.type === 'simple' ? styleRendererForPreview.symbol?.cimColors : undefined
+  const styleCimPreviewKey = styleCimRefForPreview
+    ? `${styleCimRefForPreview.src}|${JSON.stringify(styleCimColorsForPreview ?? {})}`
+    : ''
+
+  // 修改符号颜色后重新渲染样式按钮缩略图。
+  useEffect(() => {
+    const arcgis = arcgisRef.current
+    if (!styleOpen || !styleCimRefForPreview || !hasCimStyleOverrides(styleCimColorsForPreview)) {
+      setCimPreview(null)
+      return
+    }
+    if (!arcgis) return
+    let cancelled = false
+    const ref = styleCimRefForPreview
+    const overrides = styleCimColorsForPreview
+    const key = styleCimPreviewKey
+    void (async () => {
+      const symbol = await loadCimSymbol(arcgis, assetsBase, ref, ref.geometry, overrides)
+      if (!symbol) return
+      const html = await renderSymbolThumbHTML(arcgis, symbol, 36)
+      if (!cancelled && html) setCimPreview({ key, html })
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [styleOpen, styleCimPreviewKey, assetsBase])
 
   useEffect(() => {
     if (typeof localStorage === 'undefined') return
@@ -1512,6 +1738,13 @@ export function MapPanel(props: MapPanelProps) {
           entry.layer.destroy?.()
           layersRef.current.delete(id)
           renderedLayerIdsRef.current.delete(id)
+          renderQueueRef.current.delete(id)
+          setLayerFields(previous => {
+            if (!(id in previous)) return previous
+            const next = { ...previous }
+            delete next[id]
+            return next
+          })
         }
       }
 
@@ -1522,7 +1755,6 @@ export function MapPanel(props: MapPanelProps) {
           sourceType: descriptor.sourceType,
           ref: descriptor.ref,
           crs: descriptor.crs,
-          renderer: descriptor.renderer,
           rasterRole: descriptor.rasterRole,
           verticalUnit: descriptor.verticalUnit,
           csv: descriptor.csv,
@@ -1540,8 +1772,35 @@ export function MapPanel(props: MapPanelProps) {
           // 注意：bbox 不进 sig——bbox 是元数据（渲染后可能从 layer.fullExtent 回填），
           // 不应该因为 bbox 变化就重建 ArcGIS layer。
         })
+        // 样式（颜色 / 符号 / 分类）与标注（标注类 / 标注样式）单独作为渲染签名：
+        // 变化时只原地替换 renderer / labelingInfo，不销毁重建图层，避免闪烁。
+        const renderSig = JSON.stringify({ renderer: descriptor.renderer ?? null, labeling: descriptor.labeling ?? null })
         const existing = layersRef.current.get(descriptor.id)
-        if (existing?.sig === sig) continue
+        if (existing && existing.sig === sig) {
+          if (existing.renderSig !== renderSig) {
+            existing.renderSig = renderSig
+            const targetLayer = existing.layer
+            const renderer = descriptor.renderer
+            const labeling = descriptor.labeling
+            const scene = viewType === '3d'
+            const previousTask = renderQueueRef.current.get(descriptor.id) ?? Promise.resolve()
+            const nextTask = previousTask
+              .catch(() => undefined)
+              .then(async () => {
+                // 排队期间图层可能已被重建/移除，只更新仍然存活的那个实例。
+                if (layersRef.current.get(descriptor.id)?.layer !== targetLayer) return
+                await applyRenderer(arcgis, targetLayer, renderer, assetsBase)
+                // 点 / 线 / 面共用同一 applyLabeling 入口，原地更新标注。
+                applyLabeling(arcgis, targetLayer, labeling, { scene })
+              })
+              .catch(() => undefined)
+            const tracked = nextTask.then(() => {
+              if (renderQueueRef.current.get(descriptor.id) === tracked) renderQueueRef.current.delete(descriptor.id)
+            })
+            renderQueueRef.current.set(descriptor.id, tracked)
+          }
+          continue
+        }
         const hasRendered = renderedLayerIdsRef.current.has(descriptor.id)
         const attempt =
           typeof descriptor.metadata?.pendingAttempt === 'number'
@@ -1554,7 +1813,7 @@ export function MapPanel(props: MapPanelProps) {
         }
         setLayerStates(previous => ({ ...previous, [descriptor.id]: { state: 'loading' } }))
         try {
-          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge, viewType })
+          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge, viewType, assetsBase })
           if (cancelled) {
             layer?.destroy?.()
             return
@@ -1566,9 +1825,14 @@ export function MapPanel(props: MapPanelProps) {
               [descriptor.id]: { ...(previous[descriptor.id] ?? { state: 'loading' }), geometry },
             }))
           }
+          // 标注字段列表：点 / 线 / 面同样从图层 fields 读取。
+          if (geometry && geometry !== 'raster') {
+            const fields = labelFieldsOf(layer)
+            setLayerFields(previous => ({ ...previous, [descriptor.id]: fields }))
+          }
           session.addLayer(layer)
           layer.visible = !hiddenRef.current.has(descriptor.id)
-          layersRef.current.set(descriptor.id, { layer, sig })
+          layersRef.current.set(descriptor.id, { layer, sig, renderSig })
           renderedLayerIdsRef.current.add(descriptor.id)
           // 重建后图层会被追加到末尾，按 descriptor 顺序重新排列绘制顺序。
           session.reorderLayers(
@@ -2188,6 +2452,31 @@ export function MapPanel(props: MapPanelProps) {
     )
   }
 
+  /** 标注要素配置（点 / 线 / 面共用）：整份写回 descriptor.labeling，渲染签名原地刷新图层。 */
+  function updateLayerLabeling(id: string, labeling: GeoLabelingSpec) {
+    const normalized = normalizeLabeling(labeling)
+    setDescriptors(previous =>
+      previous.map(descriptor => (descriptor.id === id ? { ...descriptor, labeling: normalized } : descriptor)),
+    )
+  }
+
+  /** 标注样式：局部更新某个标注类的 style，保持同一对象引用链之外的字段不变。 */
+  function updateLabelClassStyle(layerId: string, classId: string, patch: Partial<GeoLabelClassStyle>) {
+    setDescriptors(previous =>
+      previous.map(descriptor => {
+        if (descriptor.id !== layerId) return descriptor
+        const labeling = normalizeLabeling(descriptor.labeling)
+        return {
+          ...descriptor,
+          labeling: {
+            ...labeling,
+            classes: labeling.classes.map(cls => (cls.id === classId ? { ...cls, style: { ...cls.style, ...patch } } : cls)),
+          },
+        }
+      }),
+    )
+  }
+
   // —— 绘制顺序视图拖拽排序 ——
   function handleDragStart(event: DragEventLike, id: string) {
     setDraggedId(id)
@@ -2286,22 +2575,10 @@ export function MapPanel(props: MapPanelProps) {
         let ref: GeoRef
 
         const upload = await bridge.upload(file.name, bytesToBase64(buffer), currentSessionId())
-        if (upload.ok && upload.ref) {
-          ref = upload.ref
-        } else if (
-          upload.error?.code === 'HOST_UNAVAILABLE' &&
-          buffer.byteLength <= 2 * 1024 * 1024 &&
-          /\.(geojson|json|csv|txt)$/i.test(file.name)
-        ) {
-          // 仅演示模式没有 Host 时直接在浏览器读取小型文本文件；真实上传失败必须提示。
-          ref = {
-            kind: 'dataUri',
-            dataUri: `data:${file.type || 'text/plain'};base64,${bytesToBase64(buffer)}`,
-            name: file.name,
-          }
-        } else {
+        if (!upload.ok || !upload.ref) {
           throw new Error(upload.error?.message ?? '上传失败：Host 不可用')
         }
+        ref = upload.ref
 
         const probe = await geoProbe({ ref, fileName: file.name, bytes: buffer })
         if (!probe.ok || !probe.descriptor) throw new Error(probe.error?.message ?? '无法识别格式')
@@ -2809,6 +3086,95 @@ export function MapPanel(props: MapPanelProps) {
     const currentSymbol =
       (renderer?.type === 'simple' ? renderer.symbol?.[symbolConfig?.key ?? 'marker'] : undefined) ??
       symbolConfig?.fallback
+    const cimRef = renderer?.type === 'simple' ? renderer.symbol?.cimRef : undefined
+    const cimStyle = renderer?.type === 'simple' ? renderer.symbol?.cimColors : undefined
+    const cimEntry = cimRef
+      ? symbolManifest?.symbols.find(
+          entry =>
+            entry.src === cimRef.src || (entry.id === cimRef.id && entry.geometry === (cimRef.geometry ?? geometry)),
+        )
+      : undefined
+    const hasCimOverrides = hasCimStyleOverrides(cimStyle)
+    // 已选 CIM 符号：改色后优先显示实时预览；新缩略图渲染完成前保留同一符号的上一次预览，
+    // 不同符号才回退画廊缓存缩略图与内置几何示意，避免改色时按钮图标闪回默认图标。
+    const previewForSameSymbol =
+      cimPreview && cimRef && cimPreview.key.startsWith(`${cimRef.src}|`) ? cimPreview.html : undefined
+    const currentCimThumb = cimRef ? previewForSameSymbol ?? symbolThumbs[cimRef.src] : undefined
+    const colorDisabled = !STYLEABLE_COLOR.has(item.sourceType) || !simpleColor
+    const symbolSpec = renderer?.type === 'simple' ? renderer.symbol : undefined
+    const patchCimOverrides = (patch: Partial<GeoCimStyleOverrides> | null) => {
+      if (!cimRef) return
+      const nextSymbol: GeoSymbolSpec = { ...(symbolSpec ?? {}), cimRef }
+      if (patch === null) {
+        delete nextSymbol.cimColors
+      } else {
+        nextSymbol.cimColors = { ...(symbolSpec?.cimColors ?? {}), ...patch }
+      }
+      updateLayerStyle(item.id, { symbol: nextSymbol })
+    }
+    const cimColorRow = (
+      key: string,
+      label: string,
+      value: string,
+      title: string,
+      onPick: (value: string) => void,
+    ) =>
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-color-row', key },
+        createElement('span', { className: 'dsh-geo-style-label' }, label),
+        createElement(
+          'span',
+          { className: 'dsh-geo-cim-color-ctl' },
+          createElement('span', { className: 'dsh-geo-cim-hex' }, value.toUpperCase()),
+          createElement('input', {
+            type: 'color',
+            className: 'dsh-geo-color',
+            value,
+            disabled: colorDisabled,
+            title,
+            onChange: (event: { target: { value: string } }) => onPick(event.target.value),
+          }),
+        ),
+      )
+    const cimNumberRow = (
+      key: string,
+      label: string,
+      value: number,
+      opts: { min: number; max: number; step: number; unit?: string; title?: string; disabled?: boolean },
+      onChange: (value: number) => void,
+    ) =>
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-field', key },
+        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+        createElement(
+          'div',
+          { className: 'dsh-geo-cim-field-ctl' },
+          createElement('input', {
+            type: 'range',
+            className: 'dsh-geo-cim-range',
+            value: String(value),
+            min: opts.min,
+            max: opts.max,
+            step: opts.step,
+            disabled: opts.disabled ?? colorDisabled,
+            title: opts.title ?? label,
+            'aria-label': opts.title ?? label,
+            onChange: (event: { target: { value: string } }) => onChange(Number(event.target.value)),
+          }),
+          createElement(CimNumberField, {
+            value,
+            min: opts.min,
+            max: opts.max,
+            step: opts.step,
+            unit: opts.unit,
+            title: opts.title ?? label,
+            disabled: opts.disabled ?? colorDisabled,
+            onChange,
+          }),
+        ),
+      )
     const openSymbolMenu = (event: { currentTarget: HTMLElement }) => {
       if (!symbolConfig) return
       if (symbolMenu?.id === item.id) {
@@ -2816,12 +3182,12 @@ export function MapPanel(props: MapPanelProps) {
         return
       }
       const rect = event.currentTarget.getBoundingClientRect()
-      const width = symbolConfig.options.length * 28 + 10
+      const width = 300
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
-      setSymbolMenu({ id: item.id, left, top: rect.bottom + 4 })
+      setSymbolMenu({ id: item.id, left, top: rect.bottom + 4, geometry: geometry as 'point' | 'line' | 'polygon' })
     }
     const symbolPicker =
-      symbolConfig && STYLEABLE_COLOR.has(item.sourceType)
+      !cimRef && symbolConfig && STYLEABLE_COLOR.has(item.sourceType)
         ? [
             createElement('span', { className: 'dsh-geo-style-label', key: 'label' }, '符号'),
             createElement(
@@ -2832,32 +3198,251 @@ export function MapPanel(props: MapPanelProps) {
                 disabled: !symbolEnabled,
                 title: !symbolEnabled
                   ? '当前使用分类/分级渲染'
-                  : `当前符号：${symbolConfig.options.find(option => option.value === currentSymbol)?.label ?? ''}，点击更换`,
+                  : `打开${SYMBOL_GEOMETRY_LABEL[geometry as SymbolGeometry] ?? '符号'}库`,
                 onClick: openSymbolMenu,
               },
-              symbolSwatch(geometry as 'point' | 'line' | 'polygon', String(currentSymbol), color),
+              currentCimThumb
+                ? createElement('span', {
+                    className: 'dsh-geo-symbol-cim',
+                    dangerouslySetInnerHTML: { __html: currentCimThumb },
+                  })
+                : symbolSwatch(geometry as 'point' | 'line' | 'polygon', String(currentSymbol), color),
               createElement('span', { className: 'dsh-geo-symbol-caret', 'aria-hidden': true }, '▾'),
             ),
           ]
         : []
+
+    // —— 已选 CIM 符号：在线样式面板式详细配置 ——
+    const cimStrokeWidthValue =
+      typeof cimStyle?.strokeWidth === 'number' ? cimStyle.strokeWidth : cimEntry?.outlineWidth ?? 1
+    const cimMarkerSizeValue =
+      typeof cimStyle?.markerSize === 'number' ? cimStyle.markerSize : cimEntry?.markerSize ?? 16
+    const cimMarkerRotationValue =
+      typeof cimStyle?.markerRotation === 'number' ? cimStyle.markerRotation : cimEntry?.markerRotation ?? 0
+    const cimPlacementValue = cimStyle?.markerPlacement ?? cimEntry?.markerPlacement ?? 'fixed'
+    const cimBlock = (key: 'stroke' | 'marker' | 'fill', title: string, children: any[]) => {
+      const open = cimBlocksOpen[key]
+      return createElement(
+        'div',
+        { className: `dsh-geo-cim-block${open ? '' : ' is-collapsed'}`, key: `cim-block-${key}` },
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-geo-cim-block-head',
+            'aria-expanded': open,
+            onClick: () => setCimBlocksOpen(previous => ({ ...previous, [key]: !previous[key] })),
+          },
+          createElement('span', { className: `dsh-geo-cim-block-icon is-${key}`, 'aria-hidden': true }),
+          createElement('span', { className: 'dsh-geo-cim-block-title' }, title),
+          createElement('span', { className: 'dsh-geo-cim-block-chev', 'aria-hidden': true }, '▾'),
+        ),
+        open ? createElement('div', { className: 'dsh-geo-cim-block-body' }, ...children) : null,
+      )
+    }
+    const cimDetail = cimRef
+      ? [
+          createElement(
+            'div',
+            { className: 'dsh-geo-cim-current', key: 'cim-current' },
+            createElement('span', { className: 'dsh-geo-style-label' }, '当前符号'),
+            createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-geo-cim-current-card',
+                disabled: !symbolEnabled,
+                title: !symbolEnabled ? '当前使用分类/分级渲染' : '打开符号库更换符号',
+                onClick: openSymbolMenu,
+              },
+              createElement(
+                'span',
+                { className: 'dsh-geo-cim-current-thumb' },
+                currentCimThumb
+                  ? createElement('span', {
+                      className: 'dsh-geo-symbol-cim',
+                      dangerouslySetInnerHTML: { __html: currentCimThumb },
+                    })
+                  : symbolSwatch(
+                      geometry as 'point' | 'line' | 'polygon',
+                      String(currentSymbol),
+                      color,
+                    ),
+              ),
+              createElement(
+                'span',
+                { className: 'dsh-geo-cim-current-name' },
+                cimEntry?.title ?? cimRef.title ?? '符号',
+              ),
+              createElement('span', { className: 'dsh-geo-cim-current-arrow', 'aria-hidden': true }, '›'),
+            ),
+          ),
+          // 轮廓宽度：多边形外轮廓（与「实线笔划 - 宽度」同一参数）
+          cimEntry && geometry === 'polygon' && typeof cimEntry.outlineWidth === 'number'
+            ? cimNumberRow(
+                'cim-outline-width',
+                '轮廓宽度',
+                cimStrokeWidthValue,
+                { min: 0.1, max: 10, step: 0.1, unit: '像素', title: '多边形轮廓宽度' },
+                value => patchCimOverrides({ strokeWidth: value }),
+              )
+            : null,
+          // 实线笔划：线要素本身 / 多边形轮廓
+          cimEntry && typeof cimEntry.outlineWidth === 'number'
+            ? cimBlock('stroke', '实线笔划', [
+                cimColorRow(
+                  'cim-stroke-color',
+                  '颜色',
+                  cimStyle?.stroke ?? cimEntry.strokeColor ?? '#0f766e',
+                  '轮廓/线条颜色（保留透明度）',
+                  value => patchCimOverrides({ stroke: value }),
+                ),
+                cimNumberRow(
+                  'cim-stroke-transparency',
+                  '透明度',
+                  typeof cimStyle?.strokeTransparency === 'number' ? cimStyle.strokeTransparency : 0,
+                  { min: 0, max: 100, step: 1, unit: '%', title: '实线笔划透明度' },
+                  value => patchCimOverrides({ strokeTransparency: value }),
+                ),
+                cimNumberRow(
+                  'cim-stroke-width',
+                  '宽度',
+                  cimStrokeWidthValue,
+                  { min: 0.1, max: 10, step: 0.1, unit: '像素', title: '实线笔划宽度' },
+                  value => patchCimOverrides({ strokeWidth: value }),
+                ),
+              ])
+            : null,
+          // 矢量标记：点符号标记，以及 Hatch / Landscape 等面填充图案
+          cimEntry && typeof cimEntry.markerSize === 'number'
+            ? cimBlock('marker', '矢量标记', [
+                cimColorRow(
+                  'cim-marker-color',
+                  '颜色',
+                  cimStyle?.color ?? cimEntry.fillColor ?? cimEntry.strokeColor ?? symbolManifest?.color ?? '#0f766e',
+                  '矢量标记颜色（整体重着色，保留明暗层次）',
+                  value => patchCimOverrides({ color: value }),
+                ),
+                cimNumberRow(
+                  'cim-marker-transparency',
+                  '透明度',
+                  typeof cimStyle?.markerTransparency === 'number' ? cimStyle.markerTransparency : 0,
+                  { min: 0, max: 100, step: 1, unit: '%', title: '矢量标记透明度' },
+                  value => patchCimOverrides({ markerTransparency: value }),
+                ),
+                cimNumberRow(
+                  'cim-marker-size',
+                  '大小',
+                  cimMarkerSizeValue,
+                  { min: 4, max: 128, step: 1, unit: '像素', title: '矢量标记大小' },
+                  value => patchCimOverrides({ markerSize: value }),
+                ),
+                cimNumberRow(
+                  'cim-marker-rotation',
+                  '旋转',
+                  cimMarkerRotationValue,
+                  { min: 0, max: 360, step: 1, unit: '°', title: '矢量标记旋转角度' },
+                  value => patchCimOverrides({ markerRotation: value }),
+                ),
+                cimEntry.markerPlacement
+                  ? createElement(
+                      'div',
+                      { className: 'dsh-geo-cim-field', key: 'cim-marker-placement' },
+                      createElement('span', { className: 'dsh-geo-cim-field-label' }, '标记放置'),
+                      createElement(
+                        'div',
+                        { className: 'dsh-geo-cim-field-ctl' },
+                        createElement(
+                          'select',
+                          {
+                            className: 'dsh-geo-input dsh-geo-cim-select',
+                            value: cimPlacementValue,
+                            disabled: colorDisabled,
+                            title: '矢量标记在面内的分布方式',
+                            onChange: (event: { target: { value: string } }) =>
+                              patchCimOverrides({
+                                markerPlacement: event.target.value === 'random' ? 'random' : 'fixed',
+                              }),
+                          },
+                          createElement('option', { value: 'fixed' }, '固定网格'),
+                          createElement('option', { value: 'random' }, '随机分布'),
+                        ),
+                      ),
+                    )
+                  : null,
+              ])
+            : null,
+          // 实心填充：Polygon Fill 的面填充
+          cimEntry?.fillLayer
+            ? cimBlock('fill', '实心填充', [
+                cimColorRow(
+                  'cim-fill-color',
+                  '填充颜色',
+                  cimStyle?.fill ?? cimEntry.fillColor ?? '#0f766e',
+                  '实心填充颜色',
+                  value => patchCimOverrides({ fill: value }),
+                ),
+                cimNumberRow(
+                  'cim-fill-transparency',
+                  '填充透明度',
+                  typeof cimStyle?.fillTransparency === 'number' ? cimStyle.fillTransparency : 0,
+                  { min: 0, max: 100, step: 1, unit: '%', title: '实心填充透明度' },
+                  value => patchCimOverrides({ fillTransparency: value }),
+                ),
+              ])
+            : null,
+          // 清单尚未就绪时的基本回退：仍可调整主色
+          !cimEntry
+            ? cimColorRow(
+                'cim-main-color',
+                '符号颜色',
+                cimStyle?.color ?? symbolManifest?.color ?? '#0f766e',
+                '符号主色（整体重着色，保留明暗层次）',
+                value => patchCimOverrides({ color: value }),
+              )
+            : null,
+          hasCimOverrides
+            ? createElement(
+                'div',
+                { className: 'dsh-geo-cim-color-actions', key: 'cim-reset-row' },
+                createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-geo-mini dsh-geo-cim-reset',
+                    title: '恢复该符号的默认颜色与参数',
+                    onClick: () => patchCimOverrides(null),
+                  },
+                  '恢复默认样式',
+                ),
+              )
+            : null,
+        ].filter(Boolean)
+      : null
+
     return createElement(
       'div',
-      { className: 'dsh-geo-style' },
-      ...symbolPicker,
-      createElement('span', { className: 'dsh-geo-style-label' }, '颜色'),
-      createElement('input', {
-        type: 'color',
-        className: 'dsh-geo-color',
-        value: color,
-        disabled: !STYLEABLE_COLOR.has(item.sourceType) || !simpleColor,
-        title: !STYLEABLE_COLOR.has(item.sourceType)
-          ? '该数据源不支持改颜色'
-          : !simpleColor
-            ? '当前使用分类/分级渲染'
-            : '图层颜色',
-        onChange: (event: { target: { value: string } }) =>
-          updateLayerStyle(item.id, { color: event.target.value }),
-      }),
+      { className: `dsh-geo-style${cimRef ? ' is-cim-detail' : ''}` },
+      ...(cimRef
+        ? cimDetail ?? []
+        : [
+            ...symbolPicker,
+            createElement('span', { className: 'dsh-geo-style-label', key: 'color-label' }, '颜色'),
+            createElement('input', {
+              key: 'color-input',
+              type: 'color',
+              className: 'dsh-geo-color',
+              value: color,
+              disabled: !STYLEABLE_COLOR.has(item.sourceType) || !simpleColor,
+              title: !STYLEABLE_COLOR.has(item.sourceType)
+                ? '该数据源不支持改颜色'
+                : !simpleColor
+                  ? '当前使用分类/分级渲染'
+                  : '图层颜色',
+              onChange: (event: { target: { value: string } }) =>
+                updateLayerStyle(item.id, { color: event.target.value }),
+            }),
+          ]),
       ...(item.sourceType === 'geotiff' || item.sourceType === 'imageserver'
         ? [
             createElement('span', { className: 'dsh-geo-style-label', key: 'raster-role-label' }, '数据用途'),
@@ -2914,6 +3499,7 @@ export function MapPanel(props: MapPanelProps) {
   const toggleStylePanel = (id: string) => {
     if (stylingId === id && styleOpen) {
       setStyleOpen(false)
+      setLabelStyleTarget(null)
       return
     }
     setThemeMenu(null)
@@ -2923,7 +3509,14 @@ export function MapPanel(props: MapPanelProps) {
     setExportMenuId(null)
     setLayerMenu(null)
     setStylingId(id)
+    setLabelStyleTarget(null)
     setStyleOpen(true)
+  }
+
+  /** 关闭样式面板时一并退出标注样式子视图，下次打开回到标注要素列表。 */
+  const closeStylePanel = () => {
+    setLabelStyleTarget(null)
+    setStyleOpen(false)
   }
 
   const openLayerMenu = (id: string, event: { currentTarget: HTMLElement }) => {
@@ -3236,42 +3829,151 @@ export function MapPanel(props: MapPanelProps) {
     if (!symbolMenu) return null
     const item = descriptors.find(descriptor => descriptor.id === symbolMenu.id)
     if (!item) return null
-    const geometry = layerStates[item.id]?.geometry
-    const config = geometry === 'raster' || !geometry ? null : SYMBOL_OPTIONS[geometry]
-    if (!config) return null
+    const geometry = symbolMenu.geometry
     const renderer = item.renderer
     const simpleColor = !renderer || renderer.type === 'simple'
-    const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
-    const current = (renderer?.type === 'simple' ? renderer.symbol?.[config.key] : undefined) ?? config.fallback
+    const currentCimId = renderer?.type === 'simple' ? renderer.symbol?.cimRef?.id : undefined
+    const currentCimSrc = renderer?.type === 'simple' ? renderer.symbol?.cimRef?.src : undefined
+    const manifest = symbolManifest
+    // GeoScene Online 逻辑：符号类别按当前编辑的几何类型取来源——点只列点、线只列线、面只列面。
+    const groups = groupsForGeometry(manifest, geometry)
+    // 类别下拉按 family（经典符号 / 矢量符号）分组显示。
+    const families: Array<{ name: string; items: typeof groups }> = []
+    for (const group of groups) {
+      const family = families.find(entry => entry.name === group.family)
+      if (family) family.items.push(group)
+      else families.push({ name: group.family, items: [group] })
+    }
+    const activeGroup = groups.some(group => group.id === symbolGroup) ? symbolGroup : groups[0]?.id ?? ''
+    const visibleSymbols = symbolsForGroup(manifest, geometry, activeGroup)
+    const groupTitle = groups.find(g => g.id === activeGroup)?.title ?? geometryTitleOf(manifest, geometry)
+    const geometryTitle = geometryTitleOf(manifest, geometry)
+
+    const chooseSymbol = (entry: SymbolManifestEntry) => {
+      // 防御：点/线/面样式严格隔离，任何跨几何类型的符号都不会被写入图层。
+      if (entry.geometry !== geometry) return
+      // 换符号时清掉上一个符号的颜色覆盖，避免旧颜色串到新符号上。
+      const baseSymbol = renderer?.type === 'simple' ? renderer.symbol : undefined
+      const { cimColors: _previousCimColors, ...restSymbol } = baseSymbol ?? {}
+      updateLayerStyle(item.id, {
+        symbol: {
+          ...restSymbol,
+          cimRef: { src: entry.src, id: entry.id, title: entry.title, geometry: entry.geometry },
+        } as GeoSymbolSpec,
+      })
+      setSymbolMenu(null)
+    }
+
     return createPortal(
       createElement(
         'div',
         {
-          className: 'dsh-geo-symbol-menu',
+          className: 'dsh-geo-symbol-gallery',
           ref: symbolMenuRef,
           style: { left: symbolMenu.left, top: symbolMenu.top },
         },
-        ...config.options.map(option =>
+        // 头部：标题（带几何类型徽标）+ 网格/列表切换
+        createElement(
+          'div',
+          { className: 'dsh-geo-sg-head', key: 'head' },
           createElement(
-            'button',
-            {
-              key: option.value,
-              className: `dsh-geo-symbol-option${current === option.value ? ' is-active' : ''}`,
-              title: option.label,
-              disabled: !simpleColor,
-              onClick: () => {
-                // 保留已有符号字段（如 size/width），只替换当前几何类型对应的键。
-                updateLayerStyle(item.id, {
-                  symbol: {
-                    ...(renderer?.type === 'simple' ? renderer.symbol : undefined),
-                    [config.key]: option.value,
-                  } as GeoSymbolSpec,
-                })
-                setSymbolMenu(null)
-              },
-            },
-            symbolSwatch(geometry as 'point' | 'line' | 'polygon', option.value, color),
+            'span',
+            { className: 'dsh-geo-sg-title' },
+            '符号样式',
+            createElement('span', { className: 'dsh-geo-sg-geo' }, geometryTitle),
           ),
+          createElement(
+            'div',
+            { className: 'dsh-geo-sg-viewtoggle', role: 'group', 'aria-label': '视图' },
+            createElement(
+              'button',
+              {
+                className: `dsh-geo-sg-viewbtn${symbolGridView ? ' is-active' : ''}`,
+                title: '网格视图',
+                'aria-label': '网格视图',
+                onClick: () => setSymbolGridView(true),
+              },
+              '▦',
+            ),
+            createElement(
+              'button',
+              {
+                className: `dsh-geo-sg-viewbtn${symbolGridView ? '' : ' is-active'}`,
+                title: '列表视图',
+                'aria-label': '列表视图',
+                onClick: () => setSymbolGridView(false),
+              },
+              '☰',
+            ),
+          ),
+        ),
+        // 类别下拉：仅列出当前几何类型的类别，按 family 分组
+        createElement(
+          'div',
+          { className: 'dsh-geo-sg-cat', key: 'cat' },
+          createElement('span', { className: 'dsh-geo-style-label' }, '类别'),
+          createElement(
+            'select',
+            {
+              className: 'dsh-geo-input dsh-geo-sg-select',
+              value: activeGroup,
+              disabled: !simpleColor || groups.length === 0,
+              onChange: (event: { target: { value: string } }) => setSymbolGroup(event.target.value),
+            },
+            ...(groups.length === 0
+              ? [createElement('option', { key: 'none', value: '' }, '暂无类别')]
+              : families.map(family =>
+                  createElement(
+                    'optgroup',
+                    { key: family.name, label: family.name },
+                    ...family.items.map(group =>
+                      createElement('option', { key: group.id, value: group.id }, group.title),
+                    ),
+                  ),
+                )),
+          ),
+        ),
+        // 缩略图墙
+        createElement(
+          'div',
+          {
+            className: `dsh-geo-sg-body${symbolGridView ? ' is-grid' : ' is-list'}`,
+            key: 'body',
+          },
+          visibleSymbols.length === 0
+            ? createElement(
+                'p',
+                { className: 'dsh-geo-style-empty' },
+                !manifest ? '符号库加载中或不可用…' : groups.length === 0 ? '当前几何类型暂无可用符号' : '该类别暂无符号',
+              )
+            : visibleSymbols.map(entry => {
+                const active =
+                  entry.geometry === geometry &&
+                  (currentCimSrc ? currentCimSrc === entry.src : currentCimId === entry.id)
+                const thumb = symbolThumbs[entry.src]
+                return createElement(
+                  'button',
+                  {
+                    key: entry.id,
+                    className: `dsh-geo-sg-tile${active ? ' is-active' : ''}`,
+                    title: entry.title,
+                    disabled: !simpleColor,
+                    onClick: () => chooseSymbol(entry),
+                  },
+                  createElement('span', {
+                    className: `dsh-geo-sg-thumb${thumb ? '' : ' is-loading'}`,
+                    dangerouslySetInnerHTML: { __html: thumb ?? '' },
+                  }),
+                  createElement('span', { className: 'dsh-geo-sg-label' }, entry.title),
+                )
+              }),
+        ),
+        // 底部说明
+        createElement(
+          'div',
+          { className: 'dsh-geo-sg-footer', key: 'footer' },
+          createElement('span', null, groupTitle),
+          createElement('span', { className: 'dsh-geo-sg-count' }, `${visibleSymbols.length} 个符号`),
         ),
       ),
       containerRef.current ?? document.body,
@@ -3397,6 +4099,65 @@ export function MapPanel(props: MapPanelProps) {
     const item = descriptors.find(descriptor => descriptor.id === stylingId)
     const geometry = item ? layerStates[item.id]?.geometry : undefined
     const geometryLabel = geometry ? geometry.charAt(0).toUpperCase() + geometry.slice(1) : 'Layer'
+
+    // 标注样式子面板：从「标注要素」里的某个标注类进入，返回后仍在标注要素分区。
+    if (item && labelStyleTarget && labelStyleTarget.layerId === item.id) {
+      const labeling = normalizeLabeling(item.labeling)
+      const targetClass = labeling.classes.find(cls => cls.id === labelStyleTarget.classId)
+      if (targetClass) {
+        return createElement(
+          'div',
+          { className: 'dsh-geo-style-panel is-label-style' },
+          createElement(
+            'div',
+            { className: 'dsh-geo-side-head dsh-geo-style-head' },
+            createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-geo-label-back',
+                title: '返回标注要素',
+                'aria-label': '返回标注要素',
+                onClick: () => setLabelStyleTarget(null),
+              },
+              '‹',
+            ),
+            createElement('span', { className: 'dsh-geo-label-style-title' }, '标注样式'),
+            createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-geo-side-close',
+                title: '返回标注要素',
+                'aria-label': '关闭标注样式',
+                onClick: () => setLabelStyleTarget(null),
+              },
+              '×',
+            ),
+          ),
+          createElement(
+            'div',
+            { className: 'dsh-geo-style-sub' },
+            `${targetClass.name || targetClass.field || '标注类'} · ${item.title ?? sourceNameOf(item)}`,
+          ),
+          createElement(
+            'div',
+            { className: 'dsh-geo-side-body dsh-geo-label-style-body' },
+            createElement(LabelStyleEditor, {
+              style: targetClass.style,
+              onChange: patch => updateLabelClassStyle(item.id, targetClass.id, patch),
+            }),
+          ),
+          createElement('div', { className: 'dsh-geo-style-footer' }, '修改即时生效 · 无需应用'),
+        )
+      }
+    }
+
+    // 点 / 线 / 面向量图层共用「标注要素」分区；栅格图层不显示。
+    const labelable = Boolean(item && STYLEABLE_COLOR.has(item.sourceType) && geometry !== 'raster')
+    const labeling = item ? normalizeLabeling(item.labeling) : null
+    const labelCount = labeling?.classes.length ?? 0
+
     return createElement(
       'div',
       { className: 'dsh-geo-style-panel' },
@@ -3411,7 +4172,7 @@ export function MapPanel(props: MapPanelProps) {
             className: 'dsh-geo-side-close',
             title: '关闭样式面板',
             'aria-label': '关闭样式面板',
-            onClick: () => setStyleOpen(false),
+            onClick: closeStylePanel,
           },
           '×',
         ),
@@ -3445,12 +4206,49 @@ export function MapPanel(props: MapPanelProps) {
                       createElement(
                         'p',
                         { className: 'dsh-geo-style-empty' },
-                        '当前支持单值符号与颜色；分类/分级渲染沿用数据源自身配置。修改即时生效。',
+                        '点击「当前符号」打开符号库（基本形状 / 线型 / 填充图案 / 景观）。选中符号后可细调颜色、透明度、宽度、大小、旋转、标记放置与填充参数；单值渲染可直接应用，分类/分级渲染沿用数据源自身配置，修改即时生效。',
                       ),
                       renderStyleEditor(item),
                     )
                   : null,
               ),
+              labelable
+                ? createElement(
+                    'div',
+                    {
+                      className: `dsh-geo-style-section dsh-geo-label-section${labelSectionOpen ? '' : ' is-collapsed'}`,
+                      key: 'label-section',
+                    },
+                    createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-geo-style-section-head',
+                        'aria-expanded': labelSectionOpen,
+                        onClick: () => setLabelSectionOpen(open => !open),
+                      },
+                      createElement('span', { className: 'dsh-geo-style-chev' }, '▾'),
+                      createElement('span', null, '标注要素'),
+                      createElement(
+                        'span',
+                        { className: 'dsh-geo-style-sec-badge' },
+                        labelCount > 0 ? `${labelCount} 类` : '标注',
+                      ),
+                    ),
+                    labelSectionOpen
+                      ? createElement(
+                          'div',
+                          { className: 'dsh-geo-style-section-body' },
+                          createElement(LabelingSection, {
+                            fields: layerFields[item.id] ?? [],
+                            labeling: item.labeling,
+                            onChange: next => updateLayerLabeling(item.id, next),
+                            onEditStyle: classId => setLabelStyleTarget({ layerId: item.id, classId }),
+                          }),
+                        )
+                      : null,
+                  )
+                : null,
             ]
           : createElement(
               'p',

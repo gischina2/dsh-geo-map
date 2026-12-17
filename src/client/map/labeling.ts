@@ -1,0 +1,251 @@
+/**
+ * 标注（Labeling）渲染：点 / 线 / 面复用同一套 LabelClass + TextSymbol 逻辑。
+ *
+ * 几何类型只影响标注位置语义（LabelClass.labelPlacement），不影响数据结构或
+ * 符号构建方式；因此标注配置、字段/表达式、过滤器、样式与可见范围对点、线、
+ * 面图层完全一致，无需按几何类型复制实现。
+ *
+ * 全部离线：依赖的 LabelClass / TextSymbol / LabelSymbol3D 均打包在本地
+ * ArcGIS vendor bundle 中，不触发任何外网请求。
+ */
+import type { ArcgisModule } from '../arcgis'
+import type {
+  GeoLabelClassSpec,
+  GeoLabelClassStyle,
+  GeoLabelingSpec,
+  GeoLabelPlacement,
+} from '@shared/types'
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+export const DEFAULT_LABEL_STYLE: GeoLabelClassStyle = {
+  fontFamily: 'Microsoft YaHei',
+  fontWeight: 'normal',
+  fontStyle: 'normal',
+  fontSize: 13,
+  color: '#111827',
+  transparency: 0,
+  haloEnabled: true,
+  haloColor: '#ffffff',
+  haloTransparency: 0,
+  haloSize: 1,
+  backgroundEnabled: false,
+  backgroundColor: '#ffffff',
+  backgroundTransparency: 0,
+  placement: 'center-center',
+  offsetX: 0,
+  offsetY: 0,
+}
+
+const LABEL_PLACEMENTS: readonly GeoLabelPlacement[] = [
+  'above-left',
+  'above-center',
+  'above-right',
+  'center-left',
+  'center-center',
+  'center-right',
+  'below-left',
+  'below-center',
+  'below-right',
+]
+
+/** 3D 场景离线可用的字体；其它字族回退内置 Arial Unicode MS，避免请求在线字体。 */
+const SCENE_OFFLINE_FONTS = new Set(['Arial Unicode MS', 'Noto Serif', 'Ubuntu Mono', 'Cabin Sketch', 'Redressed'])
+
+export function createLabelStyle(): GeoLabelClassStyle {
+  return { ...DEFAULT_LABEL_STYLE }
+}
+
+/** 新建一个标注类：默认以字段命名，样式沿用面板默认值。 */
+export function createLabelClass(index: number, field?: string): GeoLabelClassSpec {
+  const trimmed = typeof field === 'string' ? field.trim() : ''
+  return {
+    id: `lc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: trimmed || `标注类 ${index + 1}`,
+    field: trimmed,
+    expression: '',
+    where: '',
+    style: createLabelStyle(),
+    minScale: 0,
+    maxScale: 0,
+  }
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function normalizeStyle(input: Partial<GeoLabelClassStyle> | undefined): GeoLabelClassStyle {
+  const style = input ?? {}
+  const base = DEFAULT_LABEL_STYLE
+  const placement = LABEL_PLACEMENTS.includes(style.placement as GeoLabelPlacement)
+    ? (style.placement as GeoLabelPlacement)
+    : base.placement
+  return {
+    fontFamily: typeof style.fontFamily === 'string' && style.fontFamily.trim() ? style.fontFamily : base.fontFamily,
+    fontWeight: style.fontWeight === 'bold' ? 'bold' : 'normal',
+    fontStyle: style.fontStyle === 'italic' ? 'italic' : 'normal',
+    fontSize: clamp(finiteNumber(style.fontSize, base.fontSize), 1, 200),
+    color: normalizeHex(style.color, base.color),
+    transparency: clamp(finiteNumber(style.transparency, base.transparency), 0, 100),
+    haloEnabled: style.haloEnabled === true,
+    haloColor: normalizeHex(style.haloColor, base.haloColor),
+    haloTransparency: clamp(finiteNumber(style.haloTransparency, base.haloTransparency), 0, 100),
+    haloSize: clamp(finiteNumber(style.haloSize, base.haloSize), 0, 20),
+    backgroundEnabled: style.backgroundEnabled === true,
+    backgroundColor: normalizeHex(style.backgroundColor, base.backgroundColor),
+    backgroundTransparency: clamp(finiteNumber(style.backgroundTransparency, base.backgroundTransparency), 0, 100),
+    placement,
+    offsetX: clamp(finiteNumber(style.offsetX, base.offsetX), -200, 200),
+    offsetY: clamp(finiteNumber(style.offsetY, base.offsetY), -200, 200),
+  }
+}
+
+/** 兼容旧数据 / 缺省字段：补全默认值并过滤非法标注类。 */
+export function normalizeLabeling(input?: GeoLabelingSpec | null): GeoLabelingSpec {
+  const raw = input && typeof input === 'object' ? input : undefined
+  const seen = new Set<string>()
+  const classes: GeoLabelClassSpec[] = []
+  for (const item of Array.isArray(raw?.classes) ? raw!.classes : []) {
+    if (!item || typeof item !== 'object') continue
+    const id = typeof item.id === 'string' && item.id ? item.id : `lc-${classes.length + 1}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    classes.push({
+      id,
+      name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.field || `标注类 ${classes.length + 1}`,
+      field: typeof item.field === 'string' ? item.field : '',
+      expression: typeof item.expression === 'string' ? item.expression : '',
+      where: typeof item.where === 'string' ? item.where : '',
+      style: normalizeStyle(item.style),
+      minScale: typeof item.minScale === 'number' && item.minScale > 0 ? item.minScale : 0,
+      maxScale: typeof item.maxScale === 'number' && item.maxScale > 0 ? item.maxScale : 0,
+    })
+  }
+  return { enabled: raw?.enabled === true, classes }
+}
+
+/** 当前标注类实际生效的 Arcade 表达式：显式表达式优先，否则由字段自动生成。 */
+export function labelExpressionOf(spec: Pick<GeoLabelClassSpec, 'field' | 'expression'>): string {
+  const explicit = typeof spec.expression === 'string' ? spec.expression.trim() : ''
+  if (explicit) return explicit
+  const field = typeof spec.field === 'string' ? spec.field.trim() : ''
+  if (!field) return ''
+  // 普通标识符用点号访问，含空格 / 中文等字符用下标访问。
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(field)
+    ? `$feature.${field}`
+    : `$feature[${JSON.stringify(field)}]`
+}
+
+export function normalizeHex(value: unknown, fallback: string): string {
+  if (typeof value === 'string') {
+    const raw = value.trim()
+    const short = /^#?([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(raw)
+    if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase()
+    const full = /^#?([0-9a-f]{6})$/i.exec(raw)
+    if (full) return `#${full[1]!.toLowerCase()}`
+  }
+  return fallback
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const normalized = normalizeHex(hex, '#111827')
+  const num = Number.parseInt(normalized.slice(1), 16)
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255]
+}
+
+/** 面板透明度（0 = 不透明，100 = 全透明）→ ArcGIS RGBA 数组。 */
+export function colorWithAlpha(hex: string, transparency = 0): [number, number, number, number] {
+  const [r, g, b] = hexToRgb(hex)
+  const t = clamp(finiteNumber(transparency, 0), 0, 100)
+  return [r, g, b, Math.round(255 * (1 - t / 100))]
+}
+
+function buildLabelSymbol(arcgis: ArcgisModule, style: GeoLabelClassStyle, scene: boolean): any {
+  const color = colorWithAlpha(style.color, style.transparency)
+  const haloColor = colorWithAlpha(style.haloColor, style.haloTransparency)
+  const backgroundColor = colorWithAlpha(style.backgroundColor, style.backgroundTransparency)
+  const font = {
+    family: style.fontFamily,
+    size: style.fontSize,
+    weight: style.fontWeight,
+    style: style.fontStyle,
+  }
+
+  if (scene && typeof arcgis.LabelSymbol3D === 'function' && typeof arcgis.TextSymbol3DLayer === 'function') {
+    const layerProps: Record<string, any> = {
+      material: { color },
+      size: style.fontSize,
+      font: {
+        family: SCENE_OFFLINE_FONTS.has(style.fontFamily) ? style.fontFamily : 'Arial Unicode MS',
+        weight: style.fontWeight,
+        style: style.fontStyle,
+      },
+    }
+    if (style.haloEnabled) layerProps.halo = { color: haloColor, size: style.haloSize }
+    if (style.backgroundEnabled) layerProps.background = { color: backgroundColor }
+    return new arcgis.LabelSymbol3D({ symbolLayers: [new arcgis.TextSymbol3DLayer(layerProps)] })
+  }
+
+  // 二维标注字形由 SDK 按 fontstack 请求本地 PBF 字库；离线字库里只有
+  // Arial Unicode MS（常规/粗体）覆盖中文字形，因此二维统一用该字族并保留
+  // 所选字重；三维标注（LabelSymbol3D）仍按用户选择的字族渲染。
+  return new arcgis.TextSymbol({
+    color,
+    font: {
+      family: 'Arial Unicode MS',
+      size: style.fontSize,
+      weight: style.fontWeight,
+      style: 'normal',
+    },
+    haloColor: style.haloEnabled ? haloColor : null,
+    haloSize: style.haloEnabled ? style.haloSize : 0,
+    backgroundColor: style.backgroundEnabled ? backgroundColor : null,
+    xoffset: style.offsetX,
+    yoffset: style.offsetY,
+  })
+}
+
+export interface ApplyLabelingOptions {
+  /** 三维视图使用 LabelSymbol3D；二维视图使用 TextSymbol。 */
+  scene?: boolean
+}
+
+/**
+ * 把标注配置应用到任意支持 labelingInfo 的矢量图层（FeatureLayer /
+ * GeoJSONLayer / CSVLayer）。点、线、面共用这一入口：LabelClass 的字段、
+ * 表达式、过滤、比例范围与符号完全一致，几何差异由 ArcGIS 依据图层
+ * geometryType 解释 labelPlacement。
+ */
+export function applyLabeling(
+  arcgis: ArcgisModule,
+  layer: any,
+  labeling?: GeoLabelingSpec | null,
+  options: ApplyLabelingOptions = {},
+): void {
+  if (!arcgis || !layer || !('labelingInfo' in layer)) return
+  const spec = normalizeLabeling(labeling)
+  const scene = options.scene === true
+  const classes: any[] = []
+  for (const cls of spec.classes) {
+    const expression = labelExpressionOf(cls)
+    if (!expression) continue
+    const properties: Record<string, any> = {
+      name: cls.name || cls.field || '标注类',
+      labelExpressionInfo: { expression },
+      symbol: buildLabelSymbol(arcgis, cls.style, scene),
+      labelPlacement: cls.style.placement,
+      minScale: typeof cls.minScale === 'number' && cls.minScale > 0 ? cls.minScale : 0,
+      maxScale: typeof cls.maxScale === 'number' && cls.maxScale > 0 ? cls.maxScale : 0,
+    }
+    const where = typeof cls.where === 'string' ? cls.where.trim() : ''
+    if (where) properties.where = where
+    classes.push(new arcgis.LabelClass(properties))
+  }
+  layer.labelingInfo = classes
+  layer.labelsVisible = Boolean(spec.enabled && classes.length > 0)
+}

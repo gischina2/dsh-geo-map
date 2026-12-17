@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MapPanel } from '@client/panel/MapPanel'
-import { createDemoBridge } from '@client/hostBridge'
+import { createDemoBridge } from '@client/demo/bridge'
 import { installPanelStyles } from '@client/panel/styles'
 
 installPanelStyles('/fonts')
