@@ -70,7 +70,7 @@ dsh plugin add dsh-geo-map
 需要固定版本时：
 
 ```sh
-dsh plugin add dsh-geo-map@0.6.0
+dsh plugin add dsh-geo-map@0.8.0
 ```
 
 也可以直接从 GitHub 安装：
@@ -219,9 +219,12 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 | `geo_status` | 查询渲染状态：传 `id` 查看该图层最近的图层/地形回执；不传则返回最近回执与本会话未消费任务，不修改图层。 |
 | `geo_update` | 修改已存在图层的 `title`、`opacity`、`visible`、`renderer`、`viewType` 等属性，`patch` 浅合并到原 descriptor，无需重新探测。 |
 | `geo_remove` | 从地图面板与图层列表移除指定图层；图层不存在时返回 `skipped`，不报错。 |
+| `geo_smart_style` | 字段驱动智能制图：由面板读取字段取值分布并原地应用样式（数值字段默认 5 级等间距分级，类别字段默认按频次取前 8 类唯一值；可选 `method` 与 `classes`）。与面板「智能制图」按钮共用同一算法，返回实际应用的 `renderer` 与字段 `stats`。 |
+| `geo_attribute_table` | 打开或关闭指定图层的属性表（`visible: false` 关闭），`keyword` 可预填搜索过滤词；面板确认后返回 `opened` / `closed`。 |
+| `geo_layers` | 读取面板实时持久化的图层列表（含 UI 上改过的名称、样式、标注、弹窗与显隐）；传 `id` 返回完整 descriptor。 |
 | `geo_gdb_layers` | 列出 FileGDB（`.gdb` 目录或含 `.gdb` 的 zip）内部图层名，供 `filegdb.layerName` 使用。 |
 
-以上工具都没有界面，只在对话中由智能体调用；相同数据源会自动跳过。
+以上工具只在对话中由智能体调用；`geo_smart_style` / `geo_attribute_table` 作用于已打开的地图面板，其余工具以图层描述符为中心；相同数据源会自动跳过。
 
 ## 配置
 

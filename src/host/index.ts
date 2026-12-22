@@ -212,6 +212,42 @@ function validateDescriptor(descriptor: GeoLayerDescriptor): GeoError | undefine
   return undefined
 }
 
+/** Compact layer view for geo_layers, enough for the model to see UI-side edits. */
+function summarizeLayer(descriptor: GeoLayerDescriptor) {
+  const renderer = descriptor.renderer
+  const labeling = descriptor.labeling
+  return {
+    id: descriptor.id,
+    title: descriptor.title ?? descriptor.id,
+    sourceType: descriptor.sourceType,
+    visible: descriptor.visible !== false,
+    opacity: descriptor.opacity ?? 1,
+    ...(renderer
+      ? {
+          renderer: {
+            type: renderer.type,
+            ...('field' in renderer && renderer.field ? { field: renderer.field } : {}),
+            ...(renderer.type === 'class-breaks'
+              ? { classes: renderer.classBreakInfos?.length ?? renderer.colors?.length ?? 0 }
+              : {}),
+            ...(renderer.type === 'unique-value' ? { values: renderer.values?.length ?? 0 } : {}),
+          },
+        }
+      : {}),
+    ...(labeling
+      ? {
+          labeling: {
+            enabled: labeling.enabled === true,
+            ...(Array.isArray(labeling.classes) ? { classes: labeling.classes.length } : {}),
+          },
+        }
+      : {}),
+    ...(descriptor.popup || descriptor.popupEnabled !== undefined
+      ? { popup: descriptor.popup ?? null, popupEnabled: descriptor.popupEnabled !== false }
+      : {}),
+  }
+}
+
 export function apply(ctx: any): void {
   const configStore = new ConfigStore()
   const layerStore = new LayerStore()
@@ -608,6 +644,170 @@ export function apply(ctx: any): void {
             ...(receipt?.note ? { note: receipt.note } : {}),
             ...(receipt?.error ? { error: receipt.error } : {}),
           })
+        },
+      })
+
+      ctx.tools.register({
+        name: 'geo_smart_style',
+        timeoutMs: 25000,
+        description: [
+          '字段驱动智能制图：让地图面板读取指定图层某个字段的取值分布，自动生成样式并原地应用。',
+          '与面板「样式 → 智能制图」按钮共用同一套算法：method=auto 时数值字段生成等间距分级（class-breaks，默认 5 级，classes 可调 2..9），类别字段生成唯一值（unique-value，按频次取前 8 类）。',
+          '返回 ok、state(applied/failed/pending)、renderer（实际应用的样式）与 stats（抽样数、有效值数、数值极值/均值或不同取值数/高频取值）。',
+          '图层 id 来自 geo_render 的返回或 geo_layers；面板未打开或 15 秒内未执行时返回 state=pending。',
+        ].join(' '),
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '目标图层 descriptor id' },
+            field: { type: 'string', description: '用于制图的字段名（源字段名，不是别名）' },
+            method: {
+              type: 'string',
+              enum: ['auto', 'unique', 'class-breaks'],
+              description: '可选，生成方式；默认 auto（数值分级、类别唯一值）',
+            },
+            classes: { type: 'number', description: '可选，分级数 2..9；仅 class-breaks 或数值字段 auto 生效，默认 5' },
+          },
+          required: ['id', 'field'],
+        },
+        output: { schema: { type: 'string' }, render: (_a: unknown, value: string) => [{ type: 'text', text: value }] },
+        execute: async (
+          args: { id?: string; field?: string; method?: 'auto' | 'unique' | 'class-breaks'; classes?: number },
+          exec: any,
+        ) => {
+          if (!args.id || !args.field) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'geo_smart_style 需要 id 与 field') })
+          }
+          if (args.method !== undefined && !['auto', 'unique', 'class-breaks'].includes(args.method)) {
+            return JSON.stringify({
+              ok: false,
+              error: geoError('INVALID_REF', 'method 只能是 auto / unique / class-breaks'),
+            })
+          }
+          if (args.classes !== undefined && (!Number.isFinite(Number(args.classes)) || Number(args.classes) < 2 || Number(args.classes) > 9)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'classes 必须是 2..9 的数字') })
+          }
+          const sessionId: string | undefined = exec?.agent?.session?.id
+          const { ts, attempt } = pending.pushCommand(
+            {
+              kind: 'smart-style',
+              layerId: args.id,
+              field: args.field,
+              ...(args.method ? { method: args.method } : {}),
+              ...(args.classes !== undefined ? { classes: Math.round(Number(args.classes)) } : {}),
+            },
+            sessionId,
+          )
+          const receipt = await pending.waitForCommand(attempt, 15000)
+          if (!receipt) {
+            return JSON.stringify({
+              ok: false,
+              id: args.id,
+              field: args.field,
+              ts,
+              attempt,
+              state: 'pending',
+              note: '已下发制图命令，但 15 秒内未收到地图面板回执（地图面板可能尚未打开）。',
+            })
+          }
+          const data = receipt.data && typeof receipt.data === 'object' ? (receipt.data as Record<string, unknown>) : {}
+          return JSON.stringify({
+            ...data,
+            ok: receipt.ok,
+            id: args.id,
+            field: args.field,
+            ts,
+            attempt,
+            state: receipt.ok ? 'applied' : 'failed',
+            ...(receipt.error ? { error: receipt.error } : {}),
+          })
+        },
+      })
+
+      ctx.tools.register({
+        name: 'geo_attribute_table',
+        timeoutMs: 15000,
+        description: [
+          '在地图面板中打开或关闭指定图层的属性表。',
+          '打开时可传 keyword 预填搜索过滤词（对所有列做包含匹配），并返回实际打开的 state(opened/closed/failed/pending) 与 title/keyword。',
+          '与面板图层菜单「属性表」是同一个视图；已打开时再次调用会切换到指定图层并更新过滤词。',
+        ].join(' '),
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '目标图层 descriptor id' },
+            visible: { type: 'boolean', description: '可选，默认 true 打开；false 关闭属性表' },
+            keyword: { type: 'string', description: '可选，打开时预填的搜索关键词' },
+          },
+          required: ['id'],
+        },
+        output: { schema: { type: 'string' }, render: (_a: unknown, value: string) => [{ type: 'text', text: value }] },
+        execute: async (args: { id?: string; visible?: boolean; keyword?: string }, exec: any) => {
+          if (!args.id) return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'geo_attribute_table 需要 id') })
+          const open = args.visible !== false
+          const sessionId: string | undefined = exec?.agent?.session?.id
+          const { ts, attempt } = pending.pushCommand(
+            {
+              kind: 'attribute-table',
+              layerId: args.id,
+              open,
+              ...(open && args.keyword ? { keyword: String(args.keyword) } : {}),
+            },
+            sessionId,
+          )
+          const receipt = await pending.waitForCommand(attempt, 10000)
+          if (!receipt) {
+            return JSON.stringify({
+              ok: false,
+              id: args.id,
+              ts,
+              attempt,
+              state: 'pending',
+              note: '已下发属性表命令，但 10 秒内未收到地图面板回执（地图面板可能尚未打开）。',
+            })
+          }
+          const data = receipt.data && typeof receipt.data === 'object' ? (receipt.data as Record<string, unknown>) : {}
+          return JSON.stringify({
+            ...data,
+            ok: receipt.ok,
+            id: args.id,
+            ts,
+            attempt,
+            state: receipt.ok ? (open ? 'opened' : 'closed') : 'failed',
+            ...(receipt.error ? { error: receipt.error } : {}),
+          })
+        },
+      })
+
+      ctx.tools.register({
+        name: 'geo_layers',
+        timeoutMs: 10000,
+        description: [
+          '读取当前会话已持久化的图层列表（地图面板在每次改动后约 0.6 秒自动保存）。',
+          '不传 id 返回摘要数组（id/title/sourceType/visible/opacity/renderer/labeling/popup）；传 id 返回该图层完整 descriptor。',
+          '用于在对话中确认地图面板上的实际状态（包括用户在 UI 上改过的名称、样式、标注、弹窗与显隐）。',
+        ].join(' '),
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '可选，图层 descriptor id；传入时返回完整 descriptor' },
+          },
+        },
+        output: { schema: { type: 'string' }, render: (_a: unknown, value: string) => [{ type: 'text', text: value }] },
+        execute: async (args: { id?: string }, exec: any) => {
+          const sessionId: string | undefined = exec?.agent?.session?.id
+          const layers = await layerStore.read(sessionId)
+          if (args.id) {
+            const found = layers.find(item => item.id === args.id)
+            if (!found) {
+              return JSON.stringify({
+                ok: false,
+                error: geoError('INVALID_REF', `当前会话没有图层 ${args.id}`, '可先不传 id 调用 geo_layers 查看全部图层'),
+              })
+            }
+            return JSON.stringify({ ok: true, layer: found })
+          }
+          return JSON.stringify({ ok: true, layers: layers.map(summarizeLayer) })
         },
       })
 

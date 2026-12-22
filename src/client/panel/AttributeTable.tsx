@@ -10,9 +10,22 @@ export interface AttributeTableProps {
   onClose: () => void
   /** 选中行变化时上报原始行号（0 起，对应数据源要素顺序），用于地图高亮。 */
   onSelectionChange?: (indices: number[]) => void
+  /** 初始搜索过滤词（对话入口 geo_attribute_table 可带关键词打开）。 */
+  initialKeyword?: string
 }
 
 type SortState = { key: string; direction: 'asc' | 'desc' } | null
+
+/**
+ * 属性表列宽固定：由列名（稳定）计算，不依赖单元格内容。
+ * 虚拟滚动下可见行不断变化，若列宽随内容计算会导致滚动时左右晃动。
+ */
+const ATTR_INDEX_W = 40
+function attrColumnWidth(column: string): number {
+  // 中文按双宽估算，夹在合理区间；长文本由 CSS ellipsis 截断。
+  const units = [...column].reduce((sum, ch) => sum + (ch.charCodeAt(0) > 255 ? 2 : 1), 0)
+  return Math.max(104, Math.min(260, units * 9 + 56))
+}
 
 const ICON_TABLE = [
   'M2.2 3.2h11.6v9.6H2.2Z',
@@ -98,11 +111,11 @@ function downloadCsv(filename: string, columns: string[], rows: Array<Record<str
 }
 
 export function AttributeTable(props: AttributeTableProps) {
-  const { descriptor, title, bridge, onClose, onSelectionChange } = props
+  const { descriptor, title, bridge, onClose, onSelectionChange, initialKeyword } = props
   const [data, setData] = useState<LayerAttributesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(initialKeyword ?? '')
   const [sort, setSort] = useState<SortState>(null)
   const [hiddenColumns, setHiddenColumns] = useState<Set<string>>(() => new Set())
   const [selected, setSelected] = useState<Set<number>>(() => new Set())
@@ -112,8 +125,18 @@ export function AttributeTable(props: AttributeTableProps) {
   const [dockHeight, setDockHeight] = useState<number | null>(null)
   const fieldsRef = useRef<HTMLDivElement | null>(null)
   const dockRef = useRef<HTMLDivElement | null>(null)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
   const selectionChangeRef = useRef(onSelectionChange)
   selectionChangeRef.current = onSelectionChange
+
+  // 虚拟滚动：属性表可能有上万行 × 几十列，一次性渲染全部行会创建十几万个
+  // DOM 单元格并冻结主线程。这里只渲染视口附近的行，用占位行撑开滚动高度。
+  // 行高与表头高度必须与 styles.ts 中的固定值保持一致（ROW_H / HEADER_H）。
+  const ROW_H = 27
+  const HEADER_H = 29
+  const OVERSCAN = 8
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(480)
 
   // 选中行变化时通知地图高亮对应要素（含加载/切换图层时的清空）。
   useEffect(() => {
@@ -152,13 +175,13 @@ export function AttributeTable(props: AttributeTableProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, descriptor.id, reloadToken])
 
-  // 切换图层时重置视图状态
+  // 切换图层（或对话入口更换关键词）时重置视图状态
   useEffect(() => {
-    setQuery('')
+    setQuery(initialKeyword ?? '')
     setSort(null)
     setHiddenColumns(new Set())
     setFieldsOpen(false)
-  }, [descriptor.id])
+  }, [descriptor.id, initialKeyword])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -204,6 +227,8 @@ export function AttributeTable(props: AttributeTableProps) {
   const rows = data?.rows ?? []
   const total = data?.total ?? rows.length
   const visibleColumns = useMemo(() => columns.filter(column => !hiddenColumns.has(column)), [columns, hiddenColumns])
+  // 固定总宽 = 序号列 + 各数据列；table-layout:fixed 下由 colgroup 精确分配。
+  const tableWidth = ATTR_INDEX_W + visibleColumns.reduce((sum, column) => sum + attrColumnWidth(column), 0)
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -227,6 +252,39 @@ export function AttributeTable(props: AttributeTableProps) {
     })
     return next
   }, [filtered, sort])
+
+  // 虚拟滚动窗口：根据滚动位置与视口高度算出可见行区间（含少量 overscan）。
+  const totalRows = sorted.length
+  const startIndex = Math.max(0, Math.floor(Math.max(0, scrollTop - HEADER_H) / ROW_H) - OVERSCAN)
+  const endIndex = Math.min(totalRows, Math.ceil((scrollTop + viewportH - HEADER_H) / ROW_H) + OVERSCAN)
+  const visibleRows = sorted.slice(startIndex, endIndex)
+  const topPad = startIndex * ROW_H
+  const bottomPad = Math.max(0, (totalRows - endIndex) * ROW_H)
+
+  // 数据 / 筛选 / 排序变化后，滚动位置可能超出新内容范围，重置回顶部。
+  useEffect(() => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = 0
+    setScrollTop(0)
+  }, [descriptor.id, query, sort, reloadToken])
+
+  // 绑定滚动容器：读取滚动偏移并跟踪视口高度（ResizeObserver）。
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const onScroll = () => setScrollTop(el.scrollTop)
+    el.addEventListener('scroll', onScroll, { passive: true })
+    setViewportH(el.clientHeight || 480)
+    const observer =
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver(() => setViewportH(el.clientHeight || 480))
+    observer?.observe(el)
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      observer?.disconnect()
+    }
+  }, [loading, error])
 
   const toggleSort = (key: string) => {
     setSort(current => {
@@ -408,8 +466,14 @@ export function AttributeTable(props: AttributeTableProps) {
         ) : sorted.length === 0 ? (
           <div className="dsh-geo-attr-state">没有匹配「{query.trim()}」的记录。</div>
         ) : (
-          <div className="dsh-geo-attr-scroll">
-            <table className="dsh-geo-attr-table">
+          <div className="dsh-geo-attr-scroll" ref={scrollRef}>
+            <table className="dsh-geo-attr-table" style={{ width: tableWidth }}>
+              <colgroup>
+                <col style={{ width: ATTR_INDEX_W }} />
+                {visibleColumns.map(column => (
+                  <col key={column} style={{ width: attrColumnWidth(column) }} />
+                ))}
+              </colgroup>
               <thead>
                 <tr>
                   <th className="dsh-geo-attr-index" title="要素序号">
@@ -429,7 +493,12 @@ export function AttributeTable(props: AttributeTableProps) {
                 </tr>
               </thead>
               <tbody>
-                {sorted.map(({ row, index }) => (
+                {topPad > 0 ? (
+                  <tr className="dsh-geo-attr-spacer" aria-hidden="true">
+                    <td colSpan={visibleColumns.length + 1} style={{ height: `${topPad}px` }} />
+                  </tr>
+                ) : null}
+                {visibleRows.map(({ row, index }) => (
                   <tr
                     key={index}
                     className={`dsh-geo-attr-tr${selected.has(index) ? ' is-selected' : ''}`}
@@ -446,6 +515,11 @@ export function AttributeTable(props: AttributeTableProps) {
                     })}
                   </tr>
                 ))}
+                {bottomPad > 0 ? (
+                  <tr className="dsh-geo-attr-spacer" aria-hidden="true">
+                    <td colSpan={visibleColumns.length + 1} style={{ height: `${bottomPad}px` }} />
+                  </tr>
+                ) : null}
               </tbody>
             </table>
           </div>

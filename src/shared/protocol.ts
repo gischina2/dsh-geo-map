@@ -123,7 +123,41 @@ export interface GdbLayersResponse {
  *   - update: patch an existing descriptor by id (geo_update)
  *   - remove: drop an existing descriptor by id (geo_remove)
  */
-export type PendingAction = 'add' | 'update' | 'remove'
+export type PendingAction = 'add' | 'update' | 'remove' | 'command'
+
+/**
+ * 对话工具下发给地图面板的即时命令：不修改图层描述符本身，而是触发面板端行为
+ * （字段驱动智能制图 / 打开属性表）。复用 pending 队列的会话路由与自动开页签，
+ * 面板执行后通过 /api/command-result 回执结构化结果。
+ */
+export type ClientCommand =
+  | {
+      kind: 'smart-style'
+      layerId: string
+      field: string
+      /** auto：数值字段分级、类别字段唯一值（与面板「智能制图」按钮共用同一算法）。 */
+      method?: 'auto' | 'unique' | 'class-breaks'
+      /** method 为 auto / class-breaks 时的分级数，默认 5，范围 2..9。 */
+      classes?: number
+    }
+  | {
+      kind: 'attribute-table'
+      layerId: string
+      /** 默认 true；false 表示关闭属性表。 */
+      open?: boolean
+      /** 打开时预填的搜索过滤关键词。 */
+      keyword?: string
+    }
+
+/** 面板执行命令后的回执。 */
+export interface CommandResultRequest {
+  /** 对应 PendingItem.seq，用于把回执匹配回等待中的工具调用。 */
+  seq: number
+  ok: boolean
+  /** 结构化结果：智能制图的 renderer/stats，或属性表打开状态。 */
+  data?: unknown
+  error?: GeoError
+}
 
 /** One item in the host -> panel render queue. */
 export interface PendingItem {
@@ -137,6 +171,8 @@ export interface PendingItem {
   id?: string
   /** Partial descriptor applied by `update`. */
   patch?: Partial<GeoLayerDescriptor>
+  /** Present for `command`. */
+  command?: ClientCommand
   /** Calling session; the sidebar only consumes items for its own session. */
   sessionId?: string
 }

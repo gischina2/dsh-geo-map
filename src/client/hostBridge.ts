@@ -1,4 +1,5 @@
 import type {
+  CommandResultRequest,
   ExportResponse,
   GdbLayersResponse,
   HostConfigResponse,
@@ -29,6 +30,8 @@ export interface HostBridge {
   pendingAck(upTo: number, sessionId?: string): Promise<{ ok: boolean; removed: number }>
   /** Render receipt: tells the host whether a queued layer actually loaded. */
   renderStatus(status: RenderStatusRequest): Promise<{ ok: boolean }>
+  /** Command receipt: returns the result of a panel command (smart style / attribute table). */
+  commandResult(result: CommandResultRequest): Promise<{ ok: boolean }>
   exportLayer(descriptor: GeoLayerDescriptor, format: 'geojson' | 'shapefile'): Promise<ExportResponse>
   /** Read vector attributes (columns + rows) for the attribute table. */
   attributes(descriptor: GeoLayerDescriptor, limit?: number): Promise<LayerAttributesResponse>
@@ -101,6 +104,8 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
       }),
     renderStatus: status =>
       request<{ ok: boolean }>(`${root}/render-status`, { method: 'POST', body: JSON.stringify(status) }),
+    commandResult: result =>
+      request<{ ok: boolean }>(`${root}/command-result`, { method: 'POST', body: JSON.stringify(result) }),
     exportLayer: (descriptor, format) =>
       request<ExportResponse>(`${root}/export`, { method: 'POST', body: JSON.stringify({ descriptor, format }) }),
     attributes: (descriptor, limit) =>

@@ -1,7 +1,7 @@
 /**
  * 标注要素 / 标注样式编辑 UI（对应 GeoScene Online 的「标注要素」与「标注样式」面板）。
  *
- * 点、线、面图层复用同一套组件与配置模型：标注字段、表达式、过滤器、可见范围
+ * 点、线、面图层复用同一套组件与配置模型：标注字段、表达式、过滤器
  * 与样式编辑器都不区分几何类型，只由图层字段列表驱动。
  */
 import { createElement, useEffect, useRef, useState } from 'react'
@@ -36,6 +36,8 @@ export interface LabelingSectionProps {
 export interface LabelStyleEditorProps {
   style: GeoLabelClassStyle
   onChange: (patch: Partial<GeoLabelClassStyle>) => void
+  /** 图层几何类型：决定合法的标注位置选项（与 ArcGIS 5.x 的校验规则一致）。 */
+  geometry?: 'point' | 'line' | 'polygon'
 }
 
 const PLACEMENT_GRID: GeoLabelPlacement[] = [
@@ -61,6 +63,13 @@ const PLACEMENT_LABEL: Record<GeoLabelPlacement, string> = {
   'below-center': '下',
   'below-right': '右下',
 }
+
+/** 线图层的标注位置只沿线的上方 / 中线 / 下方三选一。 */
+const LINE_PLACEMENTS: { anchor: GeoLabelPlacement; along: string; label: string }[] = [
+  { anchor: 'above-center', along: 'above-along', label: '线上方' },
+  { anchor: 'center-center', along: 'center-along', label: '沿线' },
+  { anchor: 'below-center', along: 'below-along', label: '线下方' },
+]
 
 const COLOR_PRESETS = ['#ffffff', '#22c55e', '#3b82f6']
 
@@ -206,81 +215,6 @@ function ColorControl(props: {
         }),
       ),
     ),
-  )
-}
-
-const LABEL_SCALE_STEPS = 19
-/** 世界级比例尺（缩放级别 0）；滑块位置 0..19 对应对数比例尺。 */
-const LABEL_WORLD_SCALE = 591657527.591555
-const LABEL_EDGE_EPSILON = 0.05
-
-function scaleToPos(scale: number | undefined, fallback: number): number {
-  if (typeof scale !== 'number' || !(scale > 0)) return fallback
-  const pos = Math.log2(LABEL_WORLD_SCALE / scale)
-  if (!Number.isFinite(pos)) return fallback
-  return Math.max(0, Math.min(LABEL_SCALE_STEPS, pos))
-}
-
-function posToScale(pos: number, edge: 'min' | 'max'): number {
-  if (edge === 'min' && pos <= LABEL_EDGE_EPSILON) return 0
-  if (edge === 'max' && pos >= LABEL_SCALE_STEPS - LABEL_EDGE_EPSILON) return 0
-  return Math.round(LABEL_WORLD_SCALE / 2 ** pos)
-}
-
-function formatScale(scale: number): string {
-  return scale > 0 ? `1:${Math.round(scale).toLocaleString('zh-CN')}` : '不限制'
-}
-
-/** 双滑块可见范围（世界 ↔ 房间）。位置 0..19 对应比例尺对数刻度。 */
-function LabelRangeSlider(props: {
-  minScale?: number
-  maxScale?: number
-  onChange: (minScale: number, maxScale: number) => void
-}): any {
-  const rawMin = scaleToPos(props.minScale, 0)
-  const rawMax = scaleToPos(props.maxScale, LABEL_SCALE_STEPS)
-  const minPos = Math.min(rawMin, rawMax)
-  const maxPos = Math.max(rawMin, rawMax)
-  const currentMinScale = typeof props.minScale === 'number' ? props.minScale : 0
-  const currentMaxScale = typeof props.maxScale === 'number' ? props.maxScale : 0
-  const pct = (value: number) => `${(value / LABEL_SCALE_STEPS) * 100}%`
-  return createElement(
-    'div',
-    { className: 'dsh-geo-label-range' },
-    createElement('div', { className: 'dsh-geo-label-range-track', 'aria-hidden': true }),
-    createElement('div', {
-      className: 'dsh-geo-label-range-fill',
-      'aria-hidden': true,
-      style: { left: pct(minPos), right: `${100 - (maxPos / LABEL_SCALE_STEPS) * 100}%` },
-    }),
-    createElement('input', {
-      type: 'range',
-      className: 'dsh-geo-label-range-input',
-      min: 0,
-      max: LABEL_SCALE_STEPS,
-      step: 0.1,
-      value: minPos,
-      'aria-label': '可见范围起点（世界端）',
-      title: `世界端：${formatScale(currentMinScale)}`,
-      onChange: (event: { target: { value: string } }) => {
-        const next = Math.min(Number.parseFloat(event.target.value), maxPos)
-        props.onChange(posToScale(next, 'min'), currentMaxScale)
-      },
-    }),
-    createElement('input', {
-      type: 'range',
-      className: 'dsh-geo-label-range-input',
-      min: 0,
-      max: LABEL_SCALE_STEPS,
-      step: 0.1,
-      value: maxPos,
-      'aria-label': '可见范围终点（房间端）',
-      title: `房间端：${formatScale(currentMaxScale)}`,
-      onChange: (event: { target: { value: string } }) => {
-        const next = Math.max(Number.parseFloat(event.target.value), minPos)
-        props.onChange(currentMinScale, posToScale(next, 'max'))
-      },
-    }),
   )
 }
 
@@ -619,24 +553,6 @@ export function LabelingSection(props: LabelingSectionProps): any {
                         createElement('span', { className: 'dsh-geo-label-picker-chev', 'aria-hidden': true }, '▾'),
                       ),
                     ),
-                    // 可见范围
-                    createElement(
-                      'div',
-                      { className: 'dsh-geo-label-field' },
-                      createElement('span', { className: 'dsh-geo-label-caption' }, '可见范围'),
-                      createElement(LabelRangeSlider, {
-                        minScale: cls.minScale,
-                        maxScale: cls.maxScale,
-                        onChange: (minScale: number, maxScale: number) =>
-                          updateClass(cls.id, { minScale, maxScale }),
-                      }),
-                      createElement(
-                        'div',
-                        { className: 'dsh-geo-label-range-ends', 'aria-hidden': true },
-                        createElement('span', null, '世界 ', createElement('i', null, '▾')),
-                        createElement('span', null, '房间 ', createElement('i', null, '▾')),
-                      ),
-                    ),
                   ),
             )
           }),
@@ -660,6 +576,54 @@ export function LabelingSection(props: LabelingSectionProps): any {
 export function LabelStyleEditor(props: LabelStyleEditorProps): any {
   const style = props.style
   const patch = props.onChange
+  const geometry = props.geometry
+  const lineAlong = style.placement.startsWith('above-')
+    ? 'above-along'
+    : style.placement.startsWith('below-')
+      ? 'below-along'
+      : 'center-along'
+  const placementControl =
+    geometry === 'polygon'
+      ? createElement(
+          'div',
+          { className: 'dsh-geo-label-placement-note', title: 'ArcGIS 5.x 面图层仅支持水平标注' },
+          '面标注固定水平放置',
+        )
+      : geometry === 'line'
+        ? createElement(
+            'div',
+            { className: 'dsh-geo-label-along', role: 'group', 'aria-label': '标注位置' },
+            ...LINE_PLACEMENTS.map(option =>
+              createElement(
+                'button',
+                {
+                  key: option.along,
+                  type: 'button',
+                  className: `dsh-geo-label-along-btn${lineAlong === option.along ? ' is-active' : ''}`,
+                  title: option.label,
+                  'aria-label': option.label,
+                  'aria-pressed': lineAlong === option.along,
+                  onClick: () => patch({ placement: option.anchor }),
+                },
+                option.label,
+              ),
+            ),
+          )
+        : createElement(
+            'div',
+            { className: 'dsh-geo-label-offset-grid', role: 'group', 'aria-label': '标注位置' },
+            ...PLACEMENT_GRID.map(anchor =>
+              createElement('button', {
+                key: anchor,
+                type: 'button',
+                className: `dsh-geo-label-anchor${style.placement === anchor ? ' is-active' : ''}`,
+                title: PLACEMENT_LABEL[anchor],
+                'aria-label': PLACEMENT_LABEL[anchor],
+                'aria-pressed': style.placement === anchor,
+                onClick: () => patch({ placement: anchor }),
+              }),
+            ),
+          )
   const fontValue = fontValueOf(style)
   const fontOptions = FONT_OPTIONS.some(option => `${option.family}|${option.weight}|${option.style}` === fontValue)
     ? FONT_OPTIONS
@@ -843,21 +807,7 @@ export function LabelStyleEditor(props: LabelStyleEditorProps): any {
       createElement(
         'div',
         { className: 'dsh-geo-label-offset' },
-        createElement(
-          'div',
-          { className: 'dsh-geo-label-offset-grid', role: 'group', 'aria-label': '标注位置' },
-          ...PLACEMENT_GRID.map(anchor =>
-            createElement('button', {
-              key: anchor,
-              type: 'button',
-              className: `dsh-geo-label-anchor${style.placement === anchor ? ' is-active' : ''}`,
-              title: PLACEMENT_LABEL[anchor],
-              'aria-label': PLACEMENT_LABEL[anchor],
-              'aria-pressed': style.placement === anchor,
-              onClick: () => patch({ placement: anchor }),
-            }),
-          ),
-        ),
+        placementControl,
         createElement(
           'div',
           { className: 'dsh-geo-label-offset-fields' },

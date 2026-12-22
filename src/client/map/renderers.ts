@@ -89,6 +89,30 @@ function symbolFor(
 }
 
 /**
+ * 分类/分级渲染的单个符号：基础符号配置（CIM 引用 / 内置形状 / 大小等）沿用图层设置，
+ * 颜色由该类/级的颜色决定（CIM 符号按类颜色重着色并保留中性留白）。
+ */
+async function classSymbolFor(
+  arcgis: ArcgisModule,
+  geometryType: string,
+  color: string,
+  symbol?: GeoSymbolSpec,
+  assetsBase?: string,
+): Promise<any> {
+  const geometry = symbolGeometryOf(geometryType)
+  const cimRef = symbol?.cimRef
+  if (cimRef && assetsBase && geometry) {
+    const cim = await loadCimSymbol(arcgis, assetsBase, cimRef, geometry, {
+      ...(symbol?.cimColors ?? {}),
+      flatColor: color,
+    })
+    if (cim) return cim
+    // CIM 加载失败或几何不匹配时回退内置符号。
+  }
+  return symbolFor(arcgis, geometryType, color, undefined, symbol)
+}
+
+/**
  * Renderer inference. We wait for the layer to load so geometryType is known;
  * otherwise a point symbol silently fails to draw polygons.
  */
@@ -146,13 +170,24 @@ export async function applyRenderer(
       layer.renderer = new arcgis.SimpleRenderer({ symbol: symbolFor(arcgis, geometryType) })
       return
     }
+    const baseSymbol = spec.symbol
+    // 统一颜色开关：开启后全部分类共用一个颜色，不再按字段取值着色。
+    const colorOf = (value: string) => spec.unifiedColor ?? value
+    const [symbols, defaultSymbol] = await Promise.all([
+      Promise.all(
+        spec.values.map(v => classSymbolFor(arcgis, geometryType, colorOf(v.color), baseSymbol, assetsBase)),
+      ),
+      classSymbolFor(arcgis, geometryType, colorOf('#94a3b8'), baseSymbol, assetsBase),
+    ])
     layer.renderer = new arcgis.UniqueValueRenderer({
       field: spec.field,
-      uniqueValueInfos: spec.values.map(v => ({
+      uniqueValueInfos: spec.values.map((v, index) => ({
         value: v.value,
         label: v.label ?? String(v.value),
-        symbol: symbolFor(arcgis, geometryType, v.color),
+        symbol: symbols[index],
       })),
+      // 未在列表中的取值用中性灰兜底，避免要素直接不可见。
+      defaultSymbol,
     })
     return
   }
@@ -166,13 +201,17 @@ export async function applyRenderer(
         color,
         label: `${index} - ${index + 1}${index === all.length - 1 ? '+' : ''}`,
       }))
+    const colorOf = (value: string) => spec.unifiedColor ?? value
+    const symbols = await Promise.all(
+      infos.map(info => classSymbolFor(arcgis, geometryType, colorOf(info.color), spec.symbol, assetsBase)),
+    )
     layer.renderer = new arcgis.ClassBreaksRenderer({
       field: spec.field,
-      classBreakInfos: infos.map(info => ({
+      classBreakInfos: infos.map((info, index) => ({
         min: info.min,
         max: info.max,
         label: info.label,
-        symbol: symbolFor(arcgis, geometryType, info.color),
+        symbol: symbols[index],
       })),
     })
     return

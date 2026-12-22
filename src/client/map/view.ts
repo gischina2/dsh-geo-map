@@ -1,5 +1,7 @@
 import type { ArcgisModule } from '../arcgis'
 import type { BBox, GeoLayerDescriptor, ViewType } from '@shared/types'
+import { createDensePointLabels } from './densePointLabels'
+import { createPolygonLabelOverlay } from './polygonLabels'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -63,6 +65,11 @@ export interface MapSession {
   navigationMode(): 'pan' | 'rotate'
   /** 3D only: reset camera heading/orientation to north-up. */
   resetOrientation(): void
+  /**
+   * 标注配置原地更新后同步伴随标注：面图层的视野内重复标注伴随层，
+   * 以及密集点图层的视野内标注采样。
+   */
+  syncPolygonLabelOverlay(layer: any): void
   addLayer(layer: any): void
   removeLayer(layer: any): void
   /** Re-apply draw order for operational layers (basemap stays at the bottom). */
@@ -315,6 +322,91 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
   const stateWatches = ['center', 'zoom', 'extent', 'rotation', 'camera']
     .map(watchView)
     .filter(Boolean)
+
+  // 缩放 / 拖动（view.interacting）期间临时隐藏标注：ArcGIS 标注引擎会在
+  // 每一帧交互时对标签重算碰撞避让与文字栅格化，密集点图层缩放时单帧可达
+  // 60–90ms。交互期间隐藏标注，交互停止约 350ms 后再恢复（连续滚轮/拖动
+  // 期间不反复重算），缩放/拖动保持流畅；用户手动关闭标注的图层不会被恢复。
+  let resumeLabelTimer: ReturnType<typeof setTimeout> | null = null
+  let interactionLabelsHidden = false
+  const isViewInteracting = (): boolean => {
+    try {
+      return view.interacting === true || Boolean((view as any).animation)
+    } catch {
+      return false
+    }
+  }
+  const syncInteractionLabels = () => {
+    try {
+      const active = isViewInteracting()
+      if (active) {
+        if (resumeLabelTimer !== null) {
+          clearTimeout(resumeLabelTimer)
+          resumeLabelTimer = null
+        }
+        if (interactionLabelsHidden) return
+        interactionLabelsHidden = true
+        const layers: any[] = (map as any).layers?.toArray?.() ?? []
+        for (const layer of layers) {
+          if (!layer || !('labelsVisible' in layer)) continue
+          if (layer.labelsVisible) {
+            layer.__dshResumeLabels = true
+            layer.labelsVisible = false
+          }
+        }
+        return
+      }
+      if (!interactionLabelsHidden) return
+      // 交互结束：稍作延迟再恢复标注，避免连续滚轮/拖动期间反复重算。
+      if (resumeLabelTimer !== null) clearTimeout(resumeLabelTimer)
+      resumeLabelTimer = setTimeout(() => {
+        resumeLabelTimer = null
+        interactionLabelsHidden = false
+        try {
+          const layers: any[] = (map as any).layers?.toArray?.() ?? []
+          for (const layer of layers) {
+            if (!layer || layer.__dshResumeLabels !== true) continue
+            layer.__dshResumeLabels = false
+            layer.labelsVisible = true
+          }
+        } catch {
+          // 恢复标注失败不影响地图本身
+        }
+      }, 350)
+    } catch {
+      // 交互状态切换失败不影响地图本身
+    }
+  }
+  const interactingWatch = (() => {
+    try {
+      return view.watch?.('interacting', syncInteractionLabels)
+    } catch {
+      return null
+    }
+  })()
+  const animationWatch = (() => {
+    try {
+      // 程序化缩放/跳转（工具按钮、goTo）走 animation 而非 interacting，一并处理。
+      return view.watch?.('animation', syncInteractionLabels)
+    } catch {
+      return null
+    }
+  })()
+  // 面图层大要素的视野内重复标注（仅在二维视图启用）。
+  const polygonLabelOverlay = createPolygonLabelOverlay({
+    arcgis,
+    map,
+    view,
+    viewType,
+    isBusy: isViewInteracting,
+  })
+  // 密集点图层按当前视野采样参与标注的要素（避免大数量点标注全量渲染卡顿或全部消失）。
+  const densePointLabels = createDensePointLabels({
+    arcgis,
+    view,
+    viewType,
+    isBusy: isViewInteracting,
+  })
   emitViewState()
   void Promise.resolve(view.when?.())
     .then(() => emitViewState())
@@ -420,20 +512,32 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
         // 非三维或视图未就绪时忽略
       }
     },
+    syncPolygonLabelOverlay(layer) {
+      polygonLabelOverlay.refresh(layer)
+      densePointLabels.refresh(layer)
+    },
     addLayer(layer) {
       map.add(layer)
+      polygonLabelOverlay.register(layer)
+      polygonLabelOverlay.bringToTop()
+      densePointLabels.register(layer)
     },
     removeLayer(layer) {
+      polygonLabelOverlay.unregister(layer)
+      densePointLabels.unregister(layer)
       map.remove(layer)
       layer?.destroy?.()
     },
     reorderLayers(layers) {
       if (layers.length === 0) return
-      // Basemap base/annotation may occupy the first slots; keep them below.
-      const offset = Math.max(0, map.layers.length - layers.length)
+      // Basemap base/annotation may occupy the first slots; companion label
+      // layers sit on top and must not be counted as operational layers.
+      const companions = new Set(polygonLabelOverlay.companionLayers())
+      const offset = Math.max(0, map.layers.length - layers.length - companions.size)
       layers.forEach((layer, index) => {
         if (map.layers.includes(layer)) map.reorder(layer, offset + index)
       })
+      polygonLabelOverlay.bringToTop()
     },
     async zoomToBBox(bbox) {
       if (!bbox) return
@@ -520,6 +624,18 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
           // watch may already be removed with the view
         }
       }
+      try {
+        interactingWatch?.remove?.()
+        animationWatch?.remove?.()
+      } catch {
+        // watch may already be removed with the view
+      }
+      if (resumeLabelTimer !== null) {
+        clearTimeout(resumeLabelTimer)
+        resumeLabelTimer = null
+      }
+      polygonLabelOverlay.destroy()
+      densePointLabels.destroy()
       for (const widget of [zoomWidget, homeWidget, navigationToggle, compass]) {
         try {
           widget?.destroy?.()

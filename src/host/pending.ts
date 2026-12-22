@@ -1,5 +1,11 @@
 import type { GeoLayerDescriptor } from '@shared/types'
-import type { PendingAction, PendingItem, RenderStatusRequest } from '@shared/protocol'
+import type {
+  ClientCommand,
+  CommandResultRequest,
+  PendingAction,
+  PendingItem,
+  RenderStatusRequest,
+} from '@shared/protocol'
 
 /** Queue hard cap: newest wins, oldest items are dropped and reported. */
 const MAX_ITEMS = 200
@@ -10,9 +16,15 @@ export type RenderRole = 'layer' | 'terrain'
 
 export type RenderStatusEntry = RenderStatusRequest & { at: number }
 
+export type CommandResultEntry = CommandResultRequest & { at: number }
+
 interface StatusWaiter {
   attempt?: number
   resolve: (entry: RenderStatusEntry) => void
+}
+
+interface CommandWaiter {
+  resolve: (entry: CommandResultEntry) => void
 }
 
 /**
@@ -29,13 +41,20 @@ export class PendingQueue {
   private items: PendingItem[] = []
   private statuses = new Map<string, RenderStatusEntry>()
   private waiters = new Map<string, StatusWaiter[]>()
+  private commandResults = new Map<number, CommandResultEntry>()
+  private commandWaiters = new Map<number, CommandWaiter[]>()
   private nextSeq = 0
   private dropped = 0
   private expired = 0
 
   private enqueue(
     action: PendingAction,
-    payload: { descriptor?: GeoLayerDescriptor; id?: string; patch?: Partial<GeoLayerDescriptor> },
+    payload: {
+      descriptor?: GeoLayerDescriptor
+      id?: string
+      patch?: Partial<GeoLayerDescriptor>
+      command?: ClientCommand
+    },
     sessionId?: string,
   ): { ts: number; attempt: number } {
     this.prune()
@@ -48,6 +67,7 @@ export class PendingQueue {
       ...(payload.descriptor ? { descriptor: payload.descriptor } : {}),
       ...(payload.id ? { id: payload.id } : {}),
       ...(payload.patch ? { patch: payload.patch } : {}),
+      ...(payload.command ? { command: payload.command } : {}),
       ...(sessionId ? { sessionId } : {}),
     })
     while (this.items.length > MAX_ITEMS) {
@@ -71,6 +91,11 @@ export class PendingQueue {
     patch?: Partial<GeoLayerDescriptor>,
   ): { ts: number; attempt: number } {
     return this.enqueue(action, { id, ...(patch ? { patch } : {}) }, sessionId)
+  }
+
+  /** geo_smart_style / geo_attribute_table: ask the panel to run a command. */
+  pushCommand(command: ClientCommand, sessionId?: string): { ts: number; attempt: number } {
+    return this.enqueue('command', { command }, sessionId)
   }
 
   since(seq: number, sessionId?: string): PendingItem[] {
@@ -123,6 +148,45 @@ export class PendingQueue {
     this.statuses.set(key, entry)
     this.pruneStatuses()
     this.wake(key, entry)
+  }
+
+  /** Record the panel's command receipt and wake the tool waiting on that seq. */
+  setCommandResult(result: CommandResultRequest): void {
+    if (!Number.isFinite(result.seq)) return
+    const entry: CommandResultEntry = { ...result, at: Date.now() }
+    this.commandResults.set(result.seq, entry)
+    this.pruneCommandResults()
+    const waiters = this.commandWaiters.get(result.seq)
+    if (!waiters) return
+    this.commandWaiters.delete(result.seq)
+    for (const waiter of waiters) waiter.resolve(entry)
+  }
+
+  /** Resolves with the command receipt for this seq, or null when it did not answer in time. */
+  waitForCommand(seq: number, timeoutMs: number): Promise<CommandResultEntry | null> {
+    const existing = this.commandResults.get(seq)
+    if (existing) return Promise.resolve(existing)
+    return new Promise<CommandResultEntry | null>(resolve => {
+      let timer: ReturnType<typeof setTimeout>
+      const waiter: CommandWaiter = {
+        resolve: entry => {
+          clearTimeout(timer)
+          resolve(entry)
+        },
+      }
+      timer = setTimeout(() => {
+        const current = this.commandWaiters.get(seq)
+        if (current) {
+          const rest = current.filter(item => item !== waiter)
+          if (rest.length > 0) this.commandWaiters.set(seq, rest)
+          else this.commandWaiters.delete(seq)
+        }
+        resolve(null)
+      }, timeoutMs)
+      const list = this.commandWaiters.get(seq) ?? []
+      list.push(waiter)
+      this.commandWaiters.set(seq, list)
+    })
   }
 
   /** Snapshot of recent receipts for geo_status. */
@@ -189,5 +253,11 @@ export class PendingQueue {
     if (this.statuses.size <= 200) return
     const oldest = this.statuses.keys().next()
     if (!oldest.done) this.statuses.delete(oldest.value)
+  }
+
+  private pruneCommandResults(): void {
+    if (this.commandResults.size <= 200) return
+    const oldest = this.commandResults.keys().next()
+    if (!oldest.done) this.commandResults.delete(oldest.value)
   }
 }

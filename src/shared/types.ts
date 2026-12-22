@@ -22,6 +22,7 @@ export const SOURCE_TYPES = [
   'featureserver',
   'imageserver',
   'sceneserver',
+  'vectortileserver',
 ] as const
 
 export type SourceType = (typeof SOURCE_TYPES)[number]
@@ -83,11 +84,19 @@ export interface ArcgisOptions {
   sublayers?: number[]
   /** Extra query params appended to the service URL, e.g. `{ token }`. */
   query?: Record<string, string>
+  /**
+   * SceneServer layer subtype. When omitted, buildLayer resolves it from the
+   * service metadata (`type` / `layerType`). Explicit value wins and is used
+   * as a fallback when metadata is unreachable (e.g. CORS).
+   */
+  sceneSubtype?: 'scene' | 'building' | 'pointcloud' | 'integratedmesh' | 'voxel'
 }
 
 export interface Tiles3DOptions {
   /** tileset.json URL when the service root is not the tileset itself. */
   tilesetUrl?: string
+  /** 显式子类型兜底；留空时由 buildLayer 读取 tileset.json 自动解析。 */
+  subtype?: 'integratedmesh' | 'gaussiansplat'
 }
 
 export interface GeoTiffOptions {
@@ -148,8 +157,12 @@ export interface GeoCimStyleOverrides {
   markerSize?: number
   /** 矢量标记旋转角度（度，0-360）。 */
   markerRotation?: number
-  /** 图案化面符号的标记分布：固定网格 / 随机分布。 */
+  /** 矢量标记分布：固定网格 / 随机分布。 */
   markerPlacement?: 'fixed' | 'random'
+  /** 点符号锚点（3×3 网格）：决定符号相对地理点的对齐位置。 */
+  anchorPoint?: GeoLabelPlacement
+  /** 分类/分级渲染按类颜色统一着色（保留中性留白，仅由渲染器内部传入）。 */
+  flatColor?: string
 }
 
 /** @deprecated 旧名称，保留兼容；等价于 GeoCimStyleOverrides。 */
@@ -251,18 +264,38 @@ export type GeoRendererSpec =
       type: 'unique-value'
       field: string
       values?: Array<{ value: string | number; color: string; label?: string }>
+      /** 分类共用的基础符号（形状/大小等）；各类颜色仍由 color 决定。 */
+      symbol?: GeoSymbolSpec
+      /** 统一颜色：存在时所有分类改用此颜色，关闭后恢复各类 color。 */
+      unifiedColor?: string
     }
   | {
       type: 'class-breaks'
       field: string
       colors?: string[]
       classBreakInfos?: Array<{ min: number; max: number; color: string; label?: string }>
+      /** 分级共用的基础符号（形状/大小等）；各级颜色仍由 color 决定。 */
+      symbol?: GeoSymbolSpec
+      /** 统一颜色：存在时所有分级改用此颜色，关闭后恢复各级 color。 */
+      unifiedColor?: string
     }
   | {
       type: 'heatmap'
       field?: string
       colorStops?: Array<{ ratio: number; color: string }>
     }
+
+/**
+ * Popup template config. `title` overrides the layer title; `fields` lists the
+ * fields to show and their display labels. When `fields` is omitted, all fields
+ * are shown with their source alias.
+ */
+export interface GeoPopupSpec {
+  /** Popup title. Empty/undefined falls back to the layer title. */
+  title?: string
+  /** Ordered field list; only listed fields are shown. */
+  fields?: Array<{ name: string; label?: string }>
+}
 
 export interface GeoLayerDescriptor {
   /** Contract version, currently 1. */
@@ -293,6 +326,8 @@ export interface GeoLayerDescriptor {
   opacity?: number
   visible?: boolean
   popupEnabled?: boolean
+  /** Popup title + field display config. */
+  popup?: GeoPopupSpec
   csv?: CsvOptions
   xyz?: XyzOptions
   wms?: WmsOptions
@@ -325,6 +360,7 @@ export type GeoErrorCode =
   | 'CONFIG_INVALID'
   | 'LIMIT_EXCEEDED'
   | 'CANCELLED'
+  | 'COMMAND_FAILED'
 
 export interface GeoError {
   code: GeoErrorCode

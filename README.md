@@ -70,7 +70,7 @@ dsh plugin add dsh-geo-map
 To pin a version:
 
 ```sh
-dsh plugin add dsh-geo-map@0.6.0
+dsh plugin add dsh-geo-map@0.8.0
 ```
 
 Alternatively install directly from GitHub:
@@ -219,9 +219,12 @@ Click **底图配置** in the toolbar:
 | `geo_status` | Queries render status without modifying layers: pass `id` for that layer's latest layer/terrain receipt, or omit it for the latest receipt plus unconsumed tasks in the session. |
 | `geo_update` | Updates an existing layer's `title`, `opacity`, `visible`, `renderer`, `viewType`, etc.; `patch` is shallow-merged into the descriptor with no re-probe. |
 | `geo_remove` | Removes a layer from the map and layer list; returns `skipped` when the layer does not exist. |
+| `geo_smart_style` | Field-driven smart mapping: the panel samples the field distribution and applies a renderer (numeric → 5-class `class-breaks`, categorical → top-8 `unique-value`; `method` / `classes` optional). Shares the exact algorithm of the panel's “智能制图” button and returns the applied `renderer` plus `stats`. |
+| `geo_attribute_table` | Opens or closes the attribute table for a layer (`visible: false` closes); `keyword` prefills the search filter. Returns `opened` / `closed` after the panel confirms. |
+| `geo_layers` | Reads the session's persisted layer list saved by the panel (includes UI edits to title, renderer, labeling, popup, visibility). Pass `id` for the full descriptor. |
 | `geo_gdb_layers` | Lists feature layer names inside a FileGDB (`.gdb` folder or zip containing one) for `filegdb.layerName`. |
 
-All tools have no UI and run only when the agent calls them; duplicate sources are skipped automatically.
+All tools are called by the agent from chat; `geo_smart_style` / `geo_attribute_table` act on the open map panel, while the other tools persist layers directly. Duplicate sources are skipped automatically.
 
 ## Configuration
 

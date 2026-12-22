@@ -317,6 +317,947 @@ const basic = [
   },
 ]
 
+/* ------------------------------------------------------------------ */
+/* Extended point symbols (arrows / pins / POI / shapes / pairs)        */
+/* ------------------------------------------------------------------ */
+
+const rgb = (r, g, b, a = 255) => [r, g, b, a]
+const WHITE = rgb(255, 255, 255)
+const DEEP_INK = rgb(31, 41, 55)
+
+/**
+ * Vector point symbol authored from several layered marker graphics
+ * (filled polygons and/or stroked open paths) inside the 10x10 frame.
+ */
+function pointGraphicSymbol(graphics, { size = 13, animated = false } = {}) {
+  const marker = {
+    type: 'CIMVectorMarker',
+    enable: true,
+    size,
+    anchorPoint: { x: 0, y: 0, unit: 'Points' },
+    anchorPointUnits: 'Relative',
+    dominantSizeAxis3D: 'Y',
+    billboardMode3D: 'FaceNearPlane',
+    frame: { xmin: 0, ymin: 0, xmax: 10, ymax: 10 },
+    markerGraphics: graphics.map(g => {
+      // 设计稿按屏幕坐标（y 向下）书写；CIM 标记坐标系 y 向上，统一翻转 y。
+      const flip = ([x, y]) => [x, round(10 - y)]
+      if (g.rings) {
+        const layers = []
+        if (g.stroke) layers.push({ ...solidStroke(g.width ?? 0.5), color: g.stroke })
+        if (g.fill) layers.push(solidFill(g.fill))
+        return {
+          type: 'CIMMarkerGraphic',
+          geometry: { rings: g.rings.map(ring => ring.map(flip)) },
+          symbol: { type: 'CIMPolygonSymbol', symbolLayers: layers },
+        }
+      }
+      return {
+        type: 'CIMMarkerGraphic',
+        geometry: { paths: g.paths.map(path => path.map(flip)) },
+        symbol: {
+          type: 'CIMLineSymbol',
+          symbolLayers: [
+            {
+              type: 'CIMSolidStroke',
+              enable: true,
+              width: g.width ?? 1.1,
+              color: g.stroke ?? COLOR,
+              capStyle: 'Round',
+              joinStyle: 'Round',
+            },
+          ],
+        },
+      }
+    }),
+  }
+  if (animated) {
+    marker.animatedSymbolProperties = {
+      type: 'CIMAnimatedSymbolProperties',
+      playAnimation: true,
+      reverseAnimation: false,
+      duration: 3,
+      repeatType: 'Loop',
+    }
+  }
+  return { type: 'CIMPointSymbol', symbolLayers: [marker] }
+}
+
+const gFill = (rings, color) => ({ rings, fill: color })
+const gCircle = (cx, cy, r, color = WHITE, steps = 22) => gFill([circleRing(cx, cy, r, steps)], color)
+const gStroke = (paths, color = WHITE, width = 1) => ({ paths, stroke: color, width })
+const gRing = (cx, cy, r, color = WHITE, width = 1) => gStroke([circleRing(cx, cy, r, 26)], color, width)
+
+function rotatePts(pts, deg) {
+  const rad = (deg * Math.PI) / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  return pts.map(([x, y]) => {
+    const dx = x - 5
+    const dy = y - 5
+    return [round(5 + dx * cos - dy * sin), round(5 + dx * sin + dy * cos)]
+  })
+}
+
+function heartRing() {
+  const pts = []
+  for (let i = 0; i < 64; i++) {
+    const t = (i / 64) * Math.PI * 2
+    const x = 16 * Math.sin(t) ** 3
+    const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)
+    pts.push([round(5 + x * 0.27), round(4.9 - y * 0.25)])
+  }
+  return closeRing(pts)
+}
+
+function gearRings(teeth = 8, outer = 4.7, inner = 3.5, hole = 1.5) {
+  const pts = []
+  const steps = teeth * 4
+  for (let i = 0; i < steps; i++) {
+    const a = (i / steps) * Math.PI * 2
+    const r = i % 4 === 1 || i % 4 === 2 ? outer : inner
+    pts.push([round(5 + r * Math.cos(a)), round(5 + r * Math.sin(a))])
+  }
+  return [closeRing(pts), circleRing(5, 5, hole, 26, true)]
+}
+
+function starAt(cx, cy, outer, inner, points = 5) {
+  // starRing 以 (5,5) 为中心、默认尖角朝上；平移到指定中心，且按屏幕坐标尖角朝上。
+  return starRing(points, outer, inner, 90).map(([x, y]) => [round(cx + (x - 5)), round(cy + (y - 5))])
+}
+
+function teardropRing(cx = 5, cy = 4.0, r = 3.1, tipY = 9.7) {
+  const pts = [[cx, tipY]]
+  for (let i = 0; i <= 28; i++) {
+    const deg = 150 + (240 * i) / 28
+    const a = (deg * Math.PI) / 180
+    pts.push([round(cx + r * Math.cos(a)), round(cy + r * Math.sin(a))])
+  }
+  return closeRing(pts)
+}
+
+/* —— 箭头 —— */
+const ARROW_BASE = [[5, 0.8], [8.7, 4.9], [6.3, 4.9], [6.3, 9.2], [3.7, 9.2], [3.7, 4.9], [1.3, 4.9]]
+const arrows = [
+  ...['北', '东北', '东', '东南', '南', '西南', '西', '西北'].map((dir, index) => ({
+    id: `arrow-dir-${['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw'][index]}`,
+    title: `箭头 ${dir}`,
+    cim: pointGraphicSymbol(
+      [{ rings: [closeRing(rotatePts(ARROW_BASE, index * 45))], fill: COLOR, stroke: COLOR, width: 0.35 }],
+      { size: 15 },
+    ),
+  })),
+  {
+    id: 'arrow-thin',
+    title: '细箭头',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[5, 0.8], [8.9, 4.6], [6.1, 4.6], [6.1, 9.2], [3.9, 9.2], [3.9, 4.6], [1.1, 4.6]])], COLOR)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'arrow-double',
+    title: '双向箭头',
+    cim: pointGraphicSymbol(
+      [
+        gFill(
+          [
+            closeRing([
+              [0.5, 5], [3.5, 1.6], [3.5, 3.8], [6.5, 3.8], [6.5, 1.6], [9.5, 5],
+              [6.5, 8.4], [6.5, 6.2], [3.5, 6.2], [3.5, 8.4],
+            ]),
+          ],
+          COLOR,
+        ),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'arrow-hollow',
+    title: '空心箭头',
+    cim: pointGraphicSymbol(
+      [{ rings: [closeRing(ARROW_BASE)], stroke: COLOR, width: 0.9 }, gFill([closeRing(rotatePts(ARROW_BASE, 180))], rgb(15, 118, 110, 70))],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'arrow-chevron',
+    title: '燕尾箭头',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[5, 0.8], [9.3, 4.9], [7.0, 4.9], [5, 2.9], [3.0, 4.9], [0.7, 4.9]])], COLOR)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'arrow-turn',
+    title: '转向箭头',
+    cim: pointGraphicSymbol(
+      [
+        gStroke(
+          [
+            [[2.8, 8.3], [2.8, 5.4], [3.4, 4.4], [4.8, 3.7], [6.7, 3.7]],
+            [[5.4, 1.9], [7.6, 3.7], [5.4, 5.5]],
+          ],
+          COLOR,
+          1.5,
+        ),
+      ],
+      { size: 15 },
+    ),
+  },
+]
+
+/* —— 图钉 —— */
+const pins = [
+  {
+    id: 'pin-map',
+    title: '地图图钉',
+    cim: pointGraphicSymbol([gFill([teardropRing()], rgb(211, 47, 47), WHITE, 0.5), gCircle(5, 4.0, 1.25)], { size: 18 }),
+  },
+  {
+    id: 'pin-dot',
+    title: '圆点图钉',
+    cim: pointGraphicSymbol(
+      [gFill([teardropRing()], COLOR, WHITE, 0.45), gCircle(5, 4.0, 1.55), gCircle(5, 4.0, 0.65, COLOR)],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'pin-flag',
+    title: '旗标图钉',
+    cim: pointGraphicSymbol(
+      [
+        gFill([teardropRing()], rgb(230, 81, 0), WHITE, 0.45),
+        gStroke([[[5, 2.2], [5, 6.0]], [[5, 2.3], [7.3, 3.0], [5, 3.8]]], WHITE, 1),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'pin-star',
+    title: '星标图钉',
+    cim: pointGraphicSymbol(
+      [gFill([teardropRing()], rgb(123, 31, 162), WHITE, 0.45), gFill([starAt(5, 4.0, 1.9, 0.9)], WHITE)],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'pin-push',
+    title: '按钉',
+    cim: pointGraphicSymbol(
+      [
+        gFill([rect(2.4, 1.6, 7.6, 2.9)], rgb(211, 47, 47)),
+        gFill([closeRing([[3.0, 3.1], [7.0, 3.1], [5.7, 5.5], [4.3, 5.5]])], rgb(183, 28, 28)),
+        gStroke([[[5, 5.5], [5, 9.2]]], rgb(96, 125, 139), 1.1),
+      ],
+      { size: 17 },
+    ),
+  },
+  {
+    id: 'pin-square',
+    title: '方形图钉',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[2.1, 1.4], [7.9, 1.4], [8.4, 1.9], [8.4, 6.1], [5, 9.6], [1.6, 6.1], [1.6, 1.9]])], rgb(25, 118, 210), WHITE, 0.45),
+        gFill([rect(4.2, 3.5, 5.8, 5.1)], WHITE),
+      ],
+      { size: 17 },
+    ),
+  },
+  {
+    id: 'pin-bubble',
+    title: '气泡图钉',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 4.1, 3.7, 26)], COLOR),
+        gFill([closeRing([[2.9, 6.7], [2.1, 9.5], [5.4, 7.2]])], COLOR),
+        gCircle(3.6, 4.1, 0.5, WHITE),
+        gCircle(5, 4.1, 0.5, WHITE),
+        gCircle(6.4, 4.1, 0.5, WHITE),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'pin-home',
+    title: '住宅图钉',
+    cim: pointGraphicSymbol(
+      [
+        gFill([teardropRing()], rgb(46, 125, 50), WHITE, 0.45),
+        gFill([closeRing([[5, 2.1], [7.9, 4.5], [2.1, 4.5]])], WHITE),
+        gFill([rect(3.4, 4.6, 6.6, 6.2)], WHITE),
+      ],
+      { size: 18 },
+    ),
+  },
+]
+
+/* —— POI 基础（单色图标） —— */
+const poiBasic = [
+  {
+    id: 'poib-info',
+    title: '信息',
+    cim: pointGraphicSymbol([gCircle(5, 5, 4.4, COLOR), gCircle(5, 3.2, 0.6), gFill([rect(4.35, 4.2, 5.65, 7.2)], WHITE)], { size: 15 }),
+  },
+  {
+    id: 'poib-question',
+    title: '问号',
+    cim: pointGraphicSymbol(
+      [
+        gStroke([[[3.5, 3.8], [3.7, 3.0], [4.5, 2.5], [5.6, 2.5], [6.4, 3.1], [6.5, 4.0], [5.9, 4.8], [5.1, 5.4], [5.0, 6.0]]], COLOR, 1.3),
+        gCircle(5, 7.5, 0.65, COLOR),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-warning',
+    title: '感叹号',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[4.35, 1.7], [5.65, 1.7], [5.4, 6.1], [4.6, 6.1]])], COLOR), gCircle(5, 7.8, 0.65, COLOR)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-check',
+    title: '对勾',
+    cim: pointGraphicSymbol([gStroke([[[2.2, 5.2], [4.2, 7.2], [7.8, 3.0]]], COLOR, 1.6)], { size: 16 }),
+  },
+  {
+    id: 'poib-cross',
+    title: '叉号',
+    cim: pointGraphicSymbol([gStroke([[[2.4, 2.4], [7.6, 7.6]], [[7.6, 2.4], [2.4, 7.6]]], COLOR, 1.5)], { size: 15 }),
+  },
+  {
+    id: 'poib-plus',
+    title: '加号',
+    cim: pointGraphicSymbol([gFill([rect(2.4, 4.4, 7.6, 5.6)], COLOR), gFill([rect(4.4, 2.4, 5.6, 7.6)], COLOR)], { size: 15 }),
+  },
+  {
+    id: 'poib-minus',
+    title: '减号',
+    cim: pointGraphicSymbol([gFill([rect(2.2, 4.45, 7.8, 5.55)], COLOR)], { size: 15 }),
+  },
+  {
+    id: 'poib-target',
+    title: '靶心',
+    cim: pointGraphicSymbol([gCircle(5, 5, 4.3, COLOR), gCircle(5, 5, 2.9, WHITE), gCircle(5, 5, 1.4, COLOR)], { size: 16 }),
+  },
+  {
+    id: 'poib-crosshair',
+    title: '准星',
+    cim: pointGraphicSymbol(
+      [
+        gRing(5, 5, 2.8, COLOR, 1),
+        gStroke([[[5, 0.6], [5, 9.4]], [[0.6, 5], [9.4, 5]]], COLOR, 1),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'poib-star',
+    title: '星标',
+    cim: pointGraphicSymbol([gCircle(5, 5, 4.4, rgb(245, 158, 11)), gFill([starAt(5, 5, 2.9, 1.25)], WHITE)], { size: 15 }),
+  },
+  {
+    id: 'poib-currency',
+    title: '人民币',
+    cim: pointGraphicSymbol(
+      [
+        gStroke([[[3.0, 2.4], [5, 5.2], [7.0, 2.4]], [[5, 5.2], [5, 8.2]], [[3.3, 5.8], [6.7, 5.8]], [[3.3, 7.0], [6.7, 7.0]]], COLOR, 1.3),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-percent',
+    title: '百分比',
+    cim: pointGraphicSymbol(
+      [
+        gRing(3.4, 3.4, 1.2, COLOR, 1.1),
+        gRing(6.6, 6.6, 1.2, COLOR, 1.1),
+        gStroke([[[7.4, 2.6], [2.6, 7.4]]], COLOR, 1.2),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-flag',
+    title: '旗帜',
+    cim: pointGraphicSymbol(
+      [gStroke([[[3.1, 1.4], [3.1, 8.6]]], COLOR, 1.2), gFill([closeRing([[3.3, 1.6], [7.8, 2.8], [3.3, 4.4]])], COLOR)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-zoom-in',
+    title: '放大',
+    cim: pointGraphicSymbol(
+      [gRing(4.4, 4.4, 2.6, COLOR, 1.2), gStroke([[[6.3, 6.3], [8.6, 8.6]], [[4.4, 3.4], [4.4, 5.4]], [[3.4, 4.4], [5.4, 4.4]]], COLOR, 1.2)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-zoom-out',
+    title: '缩小',
+    cim: pointGraphicSymbol(
+      [gRing(4.4, 4.4, 2.6, COLOR, 1.2), gStroke([[[6.3, 6.3], [8.6, 8.6]], [[3.4, 4.4], [5.4, 4.4]]], COLOR, 1.2)],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'poib-home',
+    title: '主页',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[5, 1.4], [8.9, 4.8], [8.9, 8.5], [1.1, 8.5], [1.1, 4.8]])], COLOR), gFill([rect(4.2, 5.8, 5.8, 8.5)], WHITE)],
+      { size: 16 },
+    ),
+  },
+]
+
+/* —— POI（彩色圆底 + 白色图形） —— */
+const poi = [
+  {
+    id: 'poi-restaurant',
+    title: '餐饮',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(230, 81, 0), WHITE, 0.7),
+        gStroke(
+          [
+            [[3.2, 2.6], [3.2, 4.0]], [[3.7, 2.6], [3.7, 4.0]], [[4.2, 2.6], [4.2, 4.0]],
+            [[3.2, 4.0], [3.2, 4.7], [3.7, 5.1], [4.2, 4.7], [4.2, 4.0]],
+            [[3.7, 5.1], [3.7, 7.4]],
+            [[6.4, 2.5], [7.1, 3.5], [7.1, 5.2], [6.4, 5.2], [6.4, 2.5]],
+            [[6.4, 5.2], [6.4, 7.4]],
+          ],
+          WHITE,
+          0.85,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-cafe',
+    title: '咖啡',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(109, 76, 65), WHITE, 0.7),
+        gStroke(
+          [
+            [[3.2, 4.3], [3.5, 7.2], [6.0, 7.2], [6.3, 4.3], [3.2, 4.3]],
+            [[6.3, 4.8], [7.3, 5.0], [7.3, 6.0], [6.25, 6.2]],
+            [[4.1, 3.5], [4.1, 2.6]], [[4.9, 3.5], [4.9, 2.5]], [[5.7, 3.5], [5.7, 2.7]],
+          ],
+          WHITE,
+          0.9,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-hospital',
+    title: '医院',
+    cim: pointGraphicSymbol(
+      [gFill([circleRing(5, 5, 4.5)], rgb(211, 47, 47), WHITE, 0.7), gFill([rect(4.4, 2.7, 5.6, 7.3)], WHITE), gFill([rect(2.7, 4.4, 7.3, 5.6)], WHITE)],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-school',
+    title: '学校',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(63, 81, 181), WHITE, 0.7),
+        gStroke([[[5, 3.5], [2.8, 2.8], [2.8, 6.8], [5, 7.4], [7.2, 6.8], [7.2, 2.8], [5, 3.5]], [[5, 3.5], [5, 7.4]]], WHITE, 0.95),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-hotel',
+    title: '酒店',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(142, 36, 170), WHITE, 0.7),
+        gStroke(
+          [
+            [[2.7, 3.2], [2.7, 7.2]], [[2.7, 5.6], [7.4, 5.6]], [[2.7, 6.5], [7.4, 6.5]],
+            [[3.2, 4.6], [4.6, 4.6], [4.6, 5.4]], [[4.6, 5.6], [7.4, 5.6], [7.4, 7.2]],
+          ],
+          WHITE,
+          0.95,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-shop',
+    title: '购物',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(0, 131, 143), WHITE, 0.7),
+        gStroke(
+          [
+            [[3.5, 4.0], [3.8, 7.3], [6.2, 7.3], [6.5, 4.0], [3.5, 4.0]],
+            [[4.1, 4.0], [4.1, 3.2], [5, 2.5], [5.9, 3.2], [5.9, 4.0]],
+          ],
+          WHITE,
+          0.95,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-parking',
+    title: '停车',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(25, 118, 210), WHITE, 0.7),
+        gStroke([[[4.0, 7.5], [4.0, 2.6], [5.7, 2.6], [6.5, 3.3], [6.5, 4.5], [5.7, 5.2], [4.0, 5.2]]], WHITE, 1.15),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-fuel',
+    title: '加油站',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(245, 124, 0), WHITE, 0.7),
+        gStroke(
+          [
+            [[3.2, 4.3], [5.6, 4.3], [5.6, 7.3], [3.2, 7.3], [3.2, 4.3]],
+            [[3.2, 5.4], [5.6, 5.4]], [[2.7, 7.5], [6.0, 7.5]],
+            [[5.8, 5.2], [6.6, 5.2], [7.2, 4.6], [7.2, 2.9], [6.8, 2.5]],
+          ],
+          WHITE,
+          0.9,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-bank',
+    title: '银行',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(0, 121, 107), WHITE, 0.7),
+        gFill([closeRing([[2.5, 4.2], [5, 2.2], [7.5, 4.2]])], WHITE),
+        gStroke([[[3.4, 4.9], [3.4, 6.8]], [[5, 4.9], [5, 6.8]], [[6.6, 4.9], [6.6, 6.8]], [[2.6, 7.4], [7.4, 7.4]]], WHITE, 1),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-park',
+    title: '公园',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(46, 125, 50), WHITE, 0.7),
+        gCircle(5, 4.2, 1.45), gCircle(3.85, 5.3, 1.15), gCircle(6.15, 5.3, 1.15),
+        gStroke([[[5, 6.2], [5, 7.7]]], WHITE, 1),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-transit',
+    title: '公交',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(57, 73, 171), WHITE, 0.7),
+        gStroke(
+          [
+            [[3.2, 3.0], [6.8, 3.0], [7.2, 3.5], [7.2, 6.8], [6.7, 7.2], [3.3, 7.2], [2.8, 6.8], [2.8, 3.5], [3.2, 3.0]],
+            [[3.4, 4.3], [6.6, 4.3], [6.6, 5.7], [3.4, 5.7], [3.4, 4.3]],
+          ],
+          WHITE,
+          0.9,
+        ),
+        gCircle(3.8, 7.4, 0.55), gCircle(6.2, 7.4, 0.55),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-metro',
+    title: '地铁',
+    cim: pointGraphicSymbol(
+      [gFill([circleRing(5, 5, 4.5)], rgb(0, 105, 92), WHITE, 0.7), gStroke([[[3.2, 7.2], [3.2, 3.0], [5, 5.6], [6.8, 3.0], [6.8, 7.2]]], WHITE, 1.25)],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-airport',
+    title: '机场',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(2, 119, 189), WHITE, 0.7),
+        gFill(
+          [
+            closeRing([
+              [5, 2.1], [5.65, 3.2], [5.65, 4.3], [7.9, 5.5], [7.9, 6.15], [5.65, 5.4],
+              [5.65, 6.9], [6.5, 7.5], [6.5, 8.0], [5, 7.5], [3.5, 8.0], [3.5, 7.5],
+              [4.35, 6.9], [4.35, 5.4], [2.1, 6.15], [2.1, 5.5], [4.35, 4.3], [4.35, 3.2],
+            ]),
+          ],
+          WHITE,
+        ),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-scenic',
+    title: '景点',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(173, 20, 87), WHITE, 0.7),
+        gStroke([[[2.8, 4.2], [7.2, 4.2], [7.2, 7.3], [2.8, 7.3], [2.8, 4.2]], [[3.9, 4.2], [4.3, 3.2], [5.7, 3.2], [6.1, 4.2]]], WHITE, 0.95),
+        gRing(5, 5.75, 1.1, WHITE, 0.95),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-info',
+    title: '问询',
+    cim: pointGraphicSymbol(
+      [gFill([circleRing(5, 5, 4.5)], rgb(0, 131, 143), WHITE, 0.7), gCircle(5, 3.2, 0.6), gFill([rect(4.35, 4.2, 5.65, 7.3)], WHITE)],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'poi-restroom',
+    title: '卫生间',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(5, 5, 4.5)], rgb(84, 110, 122), WHITE, 0.7),
+        gCircle(3.8, 3.0, 0.55), gFill([rect(3.45, 3.8, 4.15, 6.8)], WHITE),
+        gStroke([[[3.3, 7.2], [3.3, 8.1]], [[4.3, 7.2], [4.3, 8.1]]], WHITE, 0.85),
+        gCircle(6.2, 3.0, 0.55), gFill([closeRing([[6.2, 3.6], [7.15, 6.8], [5.25, 6.8]])], WHITE),
+        gStroke([[[5.9, 7.2], [5.9, 8.1]], [[6.5, 7.2], [6.5, 8.1]]], WHITE, 0.85),
+      ],
+      { size: 18 },
+    ),
+  },
+]
+
+/* —— 形状 —— */
+const shapes = [
+  { id: 'shape-heart', title: '心形', cim: pointGraphicSymbol([gFill([heartRing()], rgb(229, 57, 53))], { size: 16 }) },
+  {
+    id: 'shape-shield',
+    title: '盾牌',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[5, 0.8], [8.6, 2.2], [8.6, 5.4], [7.4, 7.8], [5, 9.4], [2.6, 7.8], [1.4, 5.4], [1.4, 2.2]])], COLOR)],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-cloud',
+    title: '云朵',
+    cim: pointGraphicSymbol(
+      [
+        gFill([circleRing(3.4, 5.6, 1.9, 22)], rgb(96, 125, 139)),
+        gFill([circleRing(5.5, 4.6, 2.4, 26)], rgb(96, 125, 139)),
+        gFill([circleRing(7.1, 5.7, 1.7, 22)], rgb(96, 125, 139)),
+        gFill([rect(2.0, 5.7, 8.0, 7.4)], rgb(96, 125, 139)),
+      ],
+      { size: 18 },
+    ),
+  },
+  {
+    id: 'shape-drop',
+    title: '水滴',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[5, 0.8], [8.2, 6.4], [1.8, 6.4]])], rgb(30, 136, 229)),
+        gFill([circleRing(5, 6.4, 3.2, 26)], rgb(30, 136, 229)),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-flame',
+    title: '火焰',
+    cim: pointGraphicSymbol(
+      [
+        gFill(
+          [
+            closeRing([
+              [5.2, 0.8], [6.4, 3.2], [8.1, 4.9], [8.4, 6.8], [7.4, 8.5], [5.2, 9.3],
+              [3.0, 8.6], [1.9, 7.1], [2.0, 5.6], [3.0, 4.2], [3.9, 3.4], [4.0, 5.0], [5.2, 4.6],
+            ]),
+          ],
+          rgb(245, 124, 0),
+        ),
+        gFill([closeRing([[5.1, 5.6], [6.0, 7.0], [5.4, 8.3], [4.4, 8.1], [3.9, 7.0], [4.4, 6.1]])], rgb(255, 202, 40)),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-bolt',
+    title: '闪电',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[5.8, 0.8], [2.3, 5.4], [4.6, 5.4], [3.7, 9.4], [7.7, 4.2], [5.4, 4.2]])], rgb(255, 179, 0))],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-moon',
+    title: '月牙',
+    cim: pointGraphicSymbol(
+      [gFill([circleRing(5, 5, 4.3, 30), circleRing(6.2, 4.1, 3.5, 28, true)], rgb(253, 216, 53))],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-sun',
+    title: '太阳',
+    cim: pointGraphicSymbol(
+      [
+        gCircle(5, 5, 2.2, rgb(255, 193, 7)),
+        gStroke(
+          Array.from({ length: 8 }, (_, i) => {
+            const a = (i * Math.PI) / 4
+            return [
+              [round(5 + 3.1 * Math.cos(a)), round(5 + 3.1 * Math.sin(a))],
+              [round(5 + 4.6 * Math.cos(a)), round(5 + 4.6 * Math.sin(a))],
+            ]
+          }),
+          rgb(255, 152, 0),
+          1.2,
+        ),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-flower',
+    title: '花朵',
+    cim: pointGraphicSymbol(
+      [
+        ...Array.from({ length: 5 }, (_, i) => {
+          const a = ((i * 72 - 90) * Math.PI) / 180
+          return gCircle(round(5 + 2.4 * Math.cos(a)), round(5 + 2.4 * Math.sin(a)), 1.8, rgb(236, 64, 122))
+        }),
+        gCircle(5, 5, 1.4, rgb(255, 202, 40)),
+      ],
+      { size: 16 },
+    ),
+  },
+  { id: 'shape-gear', title: '齿轮', cim: pointGraphicSymbol([gFill(gearRings(), rgb(96, 125, 139))], { size: 16 }) },
+  {
+    id: 'shape-flag',
+    title: '旗帜',
+    cim: pointGraphicSymbol(
+      [
+        gFill([rect(2.8, 1.0, 3.5, 9.2)], DEEP_INK),
+        gFill([closeRing([[3.5, 2.0], [7.9, 2.6], [7.2, 3.9], [7.9, 5.2], [3.5, 4.7]])], rgb(211, 47, 47)),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-bubble',
+    title: '气泡',
+    cim: pointGraphicSymbol(
+      [
+        gFill(
+          [
+            closeRing([[2.2, 1.8], [7.8, 1.8], [8.3, 2.3], [8.3, 6.3], [7.8, 6.8], [4.3, 6.8], [2.0, 9.0], [2.6, 6.8], [1.7, 6.3], [1.7, 2.3]]),
+          ],
+          COLOR,
+        ),
+        gCircle(3.6, 4.3, 0.55, WHITE),
+        gCircle(5, 4.3, 0.55, WHITE),
+        gCircle(6.4, 4.3, 0.55, WHITE),
+      ],
+      { size: 16 },
+    ),
+  },
+  {
+    id: 'shape-leaf',
+    title: '树叶',
+    cim: pointGraphicSymbol(
+      [
+        gFill(
+          [
+            closeRing([
+              [5.2, 1.1], [7.5, 2.5], [8.5, 5.0], [7.7, 7.3], [5.4, 9.0],
+              [3.2, 7.8], [1.9, 5.4], [2.4, 3.2], [3.5, 2.0],
+            ]),
+          ],
+          rgb(56, 142, 60),
+        ),
+        gStroke([[[2.9, 7.9], [7.2, 3.1]]], WHITE, 0.8),
+      ],
+      { size: 17 },
+    ),
+  },
+  {
+    id: 'shape-home',
+    title: '房屋',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[5, 1.3], [9.2, 4.9], [8.0, 4.9], [8.0, 8.8], [2.0, 8.8], [2.0, 4.9], [0.8, 4.9]])], rgb(230, 81, 0)),
+        gFill([rect(4.15, 6.0, 5.85, 8.8)], WHITE),
+      ],
+      { size: 17 },
+    ),
+  },
+  {
+    id: 'shape-crown',
+    title: '皇冠',
+    cim: pointGraphicSymbol(
+      [gFill([closeRing([[1.4, 7.7], [0.9, 3.0], [3.4, 5.0], [5, 2.1], [6.6, 5.0], [9.1, 3.0], [8.6, 7.7]])], rgb(250, 179, 0)), gFill([rect(1.4, 7.9, 8.6, 9.1)], rgb(245, 158, 11))],
+      { size: 17 },
+    ),
+  },
+]
+
+/* —— 符号对 —— */
+const symbolPairs = [
+  {
+    id: 'pair-arrows-lr',
+    title: '左右箭头',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[0.4, 5], [2.7, 3.1], [2.7, 6.9]])], COLOR),
+        gFill([rect(2.5, 4.3, 4.5, 5.7)], COLOR),
+        gFill([closeRing([[9.6, 5], [7.3, 3.1], [7.3, 6.9]])], rgb(245, 158, 11)),
+        gFill([rect(5.5, 4.3, 7.5, 5.7)], rgb(245, 158, 11)),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-arrows-ud',
+    title: '上下箭头',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[5, 0.8], [8.2, 3.6], [1.8, 3.6]])], COLOR),
+        gFill([closeRing([[5, 9.2], [8.2, 6.4], [1.8, 6.4]])], COLOR),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-inout',
+    title: '进出箭头',
+    cim: pointGraphicSymbol(
+      [
+        gFill([closeRing([[8.7, 3.2], [5.9, 1.5], [5.9, 4.9]])], COLOR),
+        gFill([rect(1.2, 2.6, 6.2, 3.8)], COLOR),
+        gFill([closeRing([[1.3, 6.8], [4.1, 5.1], [4.1, 8.5]])], rgb(245, 158, 11)),
+        gFill([rect(3.8, 6.2, 8.8, 7.4)], rgb(245, 158, 11)),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-plus-minus',
+    title: '加减号',
+    cim: pointGraphicSymbol(
+      [
+        gFill([rect(1.5, 1.8, 3.1, 8.2)], COLOR),
+        gFill([rect(0.5, 4.3, 4.1, 5.7)], COLOR),
+        gFill([rect(5.9, 4.3, 9.5, 5.7)], rgb(211, 47, 47)),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-check-cross',
+    title: '对勾叉号',
+    cim: pointGraphicSymbol(
+      [
+        gStroke([[[0.5, 4.8], [1.9, 6.2], [4.0, 3.4]]], rgb(46, 125, 50), 1.35),
+        gStroke([[[6.0, 3.4], [9.4, 6.8]], [[9.4, 3.4], [6.0, 6.8]]], rgb(211, 47, 47), 1.35),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-info-warning',
+    title: '信息警示',
+    cim: pointGraphicSymbol(
+      [
+        gCircle(2.6, 5, 2.0, rgb(2, 119, 189)),
+        gCircle(2.6, 3.9, 0.35, WHITE),
+        gFill([rect(2.3, 4.5, 2.9, 6.4)], WHITE),
+        gFill([closeRing([[7.4, 2.6], [9.6, 7.3], [5.2, 7.3]])], rgb(245, 158, 11)),
+        gFill([rect(7.1, 4.3, 7.7, 6.0)], WHITE),
+        gCircle(7.4, 6.6, 0.35, WHITE),
+      ],
+      { size: 15 },
+    ),
+  },
+  {
+    id: 'pair-dots',
+    title: '双圆点',
+    cim: pointGraphicSymbol([gCircle(2.8, 5, 1.9, COLOR), gCircle(7.2, 5, 1.9, rgb(245, 158, 11))], { size: 15 }),
+  },
+  {
+    id: 'pair-rings',
+    title: '双圆环',
+    cim: pointGraphicSymbol([gRing(2.9, 5, 1.9, COLOR, 1.1), gRing(7.1, 5, 1.9, rgb(211, 47, 47), 1.1)], { size: 15 }),
+  },
+]
+
+/* —— 动画（CIM 符号动画，浏览器不支持动画时显示首帧） —— */
+const animated = [
+  {
+    id: 'anim-spin-star',
+    title: '旋转星形',
+    cim: (() => {
+      const cim = pointGraphicSymbol([gCircle(5, 5, 4.5, rgb(245, 158, 11)), gFill([starAt(5, 5, 2.9, 1.25)], WHITE)], { size: 17 })
+      cim.symbolLayers[0].markerGraphics.push({
+        type: 'CIMMarkerGraphic',
+        geometry: {
+          rings: [circleRing(4.7, 4.7, 0.6, 12), circleRing(8.2, 5.3, 0.35, 10)],
+        },
+        symbol: { type: 'CIMPolygonSymbol', symbolLayers: [solidFill(WHITE)] },
+      })
+      cim.symbolLayers[0].animations = [{ type: 'CIMSymbolAnimationRotation', duration: 4, toRotation: 360 }]
+      return cim
+    })(),
+  },
+  {
+    id: 'anim-pulse-dot',
+    title: '脉冲圆点',
+    cim: (() => {
+      const cim = pointGraphicSymbol([gRing(5, 5, 4.1, rgb(239, 68, 68), 0.9), gCircle(5, 5, 2.4, rgb(239, 68, 68))], { size: 16 })
+      cim.symbolLayers[0].animations = [
+        { type: 'CIMSymbolAnimationSize', duration: 1.6, toSize: 20 },
+        { type: 'CIMSymbolAnimationTransparency', duration: 1.6, toTransparency: 65 },
+      ]
+      return { ...cim, symbolLayers: [{ ...cim.symbolLayers[0], animatedSymbolProperties: { ...cim.symbolLayers[0].animatedSymbolProperties, duration: 1.6 } }] }
+    })(),
+  },
+  {
+    id: 'anim-blink-flag',
+    title: '闪烁标记',
+    cim: (() => {
+      const cim = pointGraphicSymbol(
+        [gFill([teardropRing()], rgb(37, 99, 235), WHITE, 0.45), gCircle(5, 4.0, 1.35, WHITE)],
+        { size: 18, animated: true },
+      )
+      cim.symbolLayers[0].animations = [{ type: 'CIMSymbolAnimationTransparency', duration: 1.4, toTransparency: 75 }]
+      return cim
+    })(),
+  },
+]
+
 const line = [
   { id: 'line-solid', title: '实线', cim: lineSymbol({ width: 2 }) },
   { id: 'line-dash', title: '虚线', cim: lineSymbol({ width: 2, dash: [6, 4] }) },
@@ -828,7 +1769,16 @@ const GEOMETRY_DEFS = [
   {
     geometry: 'point',
     title: '点符号',
-    categories: [{ id: 'point-basic', title: '基本形状', family: '经典符号', items: basic }],
+    categories: [
+      { id: 'point-basic', title: '基本形状', family: '经典符号', items: basic },
+      { id: 'point-animated', title: '动画', family: '矢量符号', items: animated },
+      { id: 'point-arrows', title: '箭头', family: '矢量符号', items: arrows },
+      { id: 'point-pins', title: '图钉', family: '矢量符号', items: pins },
+      { id: 'point-poi', title: 'POI', family: '矢量符号', items: poi },
+      { id: 'point-poi-basic', title: 'POI 基础', family: '矢量符号', items: poiBasic },
+      { id: 'point-shapes', title: '形状', family: '矢量符号', items: shapes },
+      { id: 'point-symbol-pairs', title: '符号对', family: '矢量符号', items: symbolPairs },
+    ],
   },
   {
     geometry: 'line',

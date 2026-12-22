@@ -34,6 +34,8 @@ await build({
 let code = await readFile(outfile, 'utf8')
 code = code.replaceAll('https://static.arcgis.com/fonts', '/fonts')
 code = code.replaceAll('https://js.arcgis.com/${t}/@arcgis/core/assets', '/assets')
+// ArcGIS Maps SDK 5.x 把版本号写进了默认 assetsPath。
+code = code.replace(/https:\/\/js\.arcgis\.com\/[^"'`]*\/@arcgis\/core\/assets/g, '/assets')
 // Calcite web components (used by widgets) load icons from this base path.
 code = code.replace(/https:\/\/js\.arcgis\.com\/calcite-components\/[^"'`]+\//g, '/assets/components/')
 await writeFile(outfile, code)

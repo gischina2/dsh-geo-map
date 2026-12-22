@@ -2,7 +2,7 @@
  * 标注（Labeling）渲染：点 / 线 / 面复用同一套 LabelClass + TextSymbol 逻辑。
  *
  * 几何类型只影响标注位置语义（LabelClass.labelPlacement），不影响数据结构或
- * 符号构建方式；因此标注配置、字段/表达式、过滤器、样式与可见范围对点、线、
+ * 符号构建方式；因此标注配置、字段/表达式、过滤器与样式对点、线、
  * 面图层完全一致，无需按几何类型复制实现。
  *
  * 全部离线：依赖的 LabelClass / TextSymbol / LabelSymbol3D 均打包在本地
@@ -48,6 +48,31 @@ const LABEL_PLACEMENTS: readonly GeoLabelPlacement[] = [
   'below-center',
   'below-right',
 ]
+
+/**
+ * 3×3 锚点到 ArcGIS 5.x 合法 labelPlacement 的换算。
+ *
+ * 5.x 按几何类型限制 labelPlacement：
+ * - point / multipoint：9 个锚点（above/center/below × left/center/right）；
+ * - polyline：above-along / center-along / below-along（只取垂直方向）；
+ * - polygon / multipatch：always-horizontal。
+ *
+ * 几何类型未知（图层元数据尚未加载）时返回 undefined：LabelClass 不写
+ * labelPlacement，ArcGIS 会按几何类型取默认值且不告警，待元数据就绪后再回填。
+ */
+export function resolveLabelPlacement(
+  geometryType: string | undefined,
+  anchor: GeoLabelPlacement,
+): string | undefined {
+  if (geometryType === 'point' || geometryType === 'multipoint') return anchor
+  if (geometryType === 'polyline') {
+    if (anchor.startsWith('above-')) return 'above-along'
+    if (anchor.startsWith('below-')) return 'below-along'
+    return 'center-along'
+  }
+  if (geometryType === 'polygon' || geometryType === 'multipatch') return 'always-horizontal'
+  return undefined
+}
 
 /** 3D 场景离线可用的字体；其它字族回退内置 Arial Unicode MS，避免请求在线字体。 */
 const SCENE_OFFLINE_FONTS = new Set(['Arial Unicode MS', 'Noto Serif', 'Ubuntu Mono', 'Cabin Sketch', 'Redressed'])
@@ -215,6 +240,9 @@ export interface ApplyLabelingOptions {
   scene?: boolean
 }
 
+// 密集点图层的标注降采样不在这里做：它需要跟随视图范围动态采样，
+// 由 view.ts 持有的 densePointLabels 模块在图层加入 / 标注更新 / 视野变化时维护。
+
 /**
  * 把标注配置应用到任意支持 labelingInfo 的矢量图层（FeatureLayer /
  * GeoJSONLayer / CSVLayer）。点、线、面共用这一入口：LabelClass 的字段、
@@ -230,7 +258,9 @@ export function applyLabeling(
   if (!arcgis || !layer || !('labelingInfo' in layer)) return
   const spec = normalizeLabeling(labeling)
   const scene = options.scene === true
+  const geometryType = typeof layer.geometryType === 'string' && layer.geometryType ? layer.geometryType : undefined
   const classes: any[] = []
+  const anchors: GeoLabelPlacement[] = []
   for (const cls of spec.classes) {
     const expression = labelExpressionOf(cls)
     if (!expression) continue
@@ -238,14 +268,56 @@ export function applyLabeling(
       name: cls.name || cls.field || '标注类',
       labelExpressionInfo: { expression },
       symbol: buildLabelSymbol(arcgis, cls.style, scene),
-      labelPlacement: cls.style.placement,
       minScale: typeof cls.minScale === 'number' && cls.minScale > 0 ? cls.minScale : 0,
       maxScale: typeof cls.maxScale === 'number' && cls.maxScale > 0 ? cls.maxScale : 0,
+    }
+    // 5.x 的 labelPlacement 合法值随几何类型变化；几何未知时先不写，
+    // 由 ArcGIS 按类型取默认值（不告警），元数据就绪后再回填用户锚点。
+    const placement = resolveLabelPlacement(geometryType, cls.style.placement)
+    if (placement) properties.labelPlacement = placement
+    if (geometryType === 'polygon' || geometryType === 'multipolygon') {
+      // 面标注不做碰撞避让：否则相邻面或底图标注冲突时，部分面会漏掉标注。
+      properties.deconflictionStrategy = 'none'
     }
     const where = typeof cls.where === 'string' ? cls.where.trim() : ''
     if (where) properties.where = where
     classes.push(new arcgis.LabelClass(properties))
+    anchors.push(cls.style.placement)
   }
   layer.labelingInfo = classes
   layer.labelsVisible = Boolean(spec.enabled && classes.length > 0)
+  // 标注配置更新后以新的可见性为准，清除交互隐藏的恢复标记，
+  // 避免交互结束时把用户刚刚关闭的标注又恢复出来。
+  if ('__dshResumeLabels' in layer) layer.__dshResumeLabels = false
+
+  // 首次构建时图层通常尚未加载（geometryType 未知）。等元数据就绪后
+  // 按几何类型回填 labelPlacement；期间样式再次更新时旧回调自动失效。
+  if (!geometryType && typeof layer.when === 'function') {
+    const token = {}
+    layer.__dshLabelPlacementToken = token
+    Promise.resolve(layer.when())
+      .then(() => {
+        if (layer.destroyed || layer.__dshLabelPlacementToken !== token) return
+        const resolvedType = typeof layer.geometryType === 'string' && layer.geometryType ? layer.geometryType : undefined
+        if (!resolvedType) return
+        const current: any[] = Array.isArray(layer.labelingInfo) ? layer.labelingInfo : []
+        if (current.length === 0) return
+        let changed = false
+        const polygonType = resolvedType === 'polygon' || resolvedType === 'multipolygon'
+        const next = current.map((lc, index) => {
+          const anchor = anchors[index]
+          if (!anchor) return lc
+          const placement = resolveLabelPlacement(resolvedType, anchor)
+          const needsDeconflict = polygonType && lc.deconflictionStrategy !== 'none'
+          if ((!placement || lc.labelPlacement === placement) && !needsDeconflict) return lc
+          const clone = typeof lc.clone === 'function' ? lc.clone() : lc
+          if (placement) clone.labelPlacement = placement
+          if (polygonType) clone.deconflictionStrategy = 'none'
+          changed = true
+          return clone
+        })
+        if (changed) layer.labelingInfo = next
+      })
+      .catch(() => undefined)
+  }
 }

@@ -691,6 +691,163 @@ const manyBasemaps = Array.from({ length: 35 }, (_, index) => ({
 const capped = await post('/dsh-geo/api/config', { basemaps: manyBasemaps }).then(r => r.json())
 check(capped.config?.basemaps?.length === 30, '自定义底图超过 30 条按上限截断', capped.config?.basemaps?.length)
 
+// 13. T07 双入口一致性：对话专用工具（geo_smart_style / geo_attribute_table / geo_layers）
+check(
+  Boolean(tools.geo_smart_style && tools.geo_attribute_table && tools.geo_layers),
+  '注册 T07 对话专用工具',
+  Object.keys(tools),
+)
+const lastCommand = async () => {
+  const list = await get('/dsh-geo/api/pending?since=0&session=session-a')
+  return list.items.filter(item => item.action === 'command').pop()
+}
+
+// 13a. geo_smart_style：入队 command → 面板回执 renderer/stats
+const badClasses = JSON.parse(
+  await tools.geo_smart_style.execute({ id: 'smoke-test', field: 'name', classes: 99 }, execCtx),
+)
+check(badClasses.ok === false && badClasses.error?.code === 'INVALID_REF', 'geo_smart_style 拒绝越界 classes', badClasses.error)
+const badMethod = JSON.parse(
+  await tools.geo_smart_style.execute({ id: 'smoke-test', field: 'name', method: 'nope' }, execCtx),
+)
+check(badMethod.ok === false && badMethod.error?.code === 'INVALID_REF', 'geo_smart_style 拒绝未知 method', badMethod.error)
+const styleCall = tools.geo_smart_style
+  .execute({ id: 'smoke-test', field: 'name' }, execCtx)
+  .then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const styleCmd = await lastCommand()
+check(
+  styleCmd?.command?.kind === 'smart-style' &&
+    styleCmd.command.layerId === 'smoke-test' &&
+    styleCmd.command.field === 'name' &&
+    styleCmd.command.method === undefined,
+  'geo_smart_style 入队 smart-style command',
+  styleCmd?.command,
+)
+const styleHead = await get('/dsh-geo/api/pending/head?session=session-a')
+check(styleHead.ok && styleHead.count >= 1, 'command 项对页签 watcher 可见', styleHead)
+// 错误 seq 的回执不能唤醒本次等待。
+await post('/dsh-geo/api/command-result', { seq: styleCmd.seq + 1000, ok: true, data: { renderer: { type: 'simple' } } })
+const styleStale = await Promise.race([styleCall, new Promise(r => setTimeout(() => r('waiting'), 300))])
+check(styleStale === 'waiting', '错误 seq 的 command 回执被忽略', styleStale)
+const smartData = {
+  id: 'smoke-test',
+  field: 'name',
+  renderer: {
+    type: 'unique-value',
+    field: 'name',
+    values: [{ value: '北京', color: '#2dd4bf', label: '北京' }],
+  },
+  stats: {
+    field: 'name',
+    kind: 'categorical',
+    sampled: 3,
+    valid: 3,
+    method: 'unique-value',
+    categorical: { distinct: 3, limit: 8, top: [{ value: '北京', count: 1 }] },
+  },
+}
+await post('/dsh-geo/api/command-result', { seq: styleCmd.seq, ok: true, data: smartData })
+const styleReceipt = await styleCall
+check(
+  styleReceipt.ok === true &&
+    styleReceipt.state === 'applied' &&
+    styleReceipt.renderer?.type === 'unique-value' &&
+    styleReceipt.stats?.categorical?.distinct === 3 &&
+    styleReceipt.seq === undefined &&
+    styleReceipt.attempt === styleCmd.seq,
+  'geo_smart_style 回执包含 renderer 与 stats',
+  styleReceipt,
+)
+
+// 13b. 面板拒绝命令（字段不存在）时工具返回 failed + 错误
+const failStyleCall = tools.geo_smart_style
+  .execute({ id: 'smoke-test', field: 'nope', method: 'class-breaks', classes: 6 }, execCtx)
+  .then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const failStyleCmd = await lastCommand()
+check(
+  failStyleCmd.command?.method === 'class-breaks' && failStyleCmd.command?.classes === 6,
+  'geo_smart_style 透传 method 与 classes',
+  failStyleCmd.command,
+)
+await post('/dsh-geo/api/command-result', {
+  seq: failStyleCmd.seq,
+  ok: false,
+  error: { code: 'COMMAND_FAILED', message: '字段「nope」没有可用取值，无法生成样式' },
+})
+const failStyleReceipt = await failStyleCall
+check(
+  failStyleReceipt.ok === false &&
+    failStyleReceipt.state === 'failed' &&
+    failStyleReceipt.error?.code === 'COMMAND_FAILED',
+  'geo_smart_style 失败回执',
+  failStyleReceipt,
+)
+
+// 13c. geo_attribute_table：打开（带关键词）与关闭
+const tableCall = tools.geo_attribute_table
+  .execute({ id: 'smoke-test', keyword: '北京' }, execCtx)
+  .then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const tableCmd = await lastCommand()
+check(
+  tableCmd?.command?.kind === 'attribute-table' &&
+    tableCmd.command.layerId === 'smoke-test' &&
+    tableCmd.command.open === true &&
+    tableCmd.command.keyword === '北京',
+  'geo_attribute_table 入队 attribute-table command',
+  tableCmd?.command,
+)
+await post('/dsh-geo/api/command-result', {
+  seq: tableCmd.seq,
+  ok: true,
+  data: { id: 'smoke-test', open: true, keyword: '北京', title: '冒烟测试' },
+})
+const tableReceipt = await tableCall
+check(
+  tableReceipt.ok === true &&
+    tableReceipt.state === 'opened' &&
+    tableReceipt.keyword === '北京' &&
+    tableReceipt.title === '冒烟测试',
+  'geo_attribute_table 打开回执',
+  tableReceipt,
+)
+const closeCall = tools.geo_attribute_table
+  .execute({ id: 'smoke-test', visible: false }, execCtx)
+  .then(v => JSON.parse(v))
+await new Promise(r => setTimeout(r, 300))
+const closeCmd = await lastCommand()
+check(closeCmd?.command?.open === false && closeCmd.command?.keyword === undefined, 'geo_attribute_table 关闭命令', closeCmd?.command)
+await post('/dsh-geo/api/command-result', { seq: closeCmd.seq, ok: true, data: { id: 'smoke-test', open: false } })
+const closeReceipt = await closeCall
+check(closeReceipt.ok === true && closeReceipt.state === 'closed', 'geo_attribute_table 关闭回执', closeReceipt)
+
+// 13d. geo_layers：读取面板持久化状态（UI 端改动经 saveLayers 落盘后对对话可见）
+const t07Layer = {
+  ...descriptor,
+  title: 'UI 改名后',
+  renderer: smartData.renderer,
+  popup: { title: '详情', fields: [{ name: 'name', label: '名称' }] },
+  popupEnabled: true,
+}
+await post('/dsh-geo/api/layers', { session: 'session-a', layers: [t07Layer] })
+const listed = JSON.parse(await tools.geo_layers.execute({}, execCtx))
+check(
+  listed.ok === true &&
+    listed.layers?.length === 1 &&
+    listed.layers[0].title === 'UI 改名后' &&
+    listed.layers[0].renderer?.type === 'unique-value' &&
+    listed.layers[0].renderer?.values === 1 &&
+    listed.layers[0].popup?.title === '详情',
+  'geo_layers 读到 UI 持久化的图层状态',
+  listed.layers?.[0],
+)
+const one = JSON.parse(await tools.geo_layers.execute({ id: 'smoke-test' }, execCtx))
+check(one.ok === true && one.layer?.id === 'smoke-test' && one.layer?.renderer?.type === 'unique-value', 'geo_layers 按 id 返回完整 descriptor', one.ok)
+const missingLayer = JSON.parse(await tools.geo_layers.execute({ id: 'no-such-layer' }, execCtx))
+check(missingLayer.ok === false && missingLayer.error?.code === 'INVALID_REF', 'geo_layers 不存在图层报错', missingLayer.error)
+
 // 12. 超限请求体返回 413（修复前一律 500，前端看不出真实原因）。
 // 放在最后：9MB 请求被中断后宿主会重置该 keep-alive 连接，避免影响后续用例。
 const oversized = await post('/dsh-geo/api/layers', { layers: [], padding: 'x'.repeat(9 * 1024 * 1024) })

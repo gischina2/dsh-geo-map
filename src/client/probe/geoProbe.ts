@@ -147,6 +147,7 @@ function detectUrl(raw: string): UrlDetection | null {
     return { sourceType: 'tiles3d', confidence: 0.9, query: parsed.searchParams }
   }
   if (path.includes('/sceneserver')) return { sourceType: 'sceneserver', confidence: 0.98, query: parsed.searchParams }
+  if (path.includes('/vectortileserver')) return { sourceType: 'vectortileserver', confidence: 0.98, query: parsed.searchParams }
   if (path.includes('/mapserver')) return { sourceType: 'mapserver', confidence: 0.98, query: parsed.searchParams }
   if (path.includes('/featureserver')) return { sourceType: 'featureserver', confidence: 0.98, query: parsed.searchParams }
   if (path.includes('/imageserver')) return { sourceType: 'imageserver', confidence: 0.98, query: parsed.searchParams }
@@ -245,10 +246,18 @@ async function fetchText(url: string, timeoutMs: number): Promise<string | null>
   const arcgisText = await fetchText(jsonUrl.toString(), timeoutMs)
   if (arcgisText) {
     try {
-      const meta = JSON.parse(arcgisText) as { pixelType?: unknown; mapName?: unknown; layers?: unknown }
+      const meta = JSON.parse(arcgisText) as { pixelType?: unknown; mapName?: unknown; layers?: unknown; tiles?: unknown; tileInfo?: unknown; type?: unknown }
       if (meta && typeof meta === 'object') {
         if (typeof meta.pixelType === 'string') return { sourceType: 'imageserver', confidence: 0.9 }
         if (typeof meta.mapName === 'string') return { sourceType: 'mapserver', confidence: 0.9 }
+        // VectorTileServer 元数据：带 tiles / tileInfo，且不含栅格或地图服务特征。
+        if (
+          typeof meta.tileInfo === 'object' &&
+          meta.tileInfo !== null &&
+          (Array.isArray(meta.tiles) || meta.type === 'indexedVector' || meta.type === 'vector')
+        ) {
+          return { sourceType: 'vectortileserver', confidence: 0.85 }
+        }
         if (Array.isArray(meta.layers) && meta.layers.length > 0) {
           return { sourceType: 'featureserver', confidence: 0.8 }
         }
@@ -417,7 +426,8 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
             (urlDetected.sourceType === 'featureserver' ||
               urlDetected.sourceType === 'mapserver' ||
               urlDetected.sourceType === 'imageserver' ||
-              urlDetected.sourceType === 'sceneserver')
+              urlDetected.sourceType === 'sceneserver' ||
+              urlDetected.sourceType === 'vectortileserver')
           ) {
             const serviceName = await fetchArcgisServiceName(ref.url, input.timeoutMs ?? 15000)
             if (serviceName) resolvedName = serviceName

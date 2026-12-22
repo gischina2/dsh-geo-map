@@ -312,8 +312,26 @@ export function hasCimStyleOverrides(overrides?: GeoCimStyleOverrides | null): b
       typeof overrides.strokeWidth === 'number' ||
       typeof overrides.markerSize === 'number' ||
       typeof overrides.markerRotation === 'number' ||
-      overrides.markerPlacement,
+      overrides.markerPlacement ||
+      overrides.anchorPoint ||
+      overrides.flatColor,
   )
+}
+
+/**
+ * 3×3 锚点 → CIMVectorMarker.anchorPoint（Relative 单位）。
+ * 相对标记框中心：x 向右为正，y 向上为正（CIM 坐标系）。
+ */
+const ANCHOR_POINT: Record<string, { x: number; y: number }> = {
+  'above-left': { x: -0.5, y: 0.5 },
+  'above-center': { x: 0, y: 0.5 },
+  'above-right': { x: 0.5, y: 0.5 },
+  'center-left': { x: -0.5, y: 0 },
+  'center-center': { x: 0, y: 0 },
+  'center-right': { x: 0.5, y: 0 },
+  'below-left': { x: -0.5, y: -0.5 },
+  'below-center': { x: 0, y: -0.5 },
+  'below-right': { x: 0.5, y: -0.5 },
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -432,6 +450,18 @@ function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
     layer.color = [target[0], target[1], target[2], alpha]
   }
 
+  // 分类/分级渲染：把符号主色整体替换为类颜色，纯白/纯黑留白保持中性。
+  const flat = parseHexColor(overrides.flatColor)
+  if (flat) {
+    for (const { layer } of layers) {
+      const [r, g, b] = layer.color
+      const [, s, l] = rgbToHsl(r, g, b)
+      if (s <= 0.004 && (l <= 0.02 || l >= 0.98)) continue
+      const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
+      layer.color = [flat[0], flat[1], flat[2], alpha]
+    }
+  }
+
   const fillT = typeof overrides.fillTransparency === 'number' ? overrides.fillTransparency : undefined
   const strokeT = typeof overrides.strokeTransparency === 'number' ? overrides.strokeTransparency : undefined
   const markerT = typeof overrides.markerTransparency === 'number' ? overrides.markerTransparency : undefined
@@ -454,6 +484,14 @@ function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
   }
 
   const markers = collectVectorMarkers(cim)
+  // 点符号锚点：只作用于 CIMPointSymbol 的标记层；面填充图案的标记不使用锚点。
+  const anchor = overrides.anchorPoint ? ANCHOR_POINT[overrides.anchorPoint] : undefined
+  if (anchor && cim.type === 'CIMPointSymbol') {
+    for (const marker of markers) {
+      marker.anchorPoint = { x: anchor.x, y: anchor.y, unit: 'Points' }
+      marker.anchorPointUnits = 'Relative'
+    }
+  }
   for (const marker of markers) {
     if (typeof overrides.markerSize === 'number') {
       marker.size = clampNumber(overrides.markerSize, 1, 256)
@@ -550,17 +588,38 @@ export function loadCimSymbol(
 /**
  * Render a symbol thumbnail into an HTMLElement for the gallery grid/list.
  * Falls back to an empty span if the SDK preview is unavailable.
+ *
+ * ArcGIS 对点符号按符号自身 envelope 渲染位图（常见 21px），`maxSize` 不会把它放大，
+ * 直接显示会模糊。这里以 THUMB_SCALE 倍尺寸渲染出高分辨率位图，再由 CSS 缩到目标尺寸，
+ * 保证 Retina 下清晰；同时移除 img 的固定 width/height 属性，避免浏览器按小尺寸属性缩放。
  */
+const THUMB_SCALE = 3
+
 export async function renderSymbolThumb(
   arcgis: ArcgisModule,
   symbol: any,
   size = 28,
 ): Promise<HTMLElement | null> {
   try {
+    const hiResPt = size * THUMB_SCALE
     const el = await arcgis.symbolUtils.renderPreviewHTML(symbol, {
-      maxSize: size,
+      size: { width: hiResPt, height: hiResPt },
+      maxSize: hiResPt,
+      // 允许把符号放大到指定尺寸渲染，否则 CIM 点符号仍按自身 envelope（约 21px）出图。
+      allowScalingUp: true,
+    } as any)
+    if (!el) return null
+    // renderPreviewHTML 返回 <img width=.. height=..>；清掉属性让 CSS 控制显示尺寸，
+    // 位图保留高分辨率原始数据，缩放由浏览器高质量完成。
+    el.querySelectorAll?.('img').forEach((img: HTMLImageElement) => {
+      img.removeAttribute('width')
+      img.removeAttribute('height')
     })
-    return el ?? null
+    if (el.tagName === 'IMG') {
+      ;(el as HTMLImageElement).removeAttribute('width')
+      ;(el as HTMLImageElement).removeAttribute('height')
+    }
+    return el
   } catch {
     return null
   }

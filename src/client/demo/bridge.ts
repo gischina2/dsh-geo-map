@@ -567,6 +567,10 @@ export function createDemoBridge(): HostBridge {
     async renderStatus(_status: RenderStatusRequest) {
       return { ok: false }
     },
+    async commandResult() {
+      // 演示模式没有宿主工具下发命令，面板不会收到 command 项。
+      return { ok: false }
+    },
     async exportLayer(descriptor, format): Promise<ExportResponse> {
       if (format !== 'geojson') {
         return {

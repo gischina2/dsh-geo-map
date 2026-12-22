@@ -79,6 +79,56 @@ async function readRemoteGeoJsonCrs(
   }
 }
 
+/**
+ * 读取 3D Tiles 的 tileset.json（不带 ArcGIS REST 的 f=json 参数）。
+ * 读取失败时返回 null，由调用方按默认子类型处理。
+ */
+async function fetchTilesetJson(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = 4000,
+  extraHeaders?: Record<string, string>,
+): Promise<any | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const onAbort = () => controller.abort()
+  signal?.addEventListener('abort', onAbort)
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', ...(extraHeaders ?? {}) },
+    })
+    if (!response.ok) return null
+    return await response.json()
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/**
+ * 3D Tiles 子类型自动解析（与 ArcGIS SDK 的判定一致）：
+ * tileset 的 `3DTILES_content_gltf` 扩展声明 KHR_gaussian_splatting 时需要
+ * GaussianSplatLayer，其余综合网格数据集使用 IntegratedMesh3DTilesLayer。
+ */
+function detectTiles3DSubtype(tileset: any): 'integratedmesh' | 'gaussiansplat' {
+  if (!tileset || typeof tileset !== 'object') return 'integratedmesh'
+  const gltf = tileset.extensions?.['3DTILES_content_gltf']
+  const sets = [
+    gltf?.extensionsRequired,
+    gltf?.extensionsUsed,
+    tileset.extensionsRequired,
+    tileset.extensionsUsed,
+  ]
+  for (const list of sets) {
+    if (Array.isArray(list) && list.includes('KHR_gaussian_splatting')) return 'gaussiansplat'
+  }
+  return 'integratedmesh'
+}
+
 async function fetchArcgisJson(
   url: string,
   signal?: AbortSignal,
@@ -102,6 +152,40 @@ async function fetchArcgisJson(
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+type SceneSubtype = 'scene' | 'building' | 'pointcloud' | 'integratedmesh' | 'voxel'
+
+/**
+ * 从 SceneServer 元数据判定图层子类型。优先取 layers[0].type（服务可能挂多个
+ * 图层），再回退到服务根 type / layerType。判不出来一律按普通 SceneLayer 处理，
+ * 与改动前行为一致。
+ */
+function detectSceneSubtype(meta: any): SceneSubtype {
+  const raw = String(meta?.layers?.[0]?.type ?? meta?.type ?? meta?.layerType ?? '').toLowerCase()
+  if (/integrated.?mesh/.test(raw)) return 'integratedmesh'
+  if (/point.?cloud/.test(raw)) return 'pointcloud'
+  if (/building/.test(raw)) return 'building'
+  if (/voxel/.test(raw)) return 'voxel'
+  return 'scene'
+}
+
+/**
+ * 构造 Scene 子图层的 URL。BuildingSceneLayer 用服务根，其余指向具体 layer。
+ * URL 可能带 query（token），故用 URL 对象操作 pathname，避免把 /layerId 拼到
+ * query 后面。
+ */
+function sceneLayerUrl(serviceUrl: string, layerId: number, subtype: SceneSubtype): string {
+  const base = serviceUrl.replace(/\/+$/, '')
+  if (subtype === 'building') return base
+  try {
+    const u = new URL(base, typeof window === 'undefined' ? 'http://localhost/' : window.location.href)
+    if (/\/\d+$/.test(u.pathname)) return u.toString()
+    u.pathname = `${u.pathname.replace(/\/+$/, '')}/${layerId}`
+    return u.toString()
+  } catch {
+    return /\/\d+$/.test(base) ? base : `${base}/${layerId}`
   }
 }
 
@@ -216,15 +300,25 @@ async function inferGeoJsonFields(
 }
 
 /** Enable click popups showing all fields for vector layers. */
-function applyPopup(descriptor: GeoLayerDescriptor, layer: any, fields?: SimpleField[]): void {
+export function applyPopup(descriptor: GeoLayerDescriptor, layer: any, fields?: SimpleField[]): void {
   if (descriptor.popupEnabled === false) return
   layer.popupEnabled = true
+  const popup = descriptor.popup
+  // title：显式配置优先（允许空字符串表示无标题），否则回退图层标题。
+  const title = popup && typeof popup.title === 'string' ? popup.title : descriptor.title ?? '属性'
+  // fieldInfos：显式字段列表优先（含顺序/显示名），否则全字段 + 源 alias。
+  let fieldInfos: Array<{ fieldName: string; label: string }> | undefined
+  if (popup?.fields?.length) {
+    fieldInfos = popup.fields.map(f => ({ fieldName: f.name, label: f.label ?? f.name }))
+  } else if (fields?.length) {
+    fieldInfos = fields.map(field => ({ fieldName: field.name, label: field.alias }))
+  }
   layer.popupTemplate = {
-    title: descriptor.title ?? '属性',
+    title,
     content: [
       {
         type: 'fields',
-        ...(fields?.length ? { fieldInfos: fields.map(field => ({ fieldName: field.name, label: field.alias })) } : {}),
+        ...(fieldInfos ? { fieldInfos } : {}),
       },
     ],
   }
@@ -606,6 +700,20 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         const tileset =
           d.tiles3d?.tilesetUrl ??
           (/\.json(\?|$)/i.test(url) ? url : `${url.replace(/\/+$/, '')}/tileset.json`)
+        // 子类型：显式指定优先；否则读取 tileset.json 自动解析（IntegratedMesh / GaussianSplat）。
+        let subtype = d.tiles3d?.subtype
+        if (!subtype) {
+          const meta = await fetchTilesetJson(tileset, signal, 4000, headers)
+          subtype = detectTiles3DSubtype(meta)
+        }
+        if (subtype === 'gaussiansplat') {
+          return new arcgis.GaussianSplatLayer({
+            url: tileset,
+            title,
+            opacity: d.opacity,
+            visible: d.visible,
+          })
+        }
         return new arcgis.IntegratedMesh3DTilesLayer({
           url: tileset,
           title,
@@ -644,8 +752,39 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
         return new arcgis.ImageryLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
       }
 
-      case 'sceneserver':
-        return new arcgis.SceneLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
+      case 'vectortileserver': {
+        // GeoScene VectorTileServer 矢量切片服务：直接交给 VectorTileLayer 加载。
+        return new arcgis.VectorTileLayer({
+          url: serviceUrl,
+          title,
+          opacity: d.opacity,
+          visible: d.visible,
+        })
+      }
+
+      case 'sceneserver': {
+        // 显式 sceneSubtype 优先；否则读元数据自动解析（与 Map/ImageServer 同模式）。
+        let subtype: SceneSubtype = d.arcgis?.sceneSubtype ?? 'scene'
+        if (!d.arcgis?.sceneSubtype) {
+          const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
+          subtype = detectSceneSubtype(meta)
+        }
+        const layerId = d.arcgis?.layerId ?? 0
+        const layerUrl = sceneLayerUrl(serviceUrl, layerId, subtype)
+        const common = { url: layerUrl, title, opacity: d.opacity, visible: d.visible }
+        switch (subtype) {
+          case 'building':
+            return new arcgis.BuildingSceneLayer(common)
+          case 'pointcloud':
+            return new arcgis.PointCloudLayer(common)
+          case 'integratedmesh':
+            return new arcgis.IntegratedMeshLayer(common)
+          case 'voxel':
+            return new arcgis.VoxelLayer(common)
+          default:
+            return new arcgis.SceneLayer(common)
+        }
+      }
 
       default: {
         const never: never = d.sourceType

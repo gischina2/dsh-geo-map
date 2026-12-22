@@ -24,12 +24,18 @@ export interface ArcgisModule {
   WMSLayer: any
   WMTSLayer: any
   IntegratedMesh3DTilesLayer: any
+  GaussianSplatLayer: any
   MapImageLayer: any
   TileLayer: any
+  VectorTileLayer: any
   FeatureLayer: any
   ImageryLayer: any
   ImageryTileLayer: any
   SceneLayer: any
+  BuildingSceneLayer: any
+  PointCloudLayer: any
+  IntegratedMeshLayer: any
+  VoxelLayer: any
   Extent: any
   TileInfo: any
   ElevationLayer: any

@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs'
 import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { GeoError, GeoLayerDescriptor } from '@shared/types'
-import type { LimitConfig, RenderStatusRequest, SaveConfigRequest, SaveLayersRequest } from '@shared/protocol'
+import type { CommandResultRequest, LimitConfig, RenderStatusRequest, SaveConfigRequest, SaveLayersRequest } from '@shared/protocol'
 import { geoError, toGeoError } from '@shared/errors'
 import type { ConfigStore } from './config'
 import type { LayerStore } from './layers'
@@ -544,6 +544,18 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           return
         }
         deps.pending.setStatus(body.id, body)
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      // 命令回执：面板执行完 geo_smart_style / geo_attribute_table 下发的命令后回传结果。
+      if (pathname === '/dsh-geo/api/command-result' && req.method === 'POST') {
+        const body = await readJson<CommandResultRequest>(req, 1024 * 1024)
+        if (!Number.isFinite(body.seq) || typeof body.ok !== 'boolean') {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', '缺少 seq 或 ok') })
+          return
+        }
+        deps.pending.setCommandResult(body)
         sendJson(res, 200, { ok: true })
         return
       }
