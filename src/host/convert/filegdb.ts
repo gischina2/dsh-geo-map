@@ -5,10 +5,11 @@ import { geoError } from '@shared/errors'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import { loadGdal as loadGdalShared } from './gdal'
+
 async function loadGdal(): Promise<any> {
   try {
-    const mod = await import('gdal-async')
-    return (mod as any).default ?? mod
+    return await loadGdalShared()
   } catch (error) {
     throw geoError(
       'GDAL_UNAVAILABLE',

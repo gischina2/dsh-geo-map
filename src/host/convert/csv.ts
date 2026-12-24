@@ -104,13 +104,21 @@ export function convertCsvToGeoJson(
 
   const lower = header.map(item => item.toLowerCase())
   const findIndex = (names: string[]) => lower.findIndex(item => names.includes(item))
+  // 探测阶段保存的列名是小写（如 y），而源表头可能是 Y；优先精确匹配，再按小写匹配。
+  const indexOfField = (name: string | undefined) => {
+    if (!name) return -1
+    const direct = header.indexOf(name)
+    if (direct >= 0) return direct
+    const target = name.trim().toLowerCase()
+    return lower.findIndex(item => item === target)
+  }
 
   const wktField = options.wktField ?? header[findIndex(['wkt', 'geometry', 'geom', 'the_geom', 'shape'])]
   const longitudeIndex = options.longitudeField
-    ? header.indexOf(options.longitudeField)
+    ? indexOfField(options.longitudeField)
     : findIndex(['lon', 'lng', 'long', 'longitude', 'x'])
   const latitudeIndex = options.latitudeField
-    ? header.indexOf(options.latitudeField)
+    ? indexOfField(options.latitudeField)
     : findIndex(['lat', 'latitude', 'y'])
 
   const geometryKind = options.geometryKind ?? (wktField ? 'wkt' : 'coordinates')
@@ -125,7 +133,7 @@ export function convertCsvToGeoJson(
     let geometry: Geometry | null = null
 
     if (geometryKind === 'wkt') {
-      const wktIndex = header.indexOf(wktField!)
+      const wktIndex = indexOfField(wktField)
       const wkt = row[wktIndex]
       if (wkt) {
         try {

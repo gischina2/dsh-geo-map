@@ -13,6 +13,8 @@ import { TEMP_ROOT, ensureJobDir, newJobId, safeJoin, sanitizeFileName } from '.
 import { convertShapefileZip } from './shapefile'
 import { convertFileGdb, listFileGdbLayers } from './filegdb'
 import { convertCsvToGeoJson } from './csv'
+import { loadGdal as loadGdalShared } from './gdal'
+import { readFeatureServerAttributes } from './featureServer'
 import { openRasterJob, type RasterJobInternal } from '../tiles/geotiff-tiles'
 
 export interface PrepareDeps {
@@ -175,8 +177,7 @@ async function registerProj4(crs: string): Promise<void> {
   const epsg = crs.match(/(\d{4,6})/)?.[1]
   let gdal: any = null
   try {
-    const mod = await import('gdal-async')
-    gdal = (mod as any).default ?? mod
+    gdal = await loadGdalShared()
   } catch {
     gdal = null
   }
@@ -555,9 +556,6 @@ export async function exportDescriptor(
   }
 }
 
-/** Upper bound for rows returned to the attribute table in one response. */
-export const ATTRIBUTE_ROW_LIMIT = 5000
-
 function isVectorDescriptor(descriptor: GeoLayerDescriptor): boolean {
   return (
     descriptor.sourceType === 'geojson' ||
@@ -567,20 +565,24 @@ function isVectorDescriptor(descriptor: GeoLayerDescriptor): boolean {
   )
 }
 
-/** Read attribute columns/rows for a vector descriptor, used by the attribute table. */
+/** Read attribute columns/rows for a vector descriptor, used by the attribute table. limit 省略或非正数时返回全量。 */
 export async function readDescriptorAttributes(
   descriptor: GeoLayerDescriptor,
   deps: ExportDeps,
-  limit = ATTRIBUTE_ROW_LIMIT,
+  limit = 0,
+  keyword?: string,
 ): Promise<LayerAttributesResponse> {
   try {
+    if (descriptor.sourceType === 'featureserver') {
+      return await readFeatureServerAttributes(descriptor, limit, keyword)
+    }
     if (!isVectorDescriptor(descriptor)) {
       return {
         ok: false,
         error: geoError(
           'UNSUPPORTED_FORMAT',
           `${descriptor.sourceType} 不支持属性表`,
-          '仅支持 GeoJSON / CSV / Shapefile / FileGDB 等矢量数据',
+          '支持 GeoJSON / CSV / Shapefile / FileGDB 等本地矢量数据与在线 FeatureServer',
         ),
       }
     }
@@ -597,7 +599,10 @@ export async function readDescriptorAttributes(
       }
     }
     const total = collection.features.length
-    const maxRows = Math.max(0, Math.min(Math.floor(limit), total))
+    const maxRows =
+      typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+        ? Math.min(Math.floor(limit), total)
+        : total
     const rows = collection.features.slice(0, maxRows).map(feature => {
       const properties = (feature.properties ?? {}) as Record<string, unknown>
       const row: Record<string, unknown> = {}

@@ -1258,6 +1258,101 @@ const animated = [
   },
 ]
 
+/* ------------------------------------------------------------------ */
+/* Line symbol helpers (all authored from scratch, CIMLineSymbol)      */
+/* Note CIM layer order: index 0 draws on TOP, later indices underneath. */
+/* ------------------------------------------------------------------ */
+
+const rgbLine = (r, g, b, a = 255) => [r, g, b, a]
+const LWHITE = rgbLine(255, 255, 255)
+const LDARK = rgbLine(55, 65, 81)
+const LBLACK = rgbLine(31, 41, 55)
+const LGREY = rgbLine(120, 135, 145)
+const LRAIL = rgbLine(75, 75, 78)
+
+const strokeLayer = (width, color = COLOR, extra = {}) => ({
+  type: 'CIMSolidStroke',
+  enable: true,
+  width,
+  color,
+  capStyle: 'Round',
+  joinStyle: 'Round',
+  ...extra,
+})
+
+const dashedStroke = (width, dash, color = COLOR, extra = {}) =>
+  strokeLayer(width, color, {
+    effects: [{ type: 'CIMGeometricEffectDashes', dashTemplate: dash, lineDashEnding: 'NoConstraint' }],
+    ...extra,
+  })
+
+const offsetStroke = (width, offset, color = COLOR, dash) =>
+  strokeLayer(width, color, {
+    effects: [
+      { type: 'CIMGeometricEffectOffset', offset },
+      ...(dash ? [{ type: 'CIMGeometricEffectDashes', dashTemplate: dash, lineDashEnding: 'NoConstraint' }] : []),
+    ],
+  })
+
+const waveStroke = (width, amplitude, period, waveform = 'Sinus', color = COLOR) =>
+  strokeLayer(width, color, {
+    capStyle: 'Butt',
+    effects: [{ type: 'CIMGeometricEffectWave', amplitude, period, waveform }],
+  })
+
+/** CIMVectorMarker placed along the line at fixed spacing. */
+const lineMarker = ({ rings, paths, size = 8, placement, color = COLOR, outline }) => {
+  const layers = []
+  if (outline) layers.push(strokeLayer(outline.width ?? 1, outline.color ?? LWHITE))
+  if (rings) layers.push({ type: 'CIMSolidFill', enable: true, color })
+  const graphics = []
+  if (rings) graphics.push({ type: 'CIMMarkerGraphic', geometry: { rings }, symbol: { type: 'CIMPolygonSymbol', symbolLayers: layers } })
+  if (paths) {
+    graphics.push({
+      type: 'CIMMarkerGraphic',
+      geometry: { paths },
+      symbol: { type: 'CIMLineSymbol', symbolLayers: [strokeLayer(outline?.width ?? 1.4, outline?.color ?? color)] },
+    })
+  }
+  return {
+    type: 'CIMVectorMarker',
+    enable: true,
+    size,
+    frame: { xmin: 0, ymin: 0, xmax: 10, ymax: 10 },
+    ...(placement ? { markerPlacement: placement } : {}),
+    markerGraphics: graphics,
+  }
+}
+
+const extPlacement = (extremityPlacement) => ({
+  type: 'CIMMarkerPlacementAtExtremities',
+  extremityPlacement,
+  angleToLine: true,
+  keepUpright: false,
+})
+const alongPlacement = (step) => ({
+  type: 'CIMMarkerPlacementAlongLineSameSize',
+  angleToLine: true,
+  keepUpright: false,
+  placementTemplate: [step],
+})
+const ratioPlacement = (positions) => ({
+  type: 'CIMMarkerPlacementAtRatioPositions',
+  angleToLine: true,
+  positionArray: positions,
+})
+
+const lineCim = (symbolLayers) => ({ type: 'CIMLineSymbol', symbolLayers })
+
+// Geometry shapes in 10x10 marker frame (CIM y-up: (0,10) top-left, arrow points +x)
+const ARROW_SOLID = closeRing([[1.5, 1.5], [9, 5], [1.5, 8.5]])
+const ARROW_SLIM = closeRing([[3, 2], [9, 5], [3, 8], [3, 6.1], [0.5, 6.1], [0.5, 3.9], [3, 3.9]])
+const ARROW_HOLLOW = closeRing([[1.5, 1.5], [9, 5], [1.5, 8.5], [2.5, 5]])
+const ARROW_BLOCK = closeRing([[0.5, 3.2], [5, 3.2], [5, 1.4], [9.5, 5], [5, 8.6], [5, 6.8], [0.5, 6.8]])
+const RING_10 = closeRing(circleRing(5, 5, 4, 28).slice(0, -1))
+const DOT_10 = closeRing(circleRing(5, 5, 4.4, 28).slice(0, -1))
+const SQUARE_10 = rect(1.6, 1.6, 8.4, 8.4)
+
 const line = [
   { id: 'line-solid', title: '实线', cim: lineSymbol({ width: 2 }) },
   { id: 'line-dash', title: '虚线', cim: lineSymbol({ width: 2, dash: [6, 4] }) },
@@ -1267,6 +1362,81 @@ const line = [
   { id: 'line-dash-dense', title: '密虚线', cim: lineSymbol({ width: 2, dash: [3, 2] }) },
   { id: 'line-thin', title: '细实线', cim: lineSymbol({ width: 1 }) },
   { id: 'line-wide', title: '粗实线', cim: lineSymbol({ width: 4 }) },
+  { id: 'line-dash-wide', title: '粗虚线', cim: lineSymbol({ width: 3.5, dash: [8, 5] }) },
+  { id: 'line-double-dot', title: '双点划线', cim: lineSymbol({ width: 1.8, dash: [9, 3, 1, 3, 1, 3] }) },
+  { id: 'line-long-dash-dot', title: '长点划线', cim: lineSymbol({ width: 1.8, dash: [14, 4, 2, 4] }) },
+  { id: 'line-short-dash', title: '短虚线', cim: lineSymbol({ width: 2, dash: [4, 3] }) },
+]
+
+/* Arrows — modeled after MapViewer's vector Arrows gallery (arrows of varying head, shaft, dash & density). */
+const lineArrows = [
+  { id: 'la-end', title: '末端箭头', cim: lineCim([strokeLayer(1.6), lineMarker({ rings: [ARROW_SOLID], size: 9, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-start', title: '起点箭头', cim: lineCim([strokeLayer(1.6), lineMarker({ rings: [ARROW_SOLID], size: 9, placement: extPlacement('JustBegin') })]) },
+  { id: 'la-both', title: '双向箭头', cim: lineCim([strokeLayer(1.6), lineMarker({ rings: [ARROW_SOLID], size: 9, placement: extPlacement('Both') })]) },
+  { id: 'la-thin-end', title: '细线箭头', cim: lineCim([strokeLayer(1), lineMarker({ rings: [ARROW_SOLID], size: 7, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-thick-end', title: '粗线箭头', cim: lineCim([strokeLayer(3), lineMarker({ rings: [ARROW_SOLID], size: 12, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-block', title: '宽体箭头', cim: lineCim([strokeLayer(2), lineMarker({ rings: [ARROW_BLOCK], size: 12, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-hollow', title: '空心箭头', cim: lineCim([strokeLayer(1.6), lineMarker({ rings: [ARROW_HOLLOW], size: 11, placement: extPlacement('JustEnd'), color: LWHITE, outline: { width: 1.2, color: COLOR } })]) },
+  { id: 'la-chevron', title: '燕尾箭头', cim: lineCim([strokeLayer(1.5), lineMarker({ paths: [[[1.5, 8.5], [8, 5], [1.5, 1.5]]], size: 11, placement: extPlacement('JustEnd'), outline: { width: 1.5, color: COLOR } })]) },
+  { id: 'la-dashed-end', title: '虚线箭头', cim: lineCim([dashedStroke(1.6, [7, 4]), lineMarker({ rings: [ARROW_SOLID], size: 9, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-dotted-end', title: '点线箭头', cim: lineCim([dashedStroke(2.2, [0.4, 4], COLOR, { capStyle: 'Round' }), lineMarker({ rings: [ARROW_SOLID], size: 8, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-dash-both', title: '虚线双箭头', cim: lineCim([dashedStroke(1.5, [8, 4]), lineMarker({ rings: [ARROW_SOLID], size: 8, placement: extPlacement('Both') })]) },
+  { id: 'la-flow', title: '流线箭头', cim: lineCim([strokeLayer(1.2), lineMarker({ rings: [ARROW_SOLID], size: 6.5, placement: alongPlacement(15) })]) },
+  { id: 'la-flow-dense', title: '密集箭头', cim: lineCim([strokeLayer(1), lineMarker({ rings: [ARROW_SOLID], size: 5.5, placement: alongPlacement(10) })]) },
+  { id: 'la-chevron-flow', title: '折线流向', cim: lineCim([strokeLayer(1.2), lineMarker({ paths: [[[2.5, 8.5], [7.5, 5], [2.5, 1.5]]], size: 7, placement: alongPlacement(13), outline: { width: 1.4, color: COLOR } })]) },
+  { id: 'la-mid-arrow', title: '中部箭头', cim: lineCim([strokeLayer(1.8), lineMarker({ rings: [ARROW_SOLID], size: 10, placement: ratioPlacement([0.5]) })]) },
+  { id: 'la-double-mid', title: '双中箭头', cim: lineCim([strokeLayer(1.6), lineMarker({ rings: [ARROW_SOLID], size: 8, placement: ratioPlacement([0.33, 0.67]) })]) },
+  { id: 'la-end-dot', title: '圆点端线', cim: lineCim([strokeLayer(1.8), lineMarker({ rings: [DOT_10], size: 7, placement: extPlacement('JustEnd') })]) },
+  { id: 'la-two-dots', title: '双圆点端线', cim: lineCim([strokeLayer(1.8), lineMarker({ rings: [DOT_10], size: 7, placement: extPlacement('Both') })]) },
+]
+
+/* Dashed line — modeled after MapViewer's Dashed line set (dash ratios, round/square caps, waves, sawtooth). */
+const lineDashed = [
+  { id: 'ld-fine-dash', title: '细虚线', cim: lineCim([dashedStroke(1, [5, 4])]) },
+  { id: 'ld-short-dash', title: '短节虚线', cim: lineCim([dashedStroke(2, [4, 4])]) },
+  { id: 'ld-long-dash', title: '长节虚线', cim: lineCim([dashedStroke(2, [16, 6])]) },
+  { id: 'ld-wide-gap', title: '疏间隔虚线', cim: lineCim([dashedStroke(1.8, [7, 11])]) },
+  { id: 'ld-heavy-dash', title: '粗虚线', cim: lineCim([dashedStroke(4, [10, 6])]) },
+  { id: 'ld-square-dot', title: '方点线', cim: lineCim([dashedStroke(2.6, [2, 4], COLOR, { capStyle: 'Butt' })]) },
+  { id: 'ld-round-bead', title: '圆珠线', cim: lineCim([dashedStroke(3, [0.2, 6.5], COLOR, { capStyle: 'Round' })]) },
+  { id: 'ld-fine-bead', title: '细圆珠线', cim: lineCim([dashedStroke(2.2, [0.2, 4.5], COLOR, { capStyle: 'Round' })]) },
+  { id: 'ld-dash-two-dot', title: '双点虚线', cim: lineCim([dashedStroke(1.8, [8, 3, 1, 3, 1, 3])]) },
+  { id: 'ld-dot-dash', title: '点重线', cim: lineCim([dashedStroke(1.6, [1, 3, 8, 3])]) },
+  { id: 'ld-long-chain', title: '长链点线', cim: lineCim([dashedStroke(1.5, [14, 4, 1.5, 4])]) },
+  { id: 'ld-paired-dash', title: '成对虚线', cim: lineCim([dashedStroke(1.8, [4, 3, 4, 8])]) },
+  { id: 'ld-triple-bead', title: '三点一线', cim: lineCim([dashedStroke(1.8, [8, 4, 1.2, 3, 1.2, 3, 1.2, 4])]) },
+  { id: 'ld-sinus', title: '波浪线', cim: lineCim([waveStroke(1.6, 1.8, 15)]) },
+  { id: 'ld-sinus-dense', title: '密波浪线', cim: lineCim([waveStroke(1.4, 1.4, 10)]) },
+  { id: 'ld-square-wave', title: '方波线', cim: lineCim([waveStroke(1.5, 1.8, 13, 'Square')]) },
+  { id: 'ld-triangle-wave', title: '锯齿线', cim: lineCim([waveStroke(1.5, 2, 11, 'Triangle')]) },
+  { id: 'ld-rail-ticks', title: '刻度线', cim: lineCim([strokeLayer(1.2), lineMarker({ paths: [[[5, 1], [5, 9]]], size: 6, placement: alongPlacement(9), outline: { width: 1.1, color: COLOR } })]) },
+  { id: 'ld-accent-dash', title: '双色虚线', cim: lineCim([dashedStroke(1.8, [6, 6], rgbLine(234, 88, 12)), dashedStroke(1.8, [6, 6], COLOR, { offsetAlongLine: 6 })]) },
+]
+
+/* Transportation — modeled after MapViewer's Transportation set (cased roads, double lines, railways, metro & station lines). */
+const lineTransportation = [
+  { id: 'lt-cased-white', title: '白芯道路', cim: lineCim([strokeLayer(3, LWHITE), strokeLayer(5.2, LDARK)]) },
+  { id: 'lt-highway', title: '高速公路', cim: lineCim([strokeLayer(3.2, rgbLine(255, 204, 60)), strokeLayer(5.6, rgbLine(80, 60, 20))]) },
+  { id: 'lt-orange-road', title: '橙色干道', cim: lineCim([strokeLayer(3, rgbLine(255, 145, 0)), strokeLayer(5, rgbLine(140, 70, 20))]) },
+  { id: 'lt-blue-road', title: '蓝色线路', cim: lineCim([strokeLayer(3.2, rgbLine(30, 136, 229)), strokeLayer(5, LWHITE)]) },
+  { id: 'lt-red-road', title: '红色干线', cim: lineCim([strokeLayer(3.5, rgbLine(211, 47, 47)), strokeLayer(5.2, LWHITE)]) },
+  { id: 'lt-black-road', title: '黑色粗线', cim: lineCim([strokeLayer(4.5, LBLACK)]) },
+  { id: 'lt-grey-road', title: '灰色粗线', cim: lineCim([strokeLayer(4, LGREY)]) },
+  { id: 'lt-double-teal', title: '双实线', cim: lineCim([offsetStroke(1.5, 2.6), offsetStroke(1.5, -2.6)]) },
+  { id: 'lt-double-black', title: '黑色双线', cim: lineCim([offsetStroke(1.6, 2.6, LBLACK), offsetStroke(1.6, -2.6, LBLACK)]) },
+  { id: 'lt-double-grey', title: '灰色双线', cim: lineCim([offsetStroke(1.5, 2.8, LGREY), offsetStroke(1.5, -2.8, LGREY)]) },
+  { id: 'lt-triple-rail', title: '三线铁路', cim: lineCim([strokeLayer(1.1, LRAIL), offsetStroke(1.4, 3, LBLACK), offsetStroke(1.4, -3, LBLACK)]) },
+  { id: 'lt-railway', title: '轨枕铁路', cim: lineCim([dashedStroke(5.2, [1.2, 5.5], LWHITE, { capStyle: 'Butt' }), strokeLayer(4.2, LRAIL, { capStyle: 'Butt' })]) },
+  { id: 'lt-tunnel', title: '双线隧道', cim: lineCim([offsetStroke(1.4, 2.8, LDARK, [6, 4]), offsetStroke(1.4, -2.8, LDARK, [6, 4])]) },
+  { id: 'lt-bridge', title: '桥梁', cim: lineCim([strokeLayer(2, LBLACK), offsetStroke(1.8, 3, LBLACK), offsetStroke(1.8, -3, LBLACK)]) },
+  { id: 'lt-metro-purple', title: '紫色地铁', cim: lineCim([strokeLayer(3.6, rgbLine(142, 36, 170))]) },
+  { id: 'lt-metro-cyan', title: '青色地铁', cim: lineCim([strokeLayer(3.6, rgbLine(0, 150, 160))]) },
+  { id: 'lt-metro-red', title: '红色地铁', cim: lineCim([strokeLayer(3.6, rgbLine(220, 50, 60))]) },
+  { id: 'lt-metro-dash', title: '虚线轨交', cim: lineCim([dashedStroke(3.2, [10, 5], rgbLine(0, 150, 160))]) },
+  { id: 'lt-sq-station', title: '方站公交线', cim: lineCim([lineMarker({ rings: [SQUARE_10], size: 7.5, placement: alongPlacement(17), color: COLOR, outline: { width: 0.9, color: LWHITE } }), strokeLayer(2, LGREY)]) },
+  { id: 'lt-ring-station', title: '环站地铁线', cim: lineCim([lineMarker({ rings: [RING_10], size: 8.5, placement: alongPlacement(17), color: LWHITE, outline: { width: 1.3, color: COLOR } }), strokeLayer(2.2, COLOR)]) },
+  { id: 'lt-red-terminus', title: '圆终点线', cim: lineCim([strokeLayer(2.2, rgbLine(210, 60, 60)), lineMarker({ rings: [DOT_10], size: 8, placement: extPlacement('JustEnd'), color: rgbLine(210, 60, 60) })]) },
+  { id: 'lt-air-route', title: '航空虚线', cim: lineCim([dashedStroke(1.8, [9, 5], rgbLine(25, 118, 210)), lineMarker({ rings: [ARROW_SOLID], size: 8, placement: extPlacement('JustEnd'), color: rgbLine(25, 118, 210) })]) },
 ]
 
 const hatch = [
@@ -1783,7 +1953,12 @@ const GEOMETRY_DEFS = [
   {
     geometry: 'line',
     title: '线符号',
-    categories: [{ id: 'line-basic', title: '基本线型', family: '经典符号', items: line }],
+    categories: [
+      { id: 'line-basic', title: '基本线型', family: '经典符号', items: line },
+      { id: 'line-arrows', title: 'Arrows', family: '矢量符号', items: lineArrows },
+      { id: 'line-dashed', title: 'Dashed line', family: '矢量符号', items: lineDashed },
+      { id: 'line-transportation', title: 'Transportation', family: '矢量符号', items: lineTransportation },
+    ],
   },
   {
     geometry: 'polygon',

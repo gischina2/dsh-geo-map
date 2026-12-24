@@ -123,6 +123,10 @@ export function AttributeTable(props: AttributeTableProps) {
   const [fieldsOpen, setFieldsOpen] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
   const [dockHeight, setDockHeight] = useState<number | null>(null)
+  const isRemoteService = descriptor.sourceType === 'featureserver'
+  const [remoteKeyword, setRemoteKeyword] = useState(() => (initialKeyword ?? '').trim())
+  const loadedLayerRef = useRef<string | null>(null)
+  const hasDataRef = useRef(false)
   const fieldsRef = useRef<HTMLDivElement | null>(null)
   const dockRef = useRef<HTMLDivElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -143,41 +147,58 @@ export function AttributeTable(props: AttributeTableProps) {
     selectionChangeRef.current?.([...selected])
   }, [selected])
 
+  // 在线 FeatureServer：关键字变化后防抖走服务端查询，返回匹配的全部记录。
+  useEffect(() => {
+    if (!isRemoteService) return
+    const timer = setTimeout(() => setRemoteKeyword(query.trim()), 350)
+    return () => clearTimeout(timer)
+  }, [isRemoteService, query])
+
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
+    const firstLoad = loadedLayerRef.current !== descriptor.id || !hasDataRef.current
+    if (firstLoad) setLoading(true)
     setError(null)
     setSelected(new Set())
     setAnchor(null)
     bridge
-      .attributes(descriptor, 5000)
+      .attributes(descriptor, undefined, isRemoteService ? remoteKeyword : undefined)
       .then(response => {
         if (cancelled) return
         if (!response.ok) {
-          setData(null)
+          if (firstLoad) {
+            hasDataRef.current = false
+            setData(null)
+          }
           setError(response.error?.hint ? `${response.error.message}（${response.error.hint}）` : response.error?.message ?? '读取属性失败')
         } else {
+          loadedLayerRef.current = descriptor.id
+          hasDataRef.current = true
           setData(response)
         }
       })
       .catch(err => {
         if (cancelled) return
-        setData(null)
+        if (firstLoad) {
+          hasDataRef.current = false
+          setData(null)
+        }
         setError(err instanceof Error ? err.message : '读取属性失败')
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!cancelled && firstLoad) setLoading(false)
       })
     return () => {
       cancelled = true
     }
-    // 仅图层 id 变化或手动刷新时重新读取；样式/透明度等描述符更新不重复请求。
+    // 仅图层 id、关键字（服务端模式）或手动刷新时重新读取；样式/透明度等描述符更新不重复请求。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridge, descriptor.id, reloadToken])
+  }, [bridge, descriptor.id, reloadToken, isRemoteService, remoteKeyword])
 
   // 切换图层（或对话入口更换关键词）时重置视图状态
   useEffect(() => {
     setQuery(initialKeyword ?? '')
+    setRemoteKeyword((initialKeyword ?? '').trim())
     setSort(null)
     setHiddenColumns(new Set())
     setFieldsOpen(false)
@@ -233,7 +254,7 @@ export function AttributeTable(props: AttributeTableProps) {
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
     const indexed = rows.map((row, index) => ({ row, index }))
-    if (!needle) return indexed
+    if (isRemoteService || !needle) return indexed
     return indexed.filter(({ row }) =>
       columns.some(column => {
         const value = row[column]
@@ -425,9 +446,9 @@ export function AttributeTable(props: AttributeTableProps) {
             <input
               type="search"
               value={query}
-              placeholder="搜索属性..."
+              placeholder={isRemoteService ? '搜索属性（在线查询）...' : '搜索属性...'}
               aria-label="搜索属性"
-              disabled={loading || Boolean(error)}
+              disabled={Boolean(error) || (loading && !data)}
               onChange={event => setQuery(event.target.value)}
             />
             {query ? (
@@ -528,6 +549,7 @@ export function AttributeTable(props: AttributeTableProps) {
 
       <div className="dsh-geo-attr-foot">
         <span>{total} 个要素</span>
+        {isRemoteService && loading ? <span>查询中…</span> : null}
         {filtered.length !== total ? <span>已显示 {filtered.length} 个</span> : null}
         <span>已选 {selected.size} 个</span>
         {data?.truncated ? <span className="dsh-geo-attr-trunc">仅加载前 {rows.length} 条</span> : null}

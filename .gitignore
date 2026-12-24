@@ -12,3 +12,5 @@ coverage/
 *.log
 .DS_Store
 .dsh-geo/
+test/.cache/
+test/.qa-artifacts/

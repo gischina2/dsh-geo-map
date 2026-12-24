@@ -86,7 +86,7 @@ async function readRemoteGeoJsonCrs(
 async function fetchTilesetJson(
   url: string,
   signal?: AbortSignal,
-  timeoutMs = 4000,
+  timeoutMs = 10000,
   extraHeaders?: Record<string, string>,
 ): Promise<any | null> {
   const controller = new AbortController()
@@ -106,6 +106,15 @@ async function fetchTilesetJson(
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/** GeoScene Online 门户服务默认关闭服务目录，REST 请求必须显式带 `f=json`。 */
+function isGeoSceneOnline(url: string): boolean {
+  try {
+    return /(^|\.)geosceneonline\.cn$/i.test(new URL(url, 'http://localhost/').hostname)
+  } catch {
+    return false
   }
 }
 
@@ -132,7 +141,7 @@ function detectTiles3DSubtype(tileset: any): 'integratedmesh' | 'gaussiansplat' 
 async function fetchArcgisJson(
   url: string,
   signal?: AbortSignal,
-  timeoutMs = 4000,
+  timeoutMs = 10000,
   extraHeaders?: Record<string, string>,
 ): Promise<any | null> {
   const controller = new AbortController()
@@ -163,7 +172,8 @@ type SceneSubtype = 'scene' | 'building' | 'pointcloud' | 'integratedmesh' | 'vo
  * 与改动前行为一致。
  */
 function detectSceneSubtype(meta: any): SceneSubtype {
-  const raw = String(meta?.layers?.[0]?.type ?? meta?.type ?? meta?.layerType ?? '').toLowerCase()
+  const layer = Array.isArray(meta?.layers) ? meta.layers[0] : undefined
+  const raw = String(layer?.type ?? layer?.layerType ?? meta?.type ?? meta?.layerType ?? '').toLowerCase()
   if (/integrated.?mesh/.test(raw)) return 'integratedmesh'
   if (/point.?cloud/.test(raw)) return 'pointcloud'
   if (/building/.test(raw)) return 'building'
@@ -172,19 +182,30 @@ function detectSceneSubtype(meta: any): SceneSubtype {
 }
 
 /**
- * 构造 Scene 子图层的 URL。BuildingSceneLayer 用服务根，其余指向具体 layer。
- * URL 可能带 query（token），故用 URL 对象操作 pathname，避免把 /layerId 拼到
- * query 后面。
+ * 构造 Scene 子图层的 URL。BuildingSceneLayer 用服务根，其余优先采用元数据
+ * layers[].href（I3S 1.x 服务为 ./layers/0）；无 href 时回退旧版 /layerId。
+ * URL 可能带 query（token），故用 URL 对象操作 pathname，避免把路径拼到 query 后面。
  */
-function sceneLayerUrl(serviceUrl: string, layerId: number, subtype: SceneSubtype): string {
+function sceneLayerUrl(serviceUrl: string, layerId: number, subtype: SceneSubtype, meta?: any): string {
   const base = serviceUrl.replace(/\/+$/, '')
   if (subtype === 'building') return base
+  const href = Array.isArray(meta?.layers)
+    ? (meta.layers.find((item: any) => Number(item?.id) === layerId) ?? meta.layers[0])?.href
+    : undefined
   try {
-    const u = new URL(base, typeof window === 'undefined' ? 'http://localhost/' : window.location.href)
-    if (/\/\d+$/.test(u.pathname)) return u.toString()
-    u.pathname = `${u.pathname.replace(/\/+$/, '')}/${layerId}`
-    return u.toString()
+    const baseUrl = new URL(base, typeof window === 'undefined' ? 'http://localhost/' : window.location.href)
+    if (/\/layers\/\d+$/.test(baseUrl.pathname)) return baseUrl.toString()
+    const query = baseUrl.search
+    if (typeof href === 'string' && href.trim()) {
+      const resolved = new URL(href.trim(), `${baseUrl.origin}${baseUrl.pathname.replace(/\/+$/, '')}/`)
+      resolved.search = query
+      return resolved.toString()
+    }
+    if (/\/\d+$/.test(baseUrl.pathname)) return baseUrl.toString()
+    baseUrl.pathname = `${baseUrl.pathname.replace(/\/+$/, '')}/${layerId}`
+    return baseUrl.toString()
   } catch {
+    if (typeof href === 'string' && href.trim()) return href.trim()
     return /\/\d+$/.test(base) ? base : `${base}/${layerId}`
   }
 }
@@ -466,7 +487,9 @@ async function buildVector(
         }
       })
       .catch(() => undefined)
-    await applyRenderer(arcgis, layer, descriptor.renderer, assetsBase)
+    // 服务型 FeatureLayer 自带原始 renderer（分类/分级/CIM 符号），
+    // 未指定自定义样式时保留服务配色，不覆盖为内置默认青绿色。
+    if (descriptor.renderer) await applyRenderer(arcgis, layer, descriptor.renderer, assetsBase)
     applyLabeling(arcgis, layer, descriptor.labeling, { scene })
     return layer
   }
@@ -697,42 +720,66 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
       }
 
       case 'tiles3d': {
-        const tileset =
+        let tileset =
           d.tiles3d?.tilesetUrl ??
           (/\.json(\?|$)/i.test(url) ? url : `${url.replace(/\/+$/, '')}/tileset.json`)
-        // 子类型：显式指定优先；否则读取 tileset.json 自动解析（IntegratedMesh / GaussianSplat）。
-        let subtype = d.tiles3d?.subtype
-        if (!subtype) {
-          const meta = await fetchTilesetJson(tileset, signal, 4000, headers)
-          subtype = detectTiles3DSubtype(meta)
+        // 部分 ArcGIS/GeoScene 服务器（如 GeoScene Online 的 3DTilesServer）关闭了服务目录，
+        // tileset.json 与瓦片内容都必须带 `f=json` 才返回数据（否则 403 Services Directory disabled）。
+        // SDK 的 3D Tiles 图层会移除 URL 上的查询参数，因此改用 customParameters 注入。
+        let meta: any = null
+        let needsFJson = false
+        if (isGeoSceneOnline(tileset)) {
+          const altMeta = await fetchTilesetJson(appendQuery(tileset, { f: 'json' }), signal, 10000, headers)
+          if (altMeta && typeof altMeta === 'object') {
+            meta = altMeta
+            needsFJson = true
+          }
         }
+        if (!meta) {
+          meta = await fetchTilesetJson(tileset, signal, 10000, headers)
+          if (!meta) {
+            const altMeta = await fetchTilesetJson(appendQuery(tileset, { f: 'json' }), signal, 10000, headers)
+            if (altMeta && typeof altMeta === 'object') {
+              meta = altMeta
+              needsFJson = true
+            }
+          }
+        }
+        const customParameters = needsFJson ? { f: 'json' } : undefined
+        // 子类型：显式指定优先；否则按 tileset 扩展自动解析（IntegratedMesh / GaussianSplat）。
+        const subtype = d.tiles3d?.subtype ?? detectTiles3DSubtype(meta)
         if (subtype === 'gaussiansplat') {
+          // GaussianSplatLayer.opacity 是只读属性，传入会在 Accessor 中抛错，这里不传。
           return new arcgis.GaussianSplatLayer({
             url: tileset,
             title,
-            opacity: d.opacity,
             visible: d.visible,
+            ...(customParameters ? { customParameters } : {}),
           })
         }
         return new arcgis.IntegratedMesh3DTilesLayer({
           url: tileset,
           title,
           visible: d.visible,
+          ...(customParameters ? { customParameters } : {}),
         })
       }
 
       case 'mapserver': {
-        const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
+        const meta = await fetchArcgisJson(serviceUrl, signal, 10000, headers)
         if (meta?.singleFusedMapCache === true && !d.arcgis?.sublayers?.length) {
           assertWebMercatorTileInfo(meta, title ?? '缓存 MapServer')
           return new arcgis.TileLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
         }
+        // 未显式选择子图层时不要传 sublayers: undefined：ArcGIS 4.x 会把它当成
+        // 空集合，export 请求变成 layers=show:-1，导致整个动态 MapServer 空白。
+        const sublayers = d.arcgis?.sublayers?.map(id => ({ id }))
         return new arcgis.MapImageLayer({
           url: serviceUrl,
           title,
           opacity: d.opacity,
           visible: d.visible,
-          sublayers: d.arcgis?.sublayers?.map(id => ({ id })),
+          ...(sublayers?.length ? { sublayers } : {}),
         })
       }
 
@@ -744,7 +791,7 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
       }
 
       case 'imageserver': {
-        const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
+        const meta = await fetchArcgisJson(serviceUrl, signal, 10000, headers)
         if (meta?.singleFusedMapCache === true) {
           assertWebMercatorTileInfo(meta, title ?? '缓存 ImageServer')
           return new arcgis.ImageryTileLayer({ url: serviceUrl, title, opacity: d.opacity, visible: d.visible })
@@ -764,13 +811,10 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
 
       case 'sceneserver': {
         // 显式 sceneSubtype 优先；否则读元数据自动解析（与 Map/ImageServer 同模式）。
-        let subtype: SceneSubtype = d.arcgis?.sceneSubtype ?? 'scene'
-        if (!d.arcgis?.sceneSubtype) {
-          const meta = await fetchArcgisJson(serviceUrl, signal, 4000, headers)
-          subtype = detectSceneSubtype(meta)
-        }
+        const meta = d.arcgis?.sceneSubtype ? undefined : await fetchArcgisJson(serviceUrl, signal, 10000, headers)
+        const subtype: SceneSubtype = d.arcgis?.sceneSubtype ?? detectSceneSubtype(meta)
         const layerId = d.arcgis?.layerId ?? 0
-        const layerUrl = sceneLayerUrl(serviceUrl, layerId, subtype)
+        const layerUrl = sceneLayerUrl(serviceUrl, layerId, subtype, meta)
         const common = { url: layerUrl, title, opacity: d.opacity, visible: d.visible }
         switch (subtype) {
           case 'building':

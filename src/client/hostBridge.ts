@@ -34,7 +34,7 @@ export interface HostBridge {
   commandResult(result: CommandResultRequest): Promise<{ ok: boolean }>
   exportLayer(descriptor: GeoLayerDescriptor, format: 'geojson' | 'shapefile'): Promise<ExportResponse>
   /** Read vector attributes (columns + rows) for the attribute table. */
-  attributes(descriptor: GeoLayerDescriptor, limit?: number): Promise<LayerAttributesResponse>
+  attributes(descriptor: GeoLayerDescriptor, limit?: number, keyword?: string): Promise<LayerAttributesResponse>
   /** Persisted layer list per session, so the map survives refresh / restart. */
   getLayers(sessionId?: string): Promise<LayersResponse>
   saveLayers(layers: GeoLayerDescriptor[], sessionId?: string): Promise<LayersResponse>
@@ -108,10 +108,14 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
       request<{ ok: boolean }>(`${root}/command-result`, { method: 'POST', body: JSON.stringify(result) }),
     exportLayer: (descriptor, format) =>
       request<ExportResponse>(`${root}/export`, { method: 'POST', body: JSON.stringify({ descriptor, format }) }),
-    attributes: (descriptor, limit) =>
+    attributes: (descriptor, limit, keyword) =>
       request<LayerAttributesResponse>(`${root}/attributes`, {
         method: 'POST',
-        body: JSON.stringify({ descriptor, ...(limit ? { limit } : {}) }),
+        body: JSON.stringify({
+          descriptor,
+          ...(limit ? { limit } : {}),
+          ...(keyword ? { keyword } : {}),
+        }),
       }),
     getLayers: session =>
       request<LayersResponse>(`${root}/layers${session ? `?session=${encodeURIComponent(session)}` : ''}`),

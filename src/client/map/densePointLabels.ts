@@ -225,19 +225,23 @@ export function createDensePointLabels(options: DensePointLabelOptions): DensePo
     if (entries.has(layer)) return
     if (!layer.geometryType) {
       // URL 图层（GeoJSON / FeatureLayer / CSV）创建时几何类型尚未确定，等元数据就绪再判断。
-      if (typeof layer.when === 'function' && !layer.__dshDensePending) {
+      // 瓦片/影像等非矢量图层没有 geometryType：等过一次后标记 checked，避免 when() 已就绪时无限重入。
+      if (typeof layer.when === 'function' && !layer.__dshDensePending && !layer.__dshDenseChecked) {
         try {
           layer.__dshDensePending = true
           Promise.resolve(layer.when())
             .then(() => {
               layer.__dshDensePending = false
+              layer.__dshDenseChecked = true
               if (!destroyed && !entries.has(layer)) register(layer)
             })
             .catch(() => {
               layer.__dshDensePending = false
+              layer.__dshDenseChecked = true
             })
         } catch {
           layer.__dshDensePending = false
+          layer.__dshDenseChecked = true
         }
       }
       return

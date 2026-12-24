@@ -313,6 +313,138 @@ async function readLocalFile(ref: GeoRef): Promise<LocalFile | null> {
   return null
 }
 
+
+/** 演示模式下直接在浏览器中查询在线 FeatureServer（`application/x-www-form-urlencoded` 为 CORS 简单请求）。默认全量加载。 */
+async function demoFeatureServerAttributes(
+  descriptor: GeoLayerDescriptor,
+  limit?: number,
+  keyword?: string,
+): Promise<LayerAttributesResponse> {
+  if (descriptor.ref.kind !== 'url') {
+    return { ok: false, error: geoError('INVALID_REF', 'FeatureServer 属性查询需要 url 地址') }
+  }
+  const layerUrl = new URL(descriptor.ref.url)
+  for (const [key, value] of Object.entries(descriptor.arcgis?.query ?? {})) {
+    layerUrl.searchParams.set(key, String(value))
+  }
+  if (descriptor.arcgis?.token) layerUrl.searchParams.set('token', descriptor.arcgis.token)
+  layerUrl.pathname = layerUrl.pathname.replace(/\/+$/, '')
+  if (!/\/\d+$/.test(layerUrl.pathname)) {
+    layerUrl.pathname = `${layerUrl.pathname}/${descriptor.arcgis?.layerId ?? 0}`
+  }
+
+  const postQuery = async (params: Record<string, string>): Promise<any> => {
+    const url = new URL(layerUrl.toString())
+    url.pathname = `${url.pathname}/query`
+    const body = new URLSearchParams()
+    for (const [k, v] of url.searchParams.entries()) {
+      if (k !== 'f' && !(k in params)) body.append(k, v)
+    }
+    for (const [k, v] of Object.entries(params)) body.set(k, v)
+    body.set('f', 'json')
+    url.search = '?f=json'
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(25000),
+    })
+    const json = await res.json().catch(() => null)
+    if (!res.ok || json?.error) {
+      throw new Error(json?.error?.message || `FeatureServer 查询失败（HTTP ${res.status}）`)
+    }
+    return json
+  }
+
+  const metaUrl = new URL(layerUrl.toString())
+  metaUrl.searchParams.set('f', 'json')
+  const meta = await fetch(metaUrl, { signal: AbortSignal.timeout(25000) }).then(r => r.json())
+  if (meta?.error) return { ok: false, error: geoError('NETWORK_ERROR', `读取图层信息失败：${meta.error.message}`) }
+
+  const fields: Array<{ name: string; type?: string }> = Array.isArray(meta?.fields) ? meta.fields : []
+  const attrFields = fields.filter(f => f?.name && f.type !== 'esriFieldTypeBlob' && f.type !== 'esriFieldTypeGeometry')
+  let columns = attrFields.map(f => f.name)
+  const stringColumns = attrFields.filter(f => f.type === 'esriFieldTypeString').map(f => f.name)
+  const maxRecordCount = Math.max(1, Math.floor(Number(meta?.maxRecordCount) > 0 ? Number(meta.maxRecordCount) : 2000))
+
+  const baseWhere =
+    typeof descriptor.arcgis?.query?.where === 'string' && descriptor.arcgis.query.where.trim()
+      ? descriptor.arcgis.query.where.trim()
+      : '1=1'
+  const trimmed = (keyword ?? '').trim().slice(0, 200)
+  let where = baseWhere
+  if (trimmed && stringColumns.length > 0) {
+    const kw = trimmed.replace(/'/g, "''")
+    const clause = stringColumns
+      .map(c => `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(c) ? c : `"${c.replace(/"/g, '""')}"`} LIKE '%${kw}%'`)
+      .join(' OR ')
+    where = `(${baseWhere}) AND (${clause})`
+  }
+
+  const countJson = await postQuery({ where, returnCountOnly: 'true' })
+  const total = Number(countJson.count) || 0
+  const explicitLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0
+  const maxRows = explicitLimit > 0 ? Math.min(explicitLimit, total) : total
+
+  const fetchRange = async (offset: number, count: number): Promise<{ features: any[]; done: boolean }> => {
+    const pageSize = Math.max(1, count)
+    const page = await postQuery({
+      where,
+      outFields: '*',
+      returnGeometry: 'false',
+      resultOffset: String(offset),
+      resultRecordCount: String(pageSize),
+    })
+    const features: any[] = Array.isArray(page.features) ? page.features : []
+    return { features, done: features.length < pageSize && page.exceededTransferLimit !== true }
+  }
+
+  // 先拉首页确定服务端实际单页步长，再并发拉剩余页（保持页序）。
+  const allFeatures: any[] = []
+  if (maxRows > 0) {
+    const first = await fetchRange(0, Math.min(maxRecordCount, maxRows))
+    allFeatures.push(...first.features)
+    const stride = first.features.length
+    if (!first.done && stride > 0 && stride < maxRows) {
+      const totalPages = Math.ceil((maxRows - stride) / stride)
+      const CONCURRENCY = 4
+      let stopPaging = false
+      for (let start = 0; start < totalPages && !stopPaging; start += CONCURRENCY) {
+        const end = Math.min(totalPages, start + CONCURRENCY)
+        const pages = await Promise.all(
+          Array.from({ length: end - start }, (_, i) => {
+            const offset = stride + (start + i) * stride
+            return fetchRange(offset, Math.min(stride, maxRows - offset))
+          }),
+        )
+        for (const result of pages) {
+          allFeatures.push(...result.features)
+          if (result.features.length === 0 || result.done) stopPaging = true
+        }
+      }
+    }
+  }
+
+  if (columns.length === 0) {
+    const seen = new Set<string>()
+    for (const f of allFeatures) {
+      for (const key of Object.keys(f?.attributes ?? {})) {
+        if (!seen.has(key)) {
+          seen.add(key)
+          columns.push(key)
+        }
+      }
+    }
+  }
+  const rows: Array<Record<string, unknown>> = allFeatures.map(f => {
+    const attrs = f?.attributes ?? {}
+    const row: Record<string, unknown> = {}
+    for (const col of columns) row[col] = attrs[col] ?? null
+    return row
+  })
+  return { ok: true, columns, rows, total, truncated: rows.length < total }
+}
+
 // ---------------------------------------------------------------------------
 // Demo bridge
 // ---------------------------------------------------------------------------
@@ -601,8 +733,11 @@ export function createDemoBridge(): HostBridge {
         bbox: computeBbox(parsed.features ?? []),
       }
     },
-    async attributes(descriptor, limit): Promise<LayerAttributesResponse> {
+    async attributes(descriptor, limit, keyword): Promise<LayerAttributesResponse> {
       try {
+        if (descriptor.sourceType === 'featureserver') {
+          return await demoFeatureServerAttributes(descriptor, limit, keyword)
+        }
         const prepared = await prepareDescriptor(descriptor)
         if (!prepared.ok || !prepared.descriptor) {
           return { ok: false, error: prepared.error ?? geoError('CONVERT_FAILED', '预处理失败') }

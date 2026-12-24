@@ -314,7 +314,8 @@ export function hasCimStyleOverrides(overrides?: GeoCimStyleOverrides | null): b
       typeof overrides.markerRotation === 'number' ||
       overrides.markerPlacement ||
       overrides.anchorPoint ||
-      overrides.flatColor,
+      overrides.flatColor ||
+      typeof overrides.alphaScale === 'number',
   )
 }
 
@@ -476,6 +477,17 @@ function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
     }
   }
 
+  // 整体不透明度倍率（GeoRendererSpec.opacity）：在 cimColors 各透明度覆盖之后对最终 alpha 相乘，
+  // 不改 RGB、不覆盖 cimColors 里保存的透明度参数，恢复 1 时自动还原原有 cimColors 透明度。
+  if (typeof overrides.alphaScale === 'number') {
+    const scale = clampNumber(overrides.alphaScale, 0, 1)
+    for (const { layer } of layers) {
+      const rgba = layer.color
+      const baseAlpha = typeof rgba[3] === 'number' ? rgba[3] : 255
+      layer.color = [rgba[0], rgba[1], rgba[2], Math.round(clampNumber(baseAlpha * scale, 0, 255))]
+    }
+  }
+
   if (typeof overrides.strokeWidth === 'number') {
     const width = clampNumber(overrides.strokeWidth, 0.1, 20)
     for (const { layer, kind } of layers) {
@@ -587,13 +599,28 @@ export function loadCimSymbol(
 
 /**
  * Render a symbol thumbnail into an HTMLElement for the gallery grid/list.
- * Falls back to an empty span if the SDK preview is unavailable.
+ * Falls back to null if the SDK preview is unavailable.
  *
- * ArcGIS 对点符号按符号自身 envelope 渲染位图（常见 21px），`maxSize` 不会把它放大，
- * 直接显示会模糊。这里以 THUMB_SCALE 倍尺寸渲染出高分辨率位图，再由 CSS 缩到目标尺寸，
- * 保证 Retina 下清晰；同时移除 img 的固定 width/height 属性，避免浏览器按小尺寸属性缩放。
+ * 注意 ArcGIS renderPreviewHTML 的坑：对 CIM 符号传入大尺寸正方形 size（或 maxSize /
+ * allowScalingUp）会按画布尺寸放大线宽与 envelope，dashTemplate 随线宽成比例放大后
+ * 虚线会被拉成一团实心圆/粗块（甚至空白裁切），点/面符号也会变成局部放大图。
+ * 因此：
+ * - 线符号使用「宽扁」预览框（默认 36pt×12pt，约 48×16px 位图），让虚线按原始笔划宽度横向铺开，
+ *   位图宽度接近显示宽度，CSS 无需大幅压缩，线宽与虚线间隔保持清晰可辨；
+ * - 点 / 面符号不传 size 参数，按符号自然预览尺寸出图，交给 CSS 原尺寸显示，避免放大模糊。
  */
-const THUMB_SCALE = 3
+const THUMB_LINE_WIDTH_PT = 48
+const THUMB_LINE_HEIGHT_PT = 18
+
+function isLineSymbolForThumb(symbol: any): boolean {
+  if (!symbol) return false
+  if (symbol.type === 'simple-line') return true
+  if (symbol.type === 'cim') {
+    const cimType = symbol.data?.symbol?.type ?? symbol.data?.type
+    return cimType === 'CIMLineSymbol'
+  }
+  return false
+}
 
 export async function renderSymbolThumb(
   arcgis: ArcgisModule,
@@ -601,16 +628,16 @@ export async function renderSymbolThumb(
   size = 28,
 ): Promise<HTMLElement | null> {
   try {
-    const hiResPt = size * THUMB_SCALE
-    const el = await arcgis.symbolUtils.renderPreviewHTML(symbol, {
-      size: { width: hiResPt, height: hiResPt },
-      maxSize: hiResPt,
-      // 允许把符号放大到指定尺寸渲染，否则 CIM 点符号仍按自身 envelope（约 21px）出图。
-      allowScalingUp: true,
-    } as any)
+    const lineLike = isLineSymbolForThumb(symbol)
+    const options = lineLike
+      ? { size: { width: THUMB_LINE_WIDTH_PT, height: THUMB_LINE_HEIGHT_PT } }
+      : undefined
+    const el =
+      options === undefined
+        ? await arcgis.symbolUtils.renderPreviewHTML(symbol)
+        : await arcgis.symbolUtils.renderPreviewHTML(symbol, options as any)
     if (!el) return null
-    // renderPreviewHTML 返回 <img width=.. height=..>；清掉属性让 CSS 控制显示尺寸，
-    // 位图保留高分辨率原始数据，缩放由浏览器高质量完成。
+    // renderPreviewHTML 返回 <img width=.. height=..>；清掉属性让 CSS 控制显示尺寸。
     el.querySelectorAll?.('img').forEach((img: HTMLImageElement) => {
       img.removeAttribute('width')
       img.removeAttribute('height')

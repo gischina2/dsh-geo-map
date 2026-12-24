@@ -42,7 +42,40 @@ function extOf(name: string): string {
 
 function baseName(refPath: string): string {
   const clean = refPath.split('?')[0]?.split('#')[0] ?? refPath
-  return clean.split(/[\\/]/).pop() ?? clean
+  const raw = clean.split(/[\\/]/).pop() ?? clean
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+/**
+ * 服务根地址的显示名：取服务类型段前一个路径段（.../Hosted/某服务/FeatureServer → 某服务），
+ * 中文服务名在 URL 中会被百分号编码，这里解码后返回；无法判断时返回 undefined。
+ */
+function serviceNameFromUrl(raw: string): string | undefined {
+  try {
+    const parsed = new URL(raw, typeof window === 'undefined' ? 'http://localhost/' : window.location.href)
+    const segments = parsed.pathname
+      .split('/')
+      .filter(Boolean)
+      .map(segment => {
+        try {
+          return decodeURIComponent(segment)
+        } catch {
+          return segment
+        }
+      })
+    const idx = segments.findIndex(segment =>
+      /^(featureserver|mapserver|imageserver|sceneserver|vectortileserver|wmsserver|wmts|3dtiles(server)?)$/i.test(segment),
+    )
+    if (idx > 0) return segments[idx - 1]
+    if (idx === 0) return undefined
+    return segments[segments.length - 1]
+  } catch {
+    return undefined
+  }
 }
 
 function decodeText(bytes: Uint8Array): string {
@@ -143,6 +176,27 @@ function detectUrl(raw: string): UrlDetection | null {
   const full = `${path}?${parsed.searchParams.toString()}`.toLowerCase()
   const service = (parsed.searchParams.get('SERVICE') ?? parsed.searchParams.get('service') ?? '').toLowerCase()
 
+  // OGC 优先：`/MapServer/WMSServer` 同时含 `/mapserver`，先按 SERVICE 参数与 WMS/WMTS 端点判断，
+  // 否则 WMS 会被误判为 ArcGIS MapServer。
+  if (
+    service === 'wms' ||
+    path.endsWith('/wms') ||
+    path.endsWith('/wmsserver') ||
+    path.includes('/wms?') ||
+    path.includes('/wmsserver?')
+  ) {
+    return { sourceType: 'wms', confidence: 0.95, query: parsed.searchParams }
+  }
+  if (
+    service === 'wmts' ||
+    path.endsWith('/wmts') ||
+    path.includes('/wmts?') ||
+    path.endsWith('/wmtsserver') ||
+    path.endsWith('/wmtscapabilities.xml') ||
+    parsed.searchParams.has('TILEMATRIXSET')
+  ) {
+    return { sourceType: 'wmts', confidence: 0.95, query: parsed.searchParams }
+  }
   if (path.endsWith('tileset.json') || full.includes('3dtiles') || full.includes('3d-tiles') || full.includes('tileset.json')) {
     return { sourceType: 'tiles3d', confidence: 0.9, query: parsed.searchParams }
   }
@@ -151,13 +205,6 @@ function detectUrl(raw: string): UrlDetection | null {
   if (path.includes('/mapserver')) return { sourceType: 'mapserver', confidence: 0.98, query: parsed.searchParams }
   if (path.includes('/featureserver')) return { sourceType: 'featureserver', confidence: 0.98, query: parsed.searchParams }
   if (path.includes('/imageserver')) return { sourceType: 'imageserver', confidence: 0.98, query: parsed.searchParams }
-
-  if (service === 'wms' || path.endsWith('/wms') || path.includes('/wms?')) {
-    return { sourceType: 'wms', confidence: 0.95, query: parsed.searchParams }
-  }
-  if (service === 'wmts' || path.endsWith('/wmts') || path.includes('/wmts?') || parsed.searchParams.has('TILEMATRIXSET')) {
-    return { sourceType: 'wmts', confidence: 0.95, query: parsed.searchParams }
-  }
 
   const template = `${parsed.pathname}${parsed.search}`.toLowerCase()
   if (/\{(z|x|y|level|col|row|tilematrix|tilerow|tilecol)\}/i.test(template)) {
@@ -291,6 +338,46 @@ async function fetchArcgisServiceName(raw: string, timeoutMs: number): Promise<s
   }
 }
 
+interface ArcgisFeatureSubLayer {
+  id: number
+  name: string
+  geometryType?: string
+}
+
+/** 读取 FeatureServer 根元数据，列出全部子图层（保留 URL 中的 token 等 query）。 */
+async function fetchArcgisFeatureLayers(
+  raw: string,
+  timeoutMs: number,
+): Promise<{ serviceName?: string; layers: ArcgisFeatureSubLayer[] } | null> {
+  try {
+    const metaUrl = new URL(raw, typeof window === 'undefined' ? 'http://localhost/' : window.location.href)
+    metaUrl.searchParams.set('f', 'json')
+    const text = await fetchText(metaUrl.toString(), timeoutMs)
+    if (!text) return null
+    const meta = JSON.parse(text) as { name?: unknown; serviceName?: unknown; layers?: unknown }
+    const layers = Array.isArray(meta.layers)
+      ? meta.layers
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map(item => ({
+            id: Number(item.id),
+            name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : `Layer ${String(item.id)}`,
+            geometryType: typeof item.geometryType === 'string' ? item.geometryType : undefined,
+          }))
+          .filter(item => Number.isInteger(item.id) && item.id >= 0)
+      : []
+    if (layers.length === 0) return null
+    const serviceName =
+      typeof meta.name === 'string' && meta.name.trim()
+        ? meta.name.trim()
+        : typeof meta.serviceName === 'string' && meta.serviceName.trim()
+          ? meta.serviceName.trim()
+          : undefined
+    return { serviceName, layers }
+  } catch {
+    return null
+  }
+}
+
 function buildDescriptor(
   input: GeoProbeInput,
   sourceType: SourceType,
@@ -367,10 +454,13 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
 
     const ref = input.ref
     const refName = 'name' in ref ? ref.name : undefined
+    const baseNameOrService =
+      ref.kind === 'url' || ref.kind === 'hostAsset' ? serviceNameFromUrl(ref.url) ?? baseName(ref.url) : baseName(ref.kind === 'workspacePath' ? ref.path : ref.kind === 'attachment' ? ref.attachmentId : 'data')
     const name =
       input.fileName ??
       refName ??
-      (ref.kind === 'url' || ref.kind === 'hostAsset' ? baseName(ref.url) : ref.kind === 'workspacePath' ? baseName(ref.path) : ref.kind === 'attachment' ? ref.attachmentId : 'data')
+      baseNameOrService ??
+      'data'
 
     let detected: { sourceType: SourceType; csv?: CsvOptions; zipEntries?: string[]; warning?: string } | null = null
 
@@ -421,10 +511,17 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
 
         if (urlDetected) {
           let resolvedName = name
+          let featureLayers: ArcgisFeatureSubLayer[] | undefined
+          if (urlDetected.sourceType === 'featureserver' && input.fetchUrl) {
+            const info = await fetchArcgisFeatureLayers(ref.url, input.timeoutMs ?? 15000)
+            if (info) {
+              featureLayers = info.layers
+              if (info.serviceName) resolvedName = info.serviceName
+            }
+          }
           if (
             input.fetchUrl &&
-            (urlDetected.sourceType === 'featureserver' ||
-              urlDetected.sourceType === 'mapserver' ||
+            (urlDetected.sourceType === 'mapserver' ||
               urlDetected.sourceType === 'imageserver' ||
               urlDetected.sourceType === 'sceneserver' ||
               urlDetected.sourceType === 'vectortileserver')
@@ -438,17 +535,26 @@ export async function geoProbe(input: GeoProbeInput): Promise<GeoProbeResult> {
             tileScheme: urlDetected.tileScheme,
             warning: urlDetected.warning,
           })
+          const multiFeatureLayers =
+            Boolean(featureLayers && featureLayers.length > 1 && descriptor.arcgis?.layerId === undefined)
+          if (multiFeatureLayers) {
+            // 保存 id ↔ name 映射，供用户多选后按 layerId 生成独立 descriptor。
+            descriptor.metadata = { ...(descriptor.metadata ?? {}), arcgisLayers: featureLayers }
+          }
           if (urlDetected.warning) warnings.push(urlDetected.warning)
           const isLayerService = urlDetected.sourceType === 'wms' || urlDetected.sourceType === 'wmts'
+          const options: GeoProbeResult['options'] =
+            isLayerService && (urlDetected.layers?.length ?? 0) > 1
+              ? { kind: urlDetected.sourceType as 'wms' | 'wmts', layers: urlDetected.layers! }
+              : multiFeatureLayers
+                ? { kind: 'featureserver', layers: featureLayers!.map(layer => layer.name) }
+                : undefined
           return {
             ok: true,
             sourceType: urlDetected.sourceType,
             confidence: urlDetected.confidence,
             descriptor,
-            options:
-              isLayerService && (urlDetected.layers?.length ?? 0) > 1
-                ? { kind: urlDetected.sourceType as 'wms' | 'wmts', layers: urlDetected.layers! }
-                : undefined,
+            options,
             details: { fileName: name, url: ref.url },
             warnings,
           }

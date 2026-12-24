@@ -3,13 +3,13 @@ import path from 'node:path'
 import { zipSync } from 'fflate'
 import type { Feature, FeatureCollection } from 'geojson'
 import { geoError } from '@shared/errors'
+import { loadGdal as loadGdalShared } from './gdal'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 async function loadGdal(): Promise<any> {
   try {
-    const mod = await import('gdal-async')
-    return (mod as any).default ?? mod
+    return await loadGdalShared()
   } catch (error) {
     throw geoError(
       'GDAL_UNAVAILABLE',

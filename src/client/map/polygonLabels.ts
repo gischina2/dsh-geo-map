@@ -551,19 +551,23 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
     if (!layer.geometryType) {
       // URL 图层（GeoJSON / FeatureLayer）创建时几何类型尚未确定；等元数据
       // 就绪后再判断，否则伴随层永远注册不上，大面标注就会缺失。
-      if (typeof layer.when === 'function' && !layer.__dshOverlayPending) {
+      // 瓦片/影像等非矢量图层没有 geometryType：等过一次后标记 checked，避免 when() 已就绪时无限重入。
+      if (typeof layer.when === 'function' && !layer.__dshOverlayPending && !layer.__dshOverlayChecked) {
         try {
           layer.__dshOverlayPending = true
           Promise.resolve(layer.when())
             .then(() => {
               layer.__dshOverlayPending = false
+              layer.__dshOverlayChecked = true
               if (!destroyed && !entries.has(layer)) register(layer)
             })
             .catch(() => {
               layer.__dshOverlayPending = false
+              layer.__dshOverlayChecked = true
             })
         } catch {
           layer.__dshOverlayPending = false
+          layer.__dshOverlayChecked = true
         }
       }
       return

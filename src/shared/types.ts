@@ -163,6 +163,8 @@ export interface GeoCimStyleOverrides {
   anchorPoint?: GeoLabelPlacement
   /** 分类/分级渲染按类颜色统一着色（保留中性留白，仅由渲染器内部传入）。 */
   flatColor?: string
+  /** 整体不透明度倍率 0-1：与各颜色层最终 alpha 相乘（不改 RGB），仅由渲染器按 GeoRendererSpec.opacity 内部传入。 */
+  alphaScale?: number
 }
 
 /** @deprecated 旧名称，保留兼容；等价于 GeoCimStyleOverrides。 */
@@ -237,12 +239,16 @@ export interface GeoLabelingSpec {
 export type GeoSymbolSpec = {
   /** 点符号形状（旧版内置形状，向后兼容） */
   marker?: 'circle' | 'square' | 'triangle' | 'diamond' | 'cross'
-  /** 线符号样式（旧版内置线型，向后兼容） */
-  line?: 'solid' | 'dash' | 'dot' | 'dash-dot'
+  /** 线符号样式（旧版内置线型 + 扩展线型，均为 ArcGIS SimpleLineSymbolStyle 合法值） */
+  line?: 'solid' | 'dash' | 'dot' | 'dash-dot' | 'long-dash' | 'long-dash-dot' | 'short-dash' | 'short-dot'
   /** 面符号填充图案（旧版内置图案，向后兼容） */
   fill?: 'solid' | 'diagonal' | 'cross' | 'horizontal'
   /** 点符号大小（px） */
   size?: number
+  /** 点/面符号轮廓颜色（智能制图点面模板使用） */
+  outlineColor?: string
+  /** 点/面符号轮廓宽度（px） */
+  outlineWidth?: number
   /** 线符号宽度（px） */
   width?: number
   /** 自建 CIM 符号引用；存在时优先于上面的内置形状。 */
@@ -268,16 +274,22 @@ export type GeoRendererSpec =
       symbol?: GeoSymbolSpec
       /** 统一颜色：存在时所有分类改用此颜色，关闭后恢复各类 color。 */
       unifiedColor?: string
+      /** 不透明度 0..1（省略时按 1 处理）。 */
+      opacity?: number
     }
   | {
       type: 'class-breaks'
       field: string
       colors?: string[]
-      classBreakInfos?: Array<{ min: number; max: number; color: string; label?: string }>
+      /** width 可选：指定该级线宽（px），用于线大小分级（MapViewer 大小模板）。 */
+      /** size 可选：指定该级点符号大小（px），用于点大小分级。 */
+      classBreakInfos?: Array<{ min: number; max: number; color: string; label?: string; width?: number; size?: number }>
       /** 分级共用的基础符号（形状/大小等）；各级颜色仍由 color 决定。 */
       symbol?: GeoSymbolSpec
       /** 统一颜色：存在时所有分级改用此颜色，关闭后恢复各级 color。 */
       unifiedColor?: string
+      /** 不透明度 0..1（省略时按 1 处理）。 */
+      opacity?: number
     }
   | {
       type: 'heatmap'
@@ -400,6 +412,6 @@ export interface GeoProbeResult {
   details?: GeoProbeDetails
   warnings: string[]
   /** Multi-layer services: candidate layers the user can pick from. */
-  options?: { kind: 'wms' | 'wmts'; layers: string[] }
+  options?: { kind: 'wms' | 'wmts' | 'featureserver'; layers: string[] }
   error?: GeoError
 }
