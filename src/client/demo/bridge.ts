@@ -6,11 +6,10 @@
  *     `attachment` ref (`attachmentId: "demo:<uuid>"`);
  *   - `prepare` converts Shapefile (shpjs), CSV (lon/lat or WKT, any encoding),
  *     non-WGS84 GeoJSON (proj4) and GeoTIFF (geotiff.js) locally;
+ *   - FileGDB uploads are converted to GeoJSON by the Vite dev server GDAL endpoint
+ *     (`/__dsh-gdb/*`); converted results are cached per ref + layerName;
  *   - GeoTIFF tiles / elevation come from the in-memory `demoRaster` registry.
- *
- * FileGDB still needs GDAL and is reported with an explicit message.
  */
-import shp from 'shpjs'
 import proj4 from 'proj4'
 import type { Feature, FeatureCollection } from 'geojson'
 import type {
@@ -29,8 +28,9 @@ import type {
   UploadResponse,
   WorkspaceListingResponse,
 } from '@shared/protocol'
-import type { BBox, CsvOptions, GeoLayerDescriptor, GeoRef } from '@shared/types'
+import type { BBox, CsvOptions, GeoError, GeoErrorCode, GeoLayerDescriptor, GeoRef } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
+import { parseShapefileZipFeatures } from '@shared/shapefileZip'
 import type { HostBridge } from '../hostBridge'
 import { convertCsvToGeoJson } from '../../host/convert/csv'
 import { decodeDemoGeoTiff } from './geotiff'
@@ -189,9 +189,9 @@ function computeBbox(features: Feature[]): BBox | undefined {
 }
 
 async function parseShapefile(bytes: Uint8Array): Promise<FeatureCollection> {
-  let parsed: unknown
+  let collection: FeatureCollection
   try {
-    parsed = await (shp as unknown as (input: ArrayBuffer) => Promise<unknown>)(toArrayBuffer(bytes))
+    collection = await parseShapefileZipFeatures(bytes, MAX_FEATURES)
   } catch (error) {
     throw geoError(
       'CONVERT_FAILED',
@@ -199,12 +199,10 @@ async function parseShapefile(bytes: Uint8Array): Promise<FeatureCollection> {
       '请确认 zip 内包含同名 .shp / .shx / .dbf（建议带 .prj），且未被加密',
     )
   }
-  const collections = (Array.isArray(parsed) ? parsed : [parsed]) as FeatureCollection[]
-  const features = collections.flatMap(collection => (collection?.features ?? []) as Feature[]).slice(0, MAX_FEATURES)
-  if (features.length === 0) {
+  if (collection.features.length === 0) {
     throw geoError('CONVERT_FAILED', 'Shapefile 没有要素', '请检查 zip 内是否包含有效的 .shp 与 .dbf')
   }
-  return { type: 'FeatureCollection', features }
+  return collection
 }
 
 function columnsAndRowsFromFeatures(features: Array<{ properties?: Record<string, unknown> | null }>): LayerAttributesResponse {
@@ -446,6 +444,165 @@ async function demoFeatureServerAttributes(
 }
 
 // ---------------------------------------------------------------------------
+// FileGDB dev-server conversion API (/__dsh-gdb/*)
+// ---------------------------------------------------------------------------
+
+const GDB_NO_SERVICE_MESSAGE = '当前页面无 FileGDB 转换服务（需在 Vite 开发服务器中运行），或改用 GeoJSON/Shapefile'
+const GDB_NO_SERVICE_HINT = '请通过 npm run dev（Vite 开发服务器）访问演示页；纯静态构建不包含本地 GDAL 转换接口'
+const GDB_DEMO_CACHE_LIMIT = 32
+
+const GEO_ERROR_CODES: ReadonlySet<string> = new Set([
+  'UNSUPPORTED_FORMAT', 'INVALID_REF', 'INVALID_GEOJSON', 'INVALID_CSV', 'MISSING_CRS',
+  'CONVERT_FAILED', 'CONVERT_TIMEOUT', 'GDAL_UNAVAILABLE', 'TILE_FAILED', 'NETWORK_ERROR',
+  'CORS_ERROR', 'AUTH_REQUIRED', 'OFFLINE_ASSET_MISSING', 'WEBGL_UNAVAILABLE',
+  'HOST_UNAVAILABLE', 'CONFIG_INVALID', 'LIMIT_EXCEEDED', 'CANCELLED', 'COMMAND_FAILED',
+])
+
+interface GdbApiFailure {
+  ok: false
+  status: number
+  gdbCode?: string
+  error: GeoError
+}
+
+function demoRefKey(ref: GeoRef): string {
+  if (ref.kind === 'attachment') return `attachment:${ref.attachmentId}`
+  if (ref.kind === 'dataUri') return `dataUri:${ref.dataUri}`
+  if (ref.kind === 'url' || ref.kind === 'hostAsset') return `${ref.kind}:${ref.url}`
+  if (ref.kind === 'workspacePath') return `workspace:${ref.path}`
+  return JSON.stringify(ref)
+}
+
+function toGeoErrorCode(raw: unknown): GeoErrorCode {
+  return typeof raw === 'string' && GEO_ERROR_CODES.has(raw) ? (raw as GeoErrorCode) : 'CONVERT_FAILED'
+}
+
+async function parseGdbApiResponse(response: Response): Promise<{ ok: true; json: any } | GdbApiFailure> {
+  const text = await response.text().catch(() => '')
+  let json: any = null
+  try {
+    json = JSON.parse(text)
+  } catch {
+    json = null
+  }
+  if (!json || typeof json !== 'object') {
+    return {
+      ok: false,
+      status: response.status,
+      error: geoError('HOST_UNAVAILABLE', GDB_NO_SERVICE_MESSAGE, GDB_NO_SERVICE_HINT),
+    }
+  }
+  return { ok: true, json }
+}
+
+function gdbHttpFailure(response: Response, json: any, fallbackMessage: string): GdbApiFailure {
+  const errObj = json?.error
+  const rawCode = typeof errObj?.code === 'string' ? errObj.code : undefined
+  const message =
+    typeof errObj?.message === 'string' && errObj.message
+      ? errObj.message
+      : typeof errObj === 'string' && errObj
+        ? errObj
+        : `${fallbackMessage}（HTTP ${response.status}）`
+  const hint = typeof errObj?.hint === 'string' && errObj.hint ? errObj.hint : undefined
+  return {
+    ok: false,
+    status: response.status,
+    ...(rawCode ? { gdbCode: rawCode } : {}),
+    error: geoError(toGeoErrorCode(rawCode), message, hint),
+  }
+}
+
+function gdbFetchFailure(error: unknown, action: string): GdbApiFailure {
+  const timedOut = error instanceof Error && error.name === 'TimeoutError'
+  const detail = error instanceof Error ? error.message : String(error)
+  return {
+    ok: false,
+    status: 0,
+    error: timedOut
+      ? geoError('CONVERT_TIMEOUT', `FileGDB ${action}超时`, '文件过大或图层要素过多，可稍后重试或精简图层')
+      : geoError('NETWORK_ERROR', `FileGDB 转换服务连接失败（${action}）：${detail}`, GDB_NO_SERVICE_HINT),
+  }
+}
+
+async function requestGdbLayers(
+  bytes: Uint8Array,
+  fileName: string,
+): Promise<{
+  ok: true
+  token: string
+  layers: string[]
+  layerDetails?: Array<{ name: string; featureCount: number }>
+} | GdbApiFailure> {
+  let response: Response
+  try {
+    response = await fetch(`/__dsh-gdb/layers?name=${encodeURIComponent(fileName || 'data.gdb.zip')}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: toArrayBuffer(bytes),
+      signal: AbortSignal.timeout(120000),
+    })
+  } catch (error) {
+    return gdbFetchFailure(error, '读取图层')
+  }
+  const parsed = await parseGdbApiResponse(response)
+  if (!parsed.ok) return parsed
+  if (!response.ok || parsed.json.ok !== true) {
+    return gdbHttpFailure(response, parsed.json, '读取 FileGDB 图层失败')
+  }
+  if (typeof parsed.json.token !== 'string' || !Array.isArray(parsed.json.layers)) {
+    return {
+      ok: false,
+      status: response.status,
+      error: geoError('CONVERT_FAILED', 'FileGDB 图层接口响应格式异常'),
+    }
+  }
+  const layerDetails = Array.isArray(parsed.json.layerDetails)
+    ? (parsed.json.layerDetails as Array<{ name?: unknown; featureCount?: unknown }>)
+        .filter(item => item && typeof item.name === 'string')
+        .map(item => ({ name: String(item.name), featureCount: Number(item.featureCount ?? -1) }))
+    : undefined
+  return {
+    ok: true,
+    token: parsed.json.token,
+    layers: parsed.json.layers.map(String),
+    ...(layerDetails && layerDetails.length > 0 ? { layerDetails } : {}),
+  }
+}
+
+async function requestGdbConvert(
+  token: string,
+  layerName: string | undefined,
+  maxFeatures: number,
+): Promise<{ ok: true; collection: FeatureCollection } | GdbApiFailure> {
+  let response: Response
+  try {
+    response = await fetch('/__dsh-gdb/convert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, ...(layerName ? { layerName } : {}), maxFeatures }),
+      signal: AbortSignal.timeout(120000),
+    })
+  } catch (error) {
+    return gdbFetchFailure(error, '转换图层')
+  }
+  const parsed = await parseGdbApiResponse(response)
+  if (!parsed.ok) return parsed
+  if (!response.ok || parsed.json.ok !== true) {
+    return gdbHttpFailure(response, parsed.json, '转换 FileGDB 图层失败')
+  }
+  const collection = parsed.json.collection as FeatureCollection | undefined
+  if (!collection || collection.type !== 'FeatureCollection' || !Array.isArray(collection.features)) {
+    return {
+      ok: false,
+      status: response.status,
+      error: geoError('CONVERT_FAILED', 'FileGDB 转换接口未返回有效的 GeoJSON'),
+    }
+  }
+  return { ok: true, collection }
+}
+
+// ---------------------------------------------------------------------------
 // Demo bridge
 // ---------------------------------------------------------------------------
 
@@ -456,6 +613,10 @@ async function demoFeatureServerAttributes(
 export function createDemoBridge(): HostBridge {
   /** Decoded GeoTIFF jobs keyed by upload + role + bands so repeated renders do not decode twice. */
   const rasterJobs = new Map<string, ReturnType<typeof decodeDemoGeoTiff>>()
+  /** Upload ref key -> latest FileGDB unzip token on the Vite dev server. */
+  const gdbTokens = new Map<string, string>()
+  /** Converted FileGDB GeoJSON descriptors, keyed by ref + layerName + source CRS. */
+  const gdbCache = new Map<string, GeoLayerDescriptor>()
 
   async function readConfig(): Promise<HostConfigResponse> {
     try {
@@ -483,14 +644,51 @@ export function createDemoBridge(): HostBridge {
       }
 
       if (d.sourceType === 'filegdb') {
-        return {
-          ok: false,
-          error: geoError(
-            'HOST_UNAVAILABLE',
-            '演示模式不支持 FileGDB（浏览器无法解析 .gdb）',
-            '请在 DSH 插件中加载 FileGDB，或先将其导出为 Shapefile / GeoJSON',
-          ),
+        const refKey = demoRefKey(ref)
+        const cacheKey = `${refKey}|layer=${d.filegdb?.layerName ?? ''}|crs=${d.crs ?? ''}`
+        const cached = gdbCache.get(cacheKey)
+        if (cached) {
+          gdbCache.delete(cacheKey)
+          gdbCache.set(cacheKey, cached)
+          return { ok: true, descriptor: cached }
         }
+        const file = await readLocalFile(ref)
+        if (!file) return { ok: false, error: geoError('HOST_UNAVAILABLE', '演示模式无法读取该 FileGDB 引用') }
+
+        let token = gdbTokens.get(refKey)
+        if (!token) {
+          const listed = await requestGdbLayers(file.bytes, file.name ?? 'data.gdb.zip')
+          if (!listed.ok) return { ok: false, error: listed.error }
+          token = listed.token
+          gdbTokens.set(refKey, token)
+        }
+
+        let converted = await requestGdbConvert(token, d.filegdb?.layerName, MAX_FEATURES)
+        if (!converted.ok && converted.status === 404 && converted.gdbCode === 'GDB_CACHE_MISS') {
+          const relisted = await requestGdbLayers(file.bytes, file.name ?? 'data.gdb.zip')
+          if (!relisted.ok) return { ok: false, error: relisted.error }
+          gdbTokens.set(refKey, relisted.token)
+          converted = await requestGdbConvert(relisted.token, d.filegdb?.layerName, MAX_FEATURES)
+        }
+        if (!converted.ok) return { ok: false, error: converted.error }
+
+        const collection = converted.collection
+        const { filegdb: _filegdb, geojson: _geojson, ...rest } = d
+        const prepared: GeoLayerDescriptor = {
+          ...rest,
+          sourceType: 'geojson',
+          ref: { kind: 'url', url: blobUrlOfText(JSON.stringify(collection)) },
+          crs: 'EPSG:4326',
+          bbox: computeBbox(collection.features) ?? d.bbox,
+          metadata: { ...d.metadata, convertedFrom: 'filegdb' },
+        }
+        while (gdbCache.size >= GDB_DEMO_CACHE_LIMIT) {
+          const oldest = gdbCache.keys().next().value
+          if (oldest === undefined) break
+          gdbCache.delete(oldest)
+        }
+        gdbCache.set(cacheKey, prepared)
+        return { ok: true, descriptor: prepared }
       }
 
       if (d.sourceType === 'shapefile') {
@@ -684,8 +882,23 @@ export function createDemoBridge(): HostBridge {
     async probePath(): Promise<ProbePathResponse> {
       return { ok: false, error: geoError('HOST_UNAVAILABLE', '演示模式不支持工作区路径探测') }
     },
-    async gdbLayers(): Promise<GdbLayersResponse> {
-      return { ok: false, error: geoError('HOST_UNAVAILABLE', '演示模式不支持 FileGDB') }
+    async gdbLayers(ref): Promise<GdbLayersResponse> {
+      try {
+        const file = await readLocalFile(ref)
+        if (!file || file.bytes.byteLength === 0) {
+          return { ok: false, error: geoError('INVALID_REF', '无法读取 FileGDB zip 内容，请重新上传 .gdb.zip 文件') }
+        }
+        const listed = await requestGdbLayers(file.bytes, file.name ?? 'data.gdb.zip')
+        if (!listed.ok) return { ok: false, error: listed.error }
+        gdbTokens.set(demoRefKey(ref), listed.token)
+        return {
+          ok: true,
+          layers: listed.layers,
+          ...(listed.layerDetails ? { layerDetails: listed.layerDetails } : {}),
+        }
+      } catch (error) {
+        return { ok: false, error: toGeoError(error, 'CONVERT_FAILED') }
+      }
     },
     async pending(): Promise<{ items: PendingItem[] }> {
       return { items: [] }

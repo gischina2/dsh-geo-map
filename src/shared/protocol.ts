@@ -114,6 +114,8 @@ export interface ProbePathResponse {
 export interface GdbLayersResponse {
   ok: boolean
   layers?: string[]
+  /** Optional per-layer feature counts (featureCount = 0 means an empty layer; -1 unknown). */
+  layerDetails?: Array<{ name: string; featureCount: number }>
   error?: GeoError
 }
 
@@ -134,11 +136,48 @@ export type ClientCommand =
   | {
       kind: 'smart-style'
       layerId: string
-      field: string
-      /** auto：数值字段分级、类别字段唯一值（与面板「智能制图」按钮共用同一算法）。 */
-      method?: 'auto' | 'unique' | 'class-breaks'
-      /** method 为 auto / class-breaks 时的分级数，默认 5，范围 2..9。 */
+      /** 制图字段名；与 valueExpression 互斥；template 为 location 或 heatmap 时可省略。 */
+      field?: string
+      /** Arcade 表达式源码；与 field 互斥。 */
+      valueExpression?: string
+      valueExpressionTitle?: string
+      /** 第二数值字段（颜色和大小 / 类型和大小模板）。 */
+      secondaryField?: string
+      /** 面板智能制图模板；显式指定时优先于旧版 method。 */
+      template?: 'location' | 'color' | 'size' | 'unique' | 'heatmap' | 'dot-density' | 'color-size' | 'unique-size'
+      /** 点密度模板参数：每个点代表值、点大小、点颜色。 */
+      dotValue?: number
+      dotSize?: number
+      color?: string
+      /** 双变量大小范围 [minPx, maxPx]。 */
+      sizeRange?: [number, number]
+  sizeMinValue?: number
+  sizeMaxValue?: number
+      /** 旧版生成方式（auto/unique/class-breaks）或面板 5 种分级方法。 */
+      method?: 'auto' | 'unique' | 'class-breaks' | 'natural-breaks' | 'equal-interval' | 'quantile' | 'std-dev' | 'manual'
+      /** 分级数，默认 5，范围 1..10（与面板一致）。 */
       classes?: number
+      /** 颜色模板色带 id（如 blue/teal/green/yor/orange/purple/grays 或色带图库 id）。 */
+      rampId?: string
+      /** 唯一值色板 id（如 smart/classic/soft/earth）。 */
+      paletteId?: string
+      theme?: 'high-to-low' | 'low-to-high' | 'diverging' | 'above-below' | 'above' | 'below' | 'center' | 'extreme'
+      /** 翻转色带颜色，与主题解耦。 */
+      reverseRamp?: boolean
+      /** 标准差方法倍数（0.5 / 1 / 2，默认 1）。 */
+      stdDevMultiplier?: number
+      /** 手动分级内部断点（method=manual 时使用，严格递增有限数值）。 */
+      manualBreaks?: number[]
+      /** 中间断点取整步长，0 表示不取整。 */
+      roundClasses?: number
+      /** 主题参考值（默认样本均值）。 */
+      themeAnchor?: number
+      /** center 主题半宽（默认 0.5 * stdDev）。 */
+      themeBandWidth?: number
+      /** 划分依据数值字段（值除以该字段值后分级）。 */
+      normalizationField?: string
+      /** 唯一值类别数上限（0/undefined = 全部，安全上限 500）。 */
+      uniqueLimit?: number
     }
   | {
       kind: 'attribute-table'

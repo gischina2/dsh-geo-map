@@ -18,7 +18,11 @@ declare module 'wellknown' {
 }
 
 declare module 'shpjs' {
-  const shp: (input: ArrayBuffer | Uint8Array) => Promise<any>
+  const shp: (input:
+    | ArrayBuffer
+    | Uint8Array
+    | { shp: Uint8Array | DataView; dbf?: Uint8Array | DataView; cpg?: string; prj?: string }) => Promise<any>
+  export function parseDbf(dbf: DataView, encoding?: string): Array<Record<string, unknown>>
   export default shp
 }
 

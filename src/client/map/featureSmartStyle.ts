@@ -1,72 +1,85 @@
 import type { GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
+import { DEFAULT_CLASSES } from '@shared/smartStyleLimits'
+import { buildHeatmapSpec, DEFAULT_HEATMAP_RAMP_ID } from './heatmapSpec'
+import { COLOR_RAMPS } from './colorRamps'
 import {
-  LINE_COLOR_RAMPS,
-  LINE_UNIQUE_PALETTES,
   clampClasses,
   clampNumber,
   computeLineBreaks,
+  fallbackFieldsFor,
   fieldKindOf,
   listLineMappingFields,
-  normalizeUniqueLimit,
+  numericStatsOf,
   queryLineFieldValues,
-  rampColorsForParams,
   sampleColorRamp,
+  themeColorsForBreaks,
+  uniqueValuesForParams,
+  type ClassifyBreakOptions,
   type LineSmartMethod,
   type LineSmartTheme,
+  type LineSmartParams,
+  smartTargetFields,
+  sizeVariableFieldsFor,
+  sizeVisualVariableOption,
 } from './lineSmartStyle'
+import { buildDotDensitySpec, mergeSmartVisualVariables } from './templateCatalog'
 
 /**
- * 点 / 面图层智能制图（参照 GeoScene MapViewer「样式 → 智能制图」）：
- * - 点模板：位置(单一符号) / 计数和数量(颜色) / 计数和数量(大小) / 类型(唯一值符号)
- * - 面模板：位置(单一符号) / 计数和数量(颜色) / 类型(唯一值符号)（面按面积本身表达，不做大小模板）
- * 纯函数不依赖 ArcGIS，便于单测与缓存复用。
+ * 点 / 面图层智能制图纯函数构建器（与线共用分级算法、主题色带、归一化与兜底字段）。
  */
 
 export type FeatureSmartGeometry = 'point' | 'polygon'
-export type FeatureSmartTemplate = 'location' | 'color' | 'size' | 'unique'
+export type FeatureSmartTemplate = 'location' | 'color' | 'size' | 'unique' | 'heatmap' | 'dot-density' | 'color-size' | 'unique-size'
 
-export interface FeatureSmartParams {
+export interface FeatureSmartParams extends ClassifyBreakOptions {
   field?: string
+  valueExpression?: string
+  valueExpressionTitle?: string
+  secondaryField?: string
+  sizeRange?: [number, number]
+  sizeMinValue?: number
+  sizeMaxValue?: number
+  secondarySamples?: unknown[]
+  dotValue?: number
+  dotSize?: number
   template: FeatureSmartTemplate
   rampId?: string
   paletteId?: string
   theme?: LineSmartTheme
   classes?: number
   method?: LineSmartMethod
-  /** 点基础大小（px，location / color / unique 模板使用） */
   baseSize?: number
-  /** 点大小模板最小尺寸（px） */
   minSize?: number
-  /** 点大小模板最大尺寸（px） */
   maxSize?: number
-  /** 点内置形状 */
   marker?: NonNullable<GeoSymbolSpec['marker']>
-  /** 面填充图案 */
   fill?: NonNullable<GeoSymbolSpec['fill']>
-  /** 点 / 面轮廓颜色 */
   outlineColor?: string
-  /** 点 / 面轮廓宽度（px） */
   outlineWidth?: number
-  /** 基础颜色（location / 点 size 模板使用） */
   color?: string
-  /** 不透明度 0..1 */
   opacity?: number
-  /** 唯一值模板单值自定义颜色 */
   valueColors?: Record<string, string>
-  /** 唯一值模板展示的类别数上限（0/undefined = 全部，安全上限 500） */
   uniqueLimit?: number
+  themeAnchor?: number
+  themeBandWidth?: number
+  reverseRamp?: boolean
+  normalizationField?: string
+  paletteColors?: string[]
+  valueOrder?: Array<string | number>
+  valueLabels?: Record<string, string>
+  showDefault?: boolean
+  defaultColor?: string
+  defaultLabel?: string
+  defaultOpacity?: number
+  includeDefaultInLegend?: boolean
+  hiddenValues?: Record<string, boolean>
 }
 
 export { fieldKindOf, listLineMappingFields, queryLineFieldValues }
 
 export const FEATURE_UNIQUE_LIMIT = 500
-const MIN_CLASSES = 2
-const MAX_CLASSES = 7
 const DEFAULT_COLOR = '#0f766e'
-const DEFAULT_OUTLINE = '#ffffff'
 
 export function defaultOutlineFor(geometry: FeatureSmartGeometry): string {
-  // 面轮廓用深灰蓝：浅色带起点（如 #eff6ff）在浅色底图上也能看清边界；点描边用深墨色。
   return geometry === 'polygon' ? '#64748b' : '#0f172a'
 }
 
@@ -77,8 +90,25 @@ export function buildFeatureSmartRenderer(
   existing?: GeoRendererSpec,
   baseSymbol?: GeoSymbolSpec,
 ): GeoRendererSpec {
+  if (geometry === 'point' && params.template === 'heatmap') {
+    const previous = existing?.type === 'heatmap' ? existing : undefined
+    return buildHeatmapSpec({
+      field: params.field,
+      rampId: params.rampId ?? previous?.rampId,
+      radius: previous?.radius,
+      blurRadius: previous?.blurRadius,
+      minDensity: previous?.minDensity,
+      maxDensity: previous?.maxDensity,
+      referenceScale: previous?.referenceScale,
+      legendOptions: previous?.legendOptions,
+      opacity: params.opacity ?? previous?.opacity,
+    })
+  }
+  if (params.template === 'dot-density' && typeof params.field === 'string' && params.field.trim()) {
+    return buildDotDensitySpec({ field: params.field.trim(), color: params.color, dotValue: params.dotValue, dotSize: params.dotSize })
+  }
   const symbolBase: GeoSymbolSpec = {
-    ...(baseSymbol ?? (existing && existing.type !== 'heatmap' ? existing.symbol : undefined) ?? {}),
+    ...(baseSymbol ?? (existing && existing.type !== 'heatmap' && 'symbol' in existing ? existing.symbol : undefined) ?? {}),
   }
   const outlineColor = params.outlineColor ?? symbolBase.outlineColor ?? defaultOutlineFor(geometry)
   const outlineWidth = clampNumber(params.outlineWidth ?? symbolBase.outlineWidth ?? 1, 0, 10)
@@ -101,93 +131,104 @@ export function buildFeatureSmartRenderer(
 
   const opacity = clampNumber(params.opacity ?? 1, 0.05, 1)
   const color = params.color ?? (existing?.type === 'simple' ? existing.color : undefined) ?? DEFAULT_COLOR
+  const existingClassified = existing && (existing.type === 'unique-value' || existing.type === 'class-breaks') ? existing : undefined
+  const target = smartTargetFields(params)
+  const hasTarget = ('field' in target && Boolean(target.field)) || ('valueExpression' in target && Boolean(target.valueExpression))
 
-  if (params.template === 'location' || !params.field || (geometry === 'polygon' && params.template === 'size')) {
-    return { type: 'simple', color, symbol, opacity }
+  // dot-density 无有效 field 时走 simple 兜底，绝不落入分级分支产出 field:'' 脏 spec。
+  if (
+    params.template === 'location' ||
+    params.template === 'heatmap' ||
+    params.template === 'dot-density' ||
+    !hasTarget ||
+    (geometry === 'polygon' && params.template === 'size')
+  ) {
+    const simpleVv = mergeSmartVisualVariables(existing)
+    return { type: 'simple', color, symbol, opacity, ...(simpleVv ? { visualVariables: simpleVv } : {}) }
   }
 
-  if (params.template === 'unique') {
-    const counts = new Map<string, number>()
-    const rawByKey = new Map<string, string | number>()
-    for (const v of rawValues) {
-      if (v === null || v === undefined || v === '') continue
-      const key = String(v)
-      counts.set(key, (counts.get(key) ?? 0) + 1)
-      if (!rawByKey.has(key)) rawByKey.set(key, typeof v === 'number' ? v : String(v))
-    }
-    const entries = [...counts.entries()]
-      .map(([value, count]) => ({ value, count }))
-      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
-      .slice(0, normalizeUniqueLimit(params.uniqueLimit))
-    const palette = (LINE_UNIQUE_PALETTES.find(p => p.id === params.paletteId) ?? LINE_UNIQUE_PALETTES[0]!).colors
-    const values = entries.map((entry, index) => ({
-      value: rawByKey.get(entry.value) ?? entry.value,
-      color: params.valueColors?.[entry.value] ?? palette[index % palette.length]!,
-      label: entry.value,
-    }))
+  if (params.template === 'unique' || params.template === 'unique-size') {
+    const values = uniqueValuesForParams(params.field ?? params.valueExpression ?? 'valueExpression', rawValues, params, existing)
+    // 面图层不写入 visualVariables.size（避免面积缩放误导），但保留 secondaryField 元数据以便参数回推一致。
+    const sizeMeta = params.template === 'unique-size'
+      ? sizeVariableFieldsFor(params, 6, 28)
+      : undefined
+    const sizeVv = sizeMeta && geometry !== 'polygon' ? sizeVisualVariableOption(sizeMeta) : undefined
+    const mergedVv = mergeSmartVisualVariables(existing, sizeVv)
     return {
       type: 'unique-value',
-      field: params.field,
+      ...target,
       values,
       symbol,
       opacity,
+      ...(sizeMeta ? sizeMeta : {}),
+      ...(mergedVv ? { visualVariables: mergedVv } : {}),
+      ...fallbackFieldsFor(existingClassified, params as unknown as Partial<LineSmartParams>, true),
     }
   }
 
-  const breaks = computeLineBreaks(rawValues, params.classes ?? 5, params.method ?? 'natural-breaks')
+  const breaks = computeLineBreaks(rawValues, params.classes ?? DEFAULT_CLASSES, params.method ?? 'natural-breaks', {
+    stdDevMultiplier: params.stdDevMultiplier,
+    manualBreaks: params.manualBreaks,
+    roundClasses: params.roundClasses,
+  })
   if (breaks.length === 0) {
-    return { type: 'simple', color, symbol, opacity }
+    const emptyVv = mergeSmartVisualVariables(existing)
+    return { type: 'simple', color, symbol, opacity, ...(emptyVv ? { visualVariables: emptyVv } : {}) }
   }
 
   if (params.template === 'size' && geometry === 'point') {
     const minSize = clampNumber(params.minSize ?? 6, 2, 50)
     const maxSize = clampNumber(params.maxSize ?? 28, minSize, 80)
-    // high-to-low 在大小模板中表示「小到大」（低值小、高值大），low-to-high 反之。
-    const smallToLarge = (params.theme ?? 'high-to-low') === 'high-to-low'
+    const smallToLarge = (params.theme ?? 'high-to-low') === 'high-to-low' && !params.reverseRamp
     const infos = breaks.map((b, i) => {
       const t = breaks.length === 1 ? 1 : i / (breaks.length - 1)
       const size = smallToLarge ? minSize + (maxSize - minSize) * t : maxSize - (maxSize - minSize) * t
-      return {
-        min: b.min,
-        max: b.max,
-        label: b.label,
-        color,
-        size: Number(size.toFixed(2)),
-      }
+      return { min: b.min, max: b.max, label: b.label, color, size: Number(size.toFixed(2)) }
     })
+    const sizeOnlyVv = mergeSmartVisualVariables(existing)
     return {
       type: 'class-breaks',
-      field: params.field,
+      ...target,
       classBreakInfos: infos,
       symbol: { ...symbol, size: minSize },
       opacity,
+      ...(sizeOnlyVv ? { visualVariables: sizeOnlyVv } : {}),
+      ...fallbackFieldsFor(existingClassified, params as unknown as Partial<LineSmartParams>, false),
     }
   }
 
-  const colors = rampColorsForParams(params, breaks.length)
+  const colors = themeColorsForBreaks(breaks, params, numericStatsOf(rawValues))
   const infos = breaks.map((b, i) => ({
     min: b.min,
     max: b.max,
     label: b.label,
     color: colors[i % colors.length]!,
   }))
+  const sizeMeta = params.template === 'color-size'
+    ? sizeVariableFieldsFor(params, 6, 28)
+    : undefined
+  const sizeVv = sizeMeta && geometry !== 'polygon' ? sizeVisualVariableOption(sizeMeta) : undefined
+  const mergedVv = mergeSmartVisualVariables(existing, sizeVv)
   return {
     type: 'class-breaks',
-    field: params.field,
+    ...target,
     classBreakInfos: infos,
-    symbol,
+    symbol: sizeMeta && geometry === 'point' ? { ...symbol, size: sizeMeta.sizeRange[0] } : symbol,
     opacity,
+    ...(sizeMeta ? sizeMeta : {}),
+    ...(mergedVv ? { visualVariables: mergedVv } : {}),
+    ...fallbackFieldsFor(existingClassified, params as unknown as Partial<LineSmartParams>, false),
   }
 }
 
-/** 从已有 renderer 推断点/面智能制图参数（打开面板回显）。 */
 export function inferFeatureSmartParams(geometry: FeatureSmartGeometry, renderer?: GeoRendererSpec): FeatureSmartParams {
   const base: FeatureSmartParams = {
     template: 'location',
     rampId: 'blue',
     paletteId: 'smart',
     theme: 'high-to-low',
-    classes: 5,
+    classes: DEFAULT_CLASSES,
     method: 'natural-breaks',
     baseSize: 10,
     minSize: 6,
@@ -200,6 +241,25 @@ export function inferFeatureSmartParams(geometry: FeatureSmartGeometry, renderer
     opacity: 1,
   }
   if (!renderer) return base
+  if (renderer.type === 'dot-density') {
+    return {
+      ...base,
+      template: 'dot-density',
+      field: renderer.field,
+      color: renderer.color ?? DEFAULT_COLOR,
+      dotValue: renderer.dotValue ?? 1,
+      dotSize: renderer.dotSize ?? 2,
+    }
+  }
+  if (renderer.type === 'heatmap') {
+    return {
+      ...base,
+      template: 'heatmap',
+      field: renderer.field,
+      rampId: renderer.rampId ?? DEFAULT_HEATMAP_RAMP_ID,
+      opacity: renderer.opacity ?? 1,
+    }
+  }
   if (renderer.type === 'simple') {
     const cimColors = renderer.symbol?.cimRef ? renderer.symbol.cimColors : undefined
     return {
@@ -217,25 +277,34 @@ export function inferFeatureSmartParams(geometry: FeatureSmartGeometry, renderer
   if (renderer.type === 'unique-value') {
     return {
       ...base,
-      template: 'unique',
+      template: renderer.secondaryField ? 'unique-size' : 'unique',
       field: renderer.field,
+      ...(renderer.valueExpression ? { valueExpression: renderer.valueExpression } : {}),
+      ...(renderer.secondaryField ? { secondaryField: renderer.secondaryField } : {}),
+      ...(renderer.sizeRange ? { sizeRange: renderer.sizeRange } : {}),
       baseSize: renderer.symbol?.size ?? 10,
       marker: renderer.symbol?.marker ?? 'circle',
       fill: renderer.symbol?.fill ?? 'solid',
       outlineColor: renderer.symbol?.outlineColor ?? base.outlineColor,
       outlineWidth: renderer.symbol?.outlineWidth ?? 1,
       opacity: renderer.opacity ?? 1,
+      valueOrder: renderer.values?.map(v => v.value),
+      valueLabels: Object.fromEntries((renderer.values ?? []).map(v => [String(v.value), v.label ?? String(v.value)])),
+      ...(renderer.hiddenValues ? { hiddenValues: renderer.hiddenValues } : {}),
+      ...(renderer.showDefault !== undefined ? { showDefault: renderer.showDefault } : {}),
+      ...(renderer.defaultColor ? { defaultColor: renderer.defaultColor } : {}),
+      ...(renderer.defaultLabel ? { defaultLabel: renderer.defaultLabel } : {}),
     }
   }
   if (renderer.type === 'class-breaks') {
     const infos = renderer.classBreakInfos ?? []
     const sizes = infos.map(i => i.size).filter((s): s is number => typeof s === 'number')
     const isSize =
-      geometry === 'point' && sizes.length > 0 && Math.max(...sizes) - Math.min(...sizes) > 0.5
+      !renderer.secondaryField && geometry === 'point' && sizes.length > 0 && Math.max(...sizes) - Math.min(...sizes) > 0.5
     const colors = infos.map(i => i.color)
     let rampId: string | undefined = base.rampId
     if (!isSize && colors.length > 1) {
-      for (const ramp of LINE_COLOR_RAMPS) {
+      for (const ramp of COLOR_RAMPS.filter(r => r.type !== 'qualitative')) {
         const candidate = sampleColorRamp(ramp.colors, colors.length)
         if (
           candidate[0]?.toLowerCase() === colors[0]?.toLowerCase() &&
@@ -246,12 +315,16 @@ export function inferFeatureSmartParams(geometry: FeatureSmartGeometry, renderer
         }
       }
     }
+    const interiorCuts = infos.slice(0, -1).map(i => i.max)
     return {
       ...base,
-      template: isSize ? 'size' : 'color',
+      template: renderer.secondaryField ? 'color-size' : isSize ? 'size' : 'color',
       field: renderer.field,
+      ...(renderer.valueExpression ? { valueExpression: renderer.valueExpression } : {}),
+      ...(renderer.secondaryField ? { secondaryField: renderer.secondaryField } : {}),
+      ...(renderer.sizeRange ? { sizeRange: renderer.sizeRange } : {}),
       rampId,
-      classes: Math.max(MIN_CLASSES, Math.min(MAX_CLASSES, infos.length || 5)),
+      classes: clampClasses(infos.length || DEFAULT_CLASSES),
       baseSize: renderer.symbol?.size ?? 10,
       marker: renderer.symbol?.marker ?? 'circle',
       fill: renderer.symbol?.fill ?? 'solid',
@@ -261,6 +334,11 @@ export function inferFeatureSmartParams(geometry: FeatureSmartGeometry, renderer
       minSize: isSize ? Math.min(...sizes) : 6,
       maxSize: isSize ? Math.max(...sizes) : 28,
       opacity: renderer.opacity ?? 1,
+      ...(renderer.normalizationField ? { normalizationField: renderer.normalizationField } : {}),
+      ...(interiorCuts.length && interiorCuts.length < 20 ? { manualBreaks: interiorCuts } : {}),
+      ...(renderer.showDefault !== undefined ? { showDefault: renderer.showDefault } : {}),
+      ...(renderer.defaultColor ? { defaultColor: renderer.defaultColor } : {}),
+      ...(renderer.defaultLabel ? { defaultLabel: renderer.defaultLabel } : {}),
     }
   }
   return base

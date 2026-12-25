@@ -294,6 +294,12 @@ async function ensureLocationTemplate() {
   if (cur !== '') {
     await sel.selectOption('')
   }
+  // 新契约：未选字段时样式卡片与样式选项隐藏；位置模板本身仍为单一符号，先选任一字段以展开卡片
+  const firstField = await sel.locator('option').evaluateAll(els => els.map(o => o.value).find(v => v) || null)
+  if (firstField) {
+    await sel.selectOption(firstField)
+    await page.waitForTimeout(1200)
+  }
   // 若当前缓存已是 location 但 renderer 不是 simple（如热力图），点击位置卡片
   await page.waitForTimeout(1200)
   const locCard = panel.locator('button[data-smart-template="location"]')

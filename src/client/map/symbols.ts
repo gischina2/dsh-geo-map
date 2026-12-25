@@ -392,22 +392,79 @@ function collectVectorMarkers(root: any): any[] {
 
 /**
  * Apply user style overrides onto a bare CIM definition.
- * - `color` hue/saturation-shifts every layer from its dominant anchor
- *   (white / black stay neutral, grayscale art gets tinted) — 矢量标记颜色
- * - `fill` / `stroke` replace those layers flatly while preserving alpha
- * - `*Transparency` (0 = opaque) rewrite alpha on the matching layers
- * - `strokeWidth` sets CIMSolidStroke.width; `markerSize` / `markerRotation`
- *   set CIMVectorMarker.size / rotation; `markerPlacement` switches the
- *   inside-polygon grid between Fixed and Random.
+ *
+ * 顺序与作用范围（保证分类配色与用户显式改色、双层套管结构不互相破坏）：
+ * 1) flatColor（分类/分级类颜色）：按目标色相/饱和度着色但保留各层原有明度差，白/黑保持中性，避免双层道路塌成同色实心块；
+ * 2) color（主色重着色）：以当前主锚点做色相偏移，白描边/黑轮廓保持中性；
+ * 3) fill：优先作用于顶层实心填充（不污染标记内部图形填充），无顶层填充时才回退到标记内填充；
+ * 4) stroke：线/面存在顶层描边时只改内芯/主笔划（宽度 <= 首层主笔划宽度），保留宽套管外框原色；点符号无顶层描边时才改标记内轮廓；
+ * 5) *Transparency 与 alphaScale 透明度覆盖；
+ * 6) strokeWidth：单描边精确设为该宽度；多描边按原始线宽比例等比缩放（套管/内芯比例不变，外框不会压死内芯），且不改动标记内部路径描边宽度；
+ * 7) markerSize / markerRotation / markerPlacement / anchorPoint 几何覆盖。
  */
-function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
+export function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
   if (!hasCimStyleOverrides(overrides)) return bare
   const main = parseHexColor(overrides.color)
   const fill = parseHexColor(overrides.fill)
   const stroke = parseHexColor(overrides.stroke)
   const cim = JSON.parse(JSON.stringify(bare))
   const layers = collectColorLayers(cim)
+  const topStrokes = (Array.isArray(cim.symbolLayers) ? cim.symbolLayers : []).filter(
+    (l: any) => l?.type === 'CIMSolidStroke' && Array.isArray(l.color),
+  )
+  const topStrokeOrigWidths = topStrokes.map((l: any) =>
+    typeof l.width === 'number' && Number.isFinite(l.width) && l.width > 0 ? l.width : 1,
+  )
+  // 中心实线笔划（非平行偏移、非虚线装饰）：用于识别内芯主笔划，避免轨枕铁路把枕木虚线一起改色、
+  // 或桥梁/三线铁路只改中间一根而漏掉两侧偏移平行线。
+  const hasEffect = (layer: any, effectType: string) =>
+    Array.isArray(layer?.effects) && layer.effects.some((e: any) => e?.type === effectType)
+  const isOffsetStroke = (layer: any) =>
+    Array.isArray(layer?.effects) &&
+    layer.effects.some((e: any) => e?.type === 'CIMGeometricEffectOffset' && typeof e.offset === 'number' && Math.abs(e.offset) > 1e-6)
+  const origWidthOf = (layer: any) =>
+    typeof layer?.width === 'number' && Number.isFinite(layer.width) && layer.width > 0 ? layer.width : 1
+  const isDashedTopStroke = (layer: any) => hasEffect(layer, 'CIMGeometricEffectDashes')
+  const centerSolidLayers = topStrokes.filter((l: any) => !isOffsetStroke(l) && !isDashedTopStroke(l))
+  const minCenterWidth = centerSolidLayers.length > 0 ? Math.min(...centerSolidLayers.map(origWidthOf)) : 0
+  const primaryTopStrokeWidth = minCenterWidth > 0 ? minCenterWidth : (topStrokeOrigWidths[0] ?? 1)
+  const hasOffsetTopStroke = topStrokes.some(isOffsetStroke)
+  // stroke 颜色目标：无偏移层时仅改内芯最小宽中心实线（保留套管与枕木虚线色）；含平行偏移组合线时改全部非虚线笔划。
+  const strokeColorTargets: any[] = topStrokes.length === 0
+    ? []
+    : hasOffsetTopStroke
+      ? topStrokes.filter((l: any) => !isDashedTopStroke(l))
+      : centerSolidLayers.length > 0
+        ? centerSolidLayers.filter((l: any) => origWidthOf(l) <= minCenterWidth * 1.001)
+        : topStrokes
+  const topFills = (Array.isArray(cim.symbolLayers) ? cim.symbolLayers : []).filter(
+    (l: any) => l?.type === 'CIMSolidFill' && Array.isArray(l.color),
+  )
 
+  // 1) 分类/分级基础色：以目标色明度为中心保留相对明暗差（主填充接近所选色，套管暗、内芯亮），白/黑细节保持中性。
+  const flat = parseHexColor(overrides.flatColor)
+  if (flat) {
+    const [flatH, flatS, flatL] = rgbToHsl(flat[0], flat[1], flat[2])
+    const coloredLs: number[] = []
+    for (const { layer } of layers) {
+      const [r, g, b] = layer.color
+      const [, s, l] = rgbToHsl(r, g, b)
+      if (s <= 0.02 && (l <= 0.02 || l >= 0.98)) continue
+      coloredLs.push(l)
+    }
+    const meanL = coloredLs.length > 0 ? coloredLs.reduce((a, b) => a + b, 0) / coloredLs.length : flatL
+    for (const { layer } of layers) {
+      const [r, g, b] = layer.color
+      const [, s, l] = rgbToHsl(r, g, b)
+      if (s <= 0.02 && (l <= 0.02 || l >= 0.98)) continue
+      const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
+      const nextL = clampNumber(flatL + (l - meanL) * 0.55, 0.06, 0.94)
+      const [nr, ng, nb] = hslToRgb(flatH, flatS, nextL)
+      layer.color = [nr, ng, nb, alpha]
+    }
+  }
+
+  // 2) 主色 hue 偏移。
   if (main) {
     const [targetH, targetS] = rgbToHsl(main[0], main[1], main[2])
     let anchorH = 0
@@ -444,22 +501,28 @@ function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
     }
   }
 
-  for (const { layer, kind } of layers) {
-    const target = kind === 'fill' ? fill : stroke
-    if (!target) continue
-    const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
-    layer.color = [target[0], target[1], target[2], alpha]
+  // 3) fill：优先顶层实心填充层。
+  if (fill) {
+    const targetFills = topFills.length > 0 ? topFills : layers.filter(entry => entry.kind === 'fill').map(entry => entry.layer)
+    for (const layer of targetFills) {
+      const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
+      layer.color = [fill[0], fill[1], fill[2], alpha]
+    }
   }
 
-  // 分类/分级渲染：把符号主色整体替换为类颜色，纯白/纯黑留白保持中性。
-  const flat = parseHexColor(overrides.flatColor)
-  if (flat) {
-    for (const { layer } of layers) {
-      const [r, g, b] = layer.color
-      const [, s, l] = rgbToHsl(r, g, b)
-      if (s <= 0.004 && (l <= 0.02 || l >= 0.98)) continue
-      const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
-      layer.color = [flat[0], flat[1], flat[2], alpha]
+  // 4) stroke：按 strokeColorTargets 改主笔划色（保留套管与装饰虚线色），无顶层描边时改标记内描边。
+  if (stroke) {
+    if (topStrokes.length > 0) {
+      for (const layer of strokeColorTargets) {
+        const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
+        layer.color = [stroke[0], stroke[1], stroke[2], alpha]
+      }
+    } else {
+      for (const { layer, kind } of layers) {
+        if (kind !== 'stroke') continue
+        const alpha = typeof layer.color[3] === 'number' ? layer.color[3] : 255
+        layer.color = [stroke[0], stroke[1], stroke[2], alpha]
+      }
     }
   }
 
@@ -488,10 +551,20 @@ function recolorCim(bare: any, overrides: GeoCimStyleOverrides): any {
     }
   }
 
+  // 6) strokeWidth：以主笔划宽度为基准按比例缩放全部顶层描边，保持套管/枕木/双线宽度比例，且不缩放标记内部路径描边。
   if (typeof overrides.strokeWidth === 'number') {
-    const width = clampNumber(overrides.strokeWidth, 0.1, 20)
-    for (const { layer, kind } of layers) {
-      if (kind === 'stroke') layer.width = width
+    if (topStrokes.length === 1) {
+      topStrokes[0].width = clampNumber(overrides.strokeWidth, 0.1, 60)
+    } else if (topStrokes.length > 1) {
+      const ratio = clampNumber(overrides.strokeWidth, 0.1, 60) / Math.max(primaryTopStrokeWidth, 0.1)
+      topStrokes.forEach((layer: any, index: number) => {
+        layer.width = Number(clampNumber((topStrokeOrigWidths[index] ?? 1) * ratio, 0.1, 80).toFixed(2))
+      })
+    } else {
+      const width = clampNumber(overrides.strokeWidth, 0.1, 20)
+      for (const { layer, kind } of layers) {
+        if (kind === 'stroke') layer.width = width
+      }
     }
   }
 
@@ -660,4 +733,117 @@ export async function renderSymbolThumbHTML(
 ): Promise<string> {
   const el = await renderSymbolThumb(arcgis, symbol, size)
   return el ? el.outerHTML : ''
+}
+
+
+/** 符号库「全部」分组与本地自定义符号纯函数辅助。 */
+export const ALL_SYMBOLS_GROUP_ID = '__all__'
+export const CUSTOM_SYMBOLS_GROUP_ID = '__custom__'
+export const CUSTOM_SYMBOLS_KEY = 'dsh-geo-map:custom-symbols'
+export const MAX_CUSTOM_SYMBOLS = 40
+
+/** 画廊符号过滤：query 非空时忽略当前分组按 title/id 跨类别匹配（不区分大小写），否则按 activeGroup 或全部过滤。 */
+export function filterSymbolsForGallery(
+  manifest: SymbolManifest | null | undefined,
+  geometry: SymbolGeometry,
+  activeGroup: string,
+  query = '',
+): SymbolManifestEntry[] {
+  if (!manifest) return []
+  const q = (query ?? '').trim().toLowerCase()
+  const scoped = manifest.symbols.filter(entry => entry.geometry === geometry)
+  if (q) {
+    return scoped.filter(entry => entry.title.toLowerCase().includes(q) || entry.id.toLowerCase().includes(q))
+  }
+  if (!activeGroup || activeGroup === ALL_SYMBOLS_GROUP_ID) return scoped
+  return symbolsForGroup(manifest, geometry, activeGroup)
+}
+
+export interface CustomSymbolRecord {
+  id: string
+  title: string
+  url: string
+  geometry: 'point'
+  createdAt?: number
+}
+
+function isDataOrHttpUrl(url: unknown): url is string {
+  return typeof url === 'string' && url.length > 0 && url.length <= 300000 &&
+    (/^data:image\/(png|svg\+xml|jpeg|webp);base64,/i.test(url) || /^https?:\/\//i.test(url) || url.startsWith('/'))
+}
+
+export function normalizeCustomSymbols(raw: unknown, max = MAX_CUSTOM_SYMBOLS): CustomSymbolRecord[] {
+  if (!Array.isArray(raw)) return []
+  const out: CustomSymbolRecord[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec.id !== 'string' || !rec.id || seen.has(rec.id)) continue
+    if (!isDataOrHttpUrl(rec.url)) continue
+    seen.add(rec.id)
+    out.push({
+      id: rec.id,
+      title: typeof rec.title === 'string' && rec.title ? rec.title : rec.id,
+      url: rec.url,
+      geometry: 'point',
+      ...(typeof rec.createdAt === 'number' ? { createdAt: rec.createdAt } : {}),
+    })
+    if (out.length >= max) break
+  }
+  return out
+}
+
+export function loadCustomSymbols(storage?: Pick<Storage, 'getItem'> | null): CustomSymbolRecord[] {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
+    if (!store) return []
+    const raw = store.getItem(CUSTOM_SYMBOLS_KEY)
+    return raw ? normalizeCustomSymbols(JSON.parse(raw)) : []
+  } catch {
+    return []
+  }
+}
+
+/** 写入 localStorage；配额超限时返回 false（由调用方提示用户清理旧符号），不抛异常。 */
+export function saveCustomSymbols(list: CustomSymbolRecord[], storage?: Pick<Storage, 'setItem'> | null): boolean {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
+    if (!store) return false
+    store.setItem(CUSTOM_SYMBOLS_KEY, JSON.stringify(normalizeCustomSymbols(list)))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 浏览器端把 .svg / .png 文件通过 canvas 等比缩放至最长边 <= maxSide（默认 128px）并导出 PNG dataURL。
+ * SVG 未声明宽高时以 64×64 兜底绘制。仅在浏览器环境调用。
+ */
+export async function rasterizeSymbolFileToDataUrl(file: Blob, maxSide = 128): Promise<string> {
+  if (typeof document === 'undefined') throw new Error('当前环境不支持画布符号转换')
+  const url = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image()
+      image.onload = () => resolve(image)
+      image.onerror = () => reject(new Error('图片或 SVG 解析失败'))
+      image.src = url
+    })
+    const natW = img.naturalWidth || img.width || 64
+    const natH = img.naturalHeight || img.height || 64
+    const scale = Math.min(1, maxSide / Math.max(natW, natH))
+    const w = Math.max(1, Math.round(natW * scale))
+    const h = Math.max(1, Math.round(natH * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('浏览器 2D 画布上下文不可用')
+    ctx.drawImage(img, 0, 0, w, h)
+    return canvas.toDataURL('image/png')
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }

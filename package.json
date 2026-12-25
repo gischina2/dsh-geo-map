@@ -1,6 +1,6 @@
 {
   "name": "dsh-geo-map",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": false,
   "type": "module",
   "description": "DeepSeek Harness geo visualization plugin: 13 spatial formats on ArcGIS Maps SDK for JavaScript 4.x, fully offline assets, Tianditu basemap, right sidebar map panel.",
@@ -52,7 +52,7 @@
     "build": "npm run build:host && npm run build:arcgis && npm run build:client",
     "prepare": "npm run copy:assets && npm run gen:symbols && npm run build && node scripts/fetch-arcgis-fonts.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build:host && node test/host-smoke.mjs && node test/line-smart.mjs && node test/feature-smart.mjs && node test/layer-fingerprint.mjs && node test/cim-symbol-selection.mjs",
+    "test": "npm run build:host && node test/host-smoke.mjs && node test/geotiff-window.mjs && node test/line-smart.mjs && node test/feature-smart.mjs && node test/smart-apply.mjs && node test/heatmap-spec.mjs && node test/layer-fingerprint.mjs && node test/cim-symbol-selection.mjs && node test/qa-p0-independent.mjs && node test/qa-p0-host-smart.mjs && node test/smart-classify-p1.mjs && node test/default-fallback-legend.mjs && node test/qa-p1-independent.mjs && node test/qa-p1-renderers.mjs && node test/qa-p1-host-chain.mjs && node test/qa-p1-round2-deep.mjs && node test/p2-smart-multivar.mjs && node test/p2-ui-pure-and-renderers.mjs && node test/p2-host-chain.mjs && node test/qa-p2-independent-core.mjs && node test/qa-p2-independent-appearance.mjs && node test/qa-p2-independent-host-ssr.mjs && node test/qa-p2-round2-adversarial.mjs && node test/vite-vendor-dev.mjs && node test/filegdb-dev.mjs && node test/shapefile-encoding.mjs && node test/symbol-color-overrides.mjs",
     "test:online": "node test/online-smoke.mjs",
     "verify:offline": "node scripts/verify-offline.mjs",
     "dev": "vite --config vite.config.ts",

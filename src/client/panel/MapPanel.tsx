@@ -1,5 +1,6 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { zipSync } from 'fflate'
 import {
   SOURCE_TYPES,
   type GeoCimStyleOverrides,
@@ -33,6 +34,13 @@ import {
   groupsForGeometry,
   symbolsForGroup,
   geometryTitleOf,
+  ALL_SYMBOLS_GROUP_ID,
+  CUSTOM_SYMBOLS_GROUP_ID,
+  filterSymbolsForGallery,
+  loadCustomSymbols,
+  saveCustomSymbols,
+  rasterizeSymbolFileToDataUrl,
+  type CustomSymbolRecord,
   type SymbolManifest,
   type SymbolManifestEntry,
   type SymbolGeometry,
@@ -46,34 +54,62 @@ import {
   type ViewState,
 } from '../map/view'
 import { createBasemapLayers, validateCustomBasemap } from '../tianditu'
-import { computeSmartStyle } from '../map/smartStyle'
+import { computeSmartSpecForLayer, computeSmartSpecFromSample, effectiveNormalizationField } from '../map/smartApply'
 import {
+  buildHeatmapSpec,
+  HEATMAP_COLOR_RAMPS,
+  HEATMAP_RADIUS_PER_BLUR,
+  type HeatmapSpecParams,
+} from '../map/heatmapSpec'
+import {
+  DEFAULT_CLASSES,
   DIVERGING_RAMP_COLORS,
-  LINE_COLOR_RAMPS,
-  LINE_UNIQUE_PALETTES,
-  buildLineSmartRenderer,
+  MAX_CLASSES,
+  MIN_CLASSES,
+  NUMERIC_THEME_OPTIONS,
+  SMART_CLASSIFY_METHOD_OPTIONS,
+  applyClassBreaksRange,
+  clampClasses,
+  computeLineBreaks,
   fieldKindOf,
+  fieldMappingKindOf,
+  formatBreakNumber,
   inferLineSmartParams,
   listLineMappingFields,
+  numericStatsOf,
   queryLineFieldValues,
   sampleColorRamp,
+  smartSampleCacheKey,
+  themeColorsForBreaks,
+  themeUsesAnchor,
+  validateManualBreaks,
   type LineSmartMethod,
   type LineSmartParams,
   type LineSmartTemplate,
+  type LineSmartTheme,
 } from '../map/lineSmartStyle'
+import { ROUND_CLASS_STEPS } from '@shared/smartStyleLimits'
+import { getColorRamp } from '../map/colorRamps'
+import { isUniqueValueHidden, uniqueValueKey } from '../map/legendModel'
 import {
-  buildFeatureSmartRenderer,
   defaultOutlineFor,
   inferFeatureSmartParams,
   type FeatureSmartGeometry,
   type FeatureSmartParams,
   type FeatureSmartTemplate,
 } from '../map/featureSmartStyle'
+import { StyleHistogram } from './StyleHistogram'
+import { ColorRampGallery } from './ColorRampGallery'
+import { CurrentSymbolCard } from './CurrentSymbolCard'
+import { LegendCard } from './LegendCard'
 import { geoProbe } from '../probe/geoProbe'
 import { BasemapDialog } from './BasemapDialog'
 import { AttributeTable } from './AttributeTable'
 import { LabelingSection, LabelStyleEditor } from './LabelingEditor'
 import { PopupEditor } from './PopupEditor'
+import { ColorPickerField } from './ColorPickerField'
+import { recommendTemplates, SMART_TEMPLATE_TITLES, type AttributeKind } from '../map/templateCatalog'
+import { sampleArcadeExpressionValues } from '../map/arcadeExpression'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -82,33 +118,13 @@ import { PopupEditor } from './PopupEditor'
  * 简单 / 唯一值 / 分级渲染器都支持共用基础符号；热力图等没有 symbol 字段。
  */
 function cimRefOfRenderer(renderer: GeoRendererSpec | undefined): GeoCimSymbolRef | undefined {
-  if (!renderer || renderer.type === 'heatmap') return undefined
+  if (!renderer || renderer.type === 'heatmap' || renderer.type === 'dot-density') return undefined
   return renderer.symbol?.cimRef
 }
 
-/** 点图层（point / multipoint）判定：只有点符号需要默认统一颜色，线/面仍按分类着色。 */
+/** 点图层（point / multipoint）判定：用于点符号相关控件的显示与配色开关。 */
 function isPointGeometry(geometryType?: string): boolean {
   return geometryType === 'point' || geometryType === 'multipoint'
-}
-
-/**
- * 智能制图对点图层默认开启「统一颜色」：分类/分级渲染器所有类别共用一个颜色，
- * 点符号不再按字段取值分色。颜色优先沿用当前符号色，其次当前单值色，最后用主题色。
- * 已显式指定统一色时保留；非点图层或非分类渲染器原样返回。
- */
-function unifyPointRenderer(
-  renderer: GeoRendererSpec,
-  geometryType: string | undefined,
-  base?: GeoRendererSpec,
-): GeoRendererSpec {
-  if (!isPointGeometry(geometryType)) return renderer
-  if (renderer.type !== 'unique-value' && renderer.type !== 'class-breaks') return renderer
-  if (renderer.unifiedColor) return renderer
-  const baseColor =
-    base && base.type !== 'heatmap' ? base.symbol?.cimColors?.color : undefined
-  const simpleColor = base?.type === 'simple' ? base.color : undefined
-  const color = baseColor ?? simpleColor ?? renderer.symbol?.cimColors?.color ?? '#0f766e'
-  return { ...renderer, unifiedColor: color }
 }
 
 /**
@@ -147,6 +163,10 @@ async function waitForLayerDraw(view: any, layer: any, minMs = 450, timeoutMs = 
     }
     setTimeout(tick, 120)
   })
+}
+
+function definedOnly<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>
 }
 
 export interface MapPanelProps {
@@ -417,9 +437,9 @@ function layerGeometryOf(layer: any): LayerGeometry | undefined {
 }
 
 /** 标注字段下拉可用的字段（点 / 线 / 面统一从图层 fields 提取）。 */
-function labelFieldsOf(layer: any): { name: string; alias: string }[] {
+function labelFieldsOf(layer: any): { name: string; alias: string; type?: string }[] {
   const raw: any[] = Array.isArray(layer?.fields) ? layer.fields : []
-  const list: { name: string; alias: string }[] = []
+  const list: { name: string; alias: string; type?: string }[] = []
   const seen = new Set<string>()
   for (const field of raw) {
     const name = field?.name
@@ -427,7 +447,7 @@ function labelFieldsOf(layer: any): { name: string; alias: string }[] {
     if (field.type === 'geometry' || field.type === 'blob' || field.type === 'raster') continue
     if (name.startsWith('__')) continue
     seen.add(name)
-    list.push({ name, alias: typeof field.alias === 'string' && field.alias ? field.alias : name })
+    list.push({ name, alias: typeof field.alias === 'string' && field.alias ? field.alias : name, type: typeof field.type === 'string' ? field.type : '' })
   }
   return list
 }
@@ -1071,6 +1091,8 @@ export function MapPanel(props: MapPanelProps) {
     descriptor: GeoLayerDescriptor
     kind: 'wms' | 'wmts' | 'filegdb' | 'featureserver'
     layers: string[]
+    /** FileGDB 图层名 -> 要素数（0 表示空图层，不默认勾选且禁止勾选）。 */
+    layerCounts?: Record<string, number>
   } | null>(null)
   const [pickedLayers, setPickedLayers] = useState<string[]>([])
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set())
@@ -1152,7 +1174,7 @@ export function MapPanel(props: MapPanelProps) {
     fill: true,
   })
   // 标注要素：图层字段列表（供标注字段下拉）、分区展开状态、正在编辑样式的标注类。
-  const [layerFields, setLayerFields] = useState<Record<string, { name: string; alias: string }[]>>({})
+  const [layerFields, setLayerFields] = useState<Record<string, { name: string; alias: string; type?: string }[]>>({})
   const [labelSectionOpen, setLabelSectionOpen] = useState(true)
   const [labelStyleTarget, setLabelStyleTarget] = useState<{ layerId: string; classId: string } | null>(null)
   // 线图层智能制图：面板参数缓存（按图层 id）与字段采样值缓存（改色带/宽度等参数即时重算，不重复查询）。
@@ -1161,7 +1183,17 @@ export function MapPanel(props: MapPanelProps) {
   const [lineSmartLoading, setLineSmartLoading] = useState<Record<string, boolean>>({})
   const [lineSmartOptsOpen, setLineSmartOptsOpen] = useState(true)
   const lineSmartSamplesRef = useRef(new Map<string, unknown[]>())
+  const [manualBreakDrafts, setManualBreakDrafts] = useState<Record<string, string>>({})
+  const [manualBreakErrors, setManualBreakErrors] = useState<Record<string, string>>({})
+  const [symbolStyleParamsOpen, setSymbolStyleParamsOpen] = useState<Record<string, boolean>>({})
+  const [activeSwatchEditor, setActiveSwatchEditor] = useState<string | null>(null)
+  const styleParamsRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
   const lineSmartSeqRef = useRef<Record<string, number>>({})
+  const [symbolSearch, setSymbolSearch] = useState('')
+  const [customSymbols, setCustomSymbols] = useState<CustomSymbolRecord[]>(() => loadCustomSymbols())
+  const [symbolUploadError, setSymbolUploadError] = useState('')
+  const symbolFileInputRef = useRef<HTMLInputElement | null>(null)
+
 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -1448,6 +1480,11 @@ export function MapPanel(props: MapPanelProps) {
     }
   }, [symbolMenu, assetsBase, descriptors])
 
+  useEffect(() => {
+    setSymbolSearch('')
+    setSymbolUploadError('')
+  }, [symbolMenu?.id])
+
   // 当前分组的符号异步渲染缩略图：只取当前几何类型 + 当前类别，整组并发后一次性写入缓存。
   // 缩略图保留各符号原始配色，用户按原色辨认；选符号后由 chooseSymbol 把图标色同步到图层。
   useEffect(() => {
@@ -1455,7 +1492,7 @@ export function MapPanel(props: MapPanelProps) {
     const arcgis = arcgisRef.current
     if (!arcgis) return
     let cancelled = false
-    const entries = symbolsForGroup(symbolManifest, symbolMenu.geometry, symbolGroup)
+    const entries = filterSymbolsForGallery(symbolManifest, symbolMenu.geometry, symbolGroup, symbolSearch).slice(0, 150)
     if (entries.length === 0) return
     void Promise.all(
       entries.map(async entry => {
@@ -1482,7 +1519,7 @@ export function MapPanel(props: MapPanelProps) {
     return () => {
       cancelled = true
     }
-  }, [symbolMenu, symbolManifest, symbolGroup, assetsBase])
+  }, [symbolMenu, symbolManifest, symbolGroup, symbolSearch, assetsBase])
 
   // 打开画廊后把当前高亮符号滚动到可视区中央（每个分组只定位一次，不干扰用户后续滚动）。
   useEffect(() => {
@@ -1614,9 +1651,8 @@ export function MapPanel(props: MapPanelProps) {
 
   /**
    * 执行对话工具下发的面板命令（geo_smart_style / geo_attribute_table）。
-   * 命令直接复用面板按钮的同一套实现与状态，因此两个入口实时共享同一份
-   * descriptors —— 工具改样式/开属性表会即时反映到 UI，UI 改动也会被持久化、
-   * 可被 geo_layers 与 geo_status 读到。
+   * 智能制图与面板按钮调用同一个 computeSmartSpec 内核（同一抽样上限、分级算法与构建器），
+   * 产出的 renderer 直接写入 descriptors，与 UI 样式编辑一样持久化并供 geo_layers 读取。
    */
   const runClientCommand = useCallback(
     async (command: ClientCommand): Promise<{ ok: boolean; data?: unknown; error?: GeoError }> => {
@@ -1630,16 +1666,93 @@ export function MapPanel(props: MapPanelProps) {
           return { ok: false, error: { code: 'INVALID_REF', message: '图层尚未加载完成，无法读取字段分布' } }
         }
         try {
-          const result = await computeSmartStyle(entry.layer, command.field, {
-            method: command.method,
-            classes: command.classes,
-          })
-          // 点图层默认统一颜色，不按分类着色；线/面保持分类配色。
-          const renderer = unifyPointRenderer(
-            result.renderer,
-            (entry.layer as any).geometryType,
+          const result = await computeSmartSpecForLayer(
+            entry.layer,
+            {
+              field: command.field,
+              template: command.template,
+              method: command.method,
+              classes: command.classes,
+              rampId: command.rampId,
+              paletteId: command.paletteId,
+              theme: command.theme,
+              reverseRamp: command.reverseRamp,
+              stdDevMultiplier: command.stdDevMultiplier,
+              manualBreaks: command.manualBreaks,
+              roundClasses: command.roundClasses,
+              themeAnchor: command.themeAnchor,
+              themeBandWidth: command.themeBandWidth,
+              normalizationField: command.normalizationField,
+              uniqueLimit: command.uniqueLimit,
+              valueExpression: command.valueExpression,
+              valueExpressionTitle: command.valueExpressionTitle,
+              secondaryField: command.secondaryField,
+              sizeRange: command.sizeRange,
+              sizeMinValue: command.sizeMinValue,
+              sizeMaxValue: command.sizeMaxValue,
+              dotValue: command.dotValue,
+              dotSize: command.dotSize,
+              color: command.color,
+            },
             descriptor.renderer,
+            { arcade: arcgisRef.current?.arcade ?? undefined },
           )
+          const resolvedTpl = result.resolvedTemplate ?? command.template ?? 'color'
+          const effNorm = effectiveNormalizationField(resolvedTpl, command.normalizationField)
+          // 写入面板样本缓存：key 含主字段与划分依据字段，工具改样式后用户在面板继续调参可复用同一抽样。
+          if ((command.field || command.valueExpression) && result.rawValues) {
+            lineSmartSamplesRef.current.set(
+              smartSampleCacheKey(command.layerId, command.field ?? '', command.valueExpression ? undefined : effNorm, command.valueExpression),
+              result.rawValues,
+            )
+          }
+          const classifyMethod = command.method && !['auto', 'unique', 'class-breaks'].includes(command.method)
+            ? command.method as LineSmartMethod
+            : undefined
+          const paramPatch = definedOnly({
+            field: command.field,
+            template: resolvedTpl,
+            method: classifyMethod,
+            classes: command.classes,
+            rampId: command.rampId,
+            paletteId: command.paletteId,
+            theme: command.theme,
+            reverseRamp: command.reverseRamp,
+            stdDevMultiplier: command.stdDevMultiplier,
+            manualBreaks: command.manualBreaks,
+            roundClasses: command.roundClasses,
+            themeAnchor: command.themeAnchor,
+            themeBandWidth: command.themeBandWidth,
+            normalizationField: effNorm,
+            uniqueLimit: command.uniqueLimit,
+            valueExpression: command.valueExpression,
+            valueExpressionTitle: command.valueExpressionTitle,
+            secondaryField: command.secondaryField,
+            sizeRange: command.sizeRange,
+            sizeMinValue: command.sizeMinValue,
+            sizeMaxValue: command.sizeMaxValue,
+            dotValue: command.dotValue,
+            dotSize: command.dotSize,
+            color: command.color,
+          }) as Record<string, unknown>
+          const geomType = String(entry.layer?.geometryType ?? '')
+          if (geomType === 'polyline' || geomType === 'line') {
+            if (resolvedTpl !== 'heatmap') {
+              setLineSmartState(previous => ({
+                ...previous,
+                [command.layerId]: { ...inferLineSmartParams(result.renderer), ...paramPatch } as LineSmartParams,
+              }))
+            }
+          } else if (geomType === 'polygon' || geomType === 'multipolygon' || geomType === 'point' || geomType === 'multipoint') {
+            const geoKind: FeatureSmartGeometry = geomType === 'polygon' || geomType === 'multipolygon' ? 'polygon' : 'point'
+            if (resolvedTpl !== 'heatmap') {
+              setFeatureSmartState(previous => ({
+                ...previous,
+                [command.layerId]: { ...inferFeatureSmartParams(geoKind, result.renderer), ...paramPatch } as FeatureSmartParams,
+              }))
+            }
+          }
+          const renderer = result.renderer
           setDescriptors(previous =>
             previous.map(item =>
               item.id === command.layerId ? { ...item, renderer } : item,
@@ -1649,7 +1762,7 @@ export function MapPanel(props: MapPanelProps) {
             ok: true,
             data: {
               id: command.layerId,
-              field: command.field,
+              ...(command.field ? { field: command.field } : {}),
               renderer,
               stats: result.stats,
             },
@@ -2021,7 +2134,7 @@ export function MapPanel(props: MapPanelProps) {
         }
         setLayerStates(previous => ({ ...previous, [descriptor.id]: { state: 'loading' } }))
         try {
-          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge, viewType, assetsBase })
+          const layer = await buildArcGisLayer(descriptor, { arcgis, bridge, viewType, assetsBase, onRasterError: (message) => setError(message) })
           if (cancelled) {
             layer?.destroy?.()
             return
@@ -2324,23 +2437,44 @@ export function MapPanel(props: MapPanelProps) {
               if (!targetId || !item.patch) continue
               const exists = descriptorsRef.current.some(descriptor => descriptor.id === targetId)
               if (exists) {
-                // 即使 patch 没进入图层签名，也强制重建；真实 loaded/failed 由图层 effect 回执。
-                setReloadTokens(previous => ({ ...previous, [targetId]: (previous[targetId] ?? 0) + 1 }))
+                const patch: Partial<GeoLayerDescriptor> = { ...item.patch }
+                const inPlaceKeys = new Set(['renderer', 'labeling', 'popup', 'popupEnabled', 'opacity', 'visible', 'title', 'legendTitle', 'legendVisible', 'showInLegend', 'metadata'])
+                const needRebuild = Object.keys(patch).some(key => !inPlaceKeys.has(key))
+                if (needRebuild) {
+                  setReloadTokens(previous => ({ ...previous, [targetId]: (previous[targetId] ?? 0) + 1 }))
+                }
+                if (patch.visible !== undefined) {
+                  setHiddenIds(previous => {
+                    const next = new Set(previous)
+                    if (patch.visible === false) next.add(targetId)
+                    else next.delete(targetId)
+                    return next
+                  })
+                }
                 setDescriptors(previous =>
                   previous.map(descriptor =>
                     descriptor.id === targetId
                       ? {
                           ...descriptor,
-                          ...item.patch,
+                          ...patch,
                           metadata: {
                             ...(descriptor.metadata ?? {}),
-                            ...(item.patch?.metadata ?? {}),
-                            pendingAttempt: item.seq,
+                            ...(patch.metadata ?? {}),
+                            ...(needRebuild ? { pendingAttempt: item.seq } : {}),
                           },
                         }
                       : descriptor,
                   ),
                 )
+                if (!needRebuild) {
+                  reportRender({
+                    id: targetId,
+                    role: 'layer',
+                    attempt: item.seq,
+                    state: 'loaded',
+                    note: '样式参数已原地生效（未重建图层）',
+                  })
+                }
               }
               if (!exists) {
                 reportRender({
@@ -2829,7 +2963,7 @@ export function MapPanel(props: MapPanelProps) {
     }
   }
 
-  async function handleFiles(files: FileList | null) {
+  async function handleFiles(files: FileList | File[] | null) {
     if (!files || files.length === 0) return
     setBusy(true)
     setDialogError(null)
@@ -2860,15 +2994,32 @@ export function MapPanel(props: MapPanelProps) {
         // 批量导入时直接加入全部图层，避免提前 return 丢掉同批后续文件。
         if (descriptor.sourceType === 'filegdb') {
           const listing = await bridge.gdbLayers(ref).catch(() => null)
-          if (listing?.ok && (listing.layers?.length ?? 0) > 1) {
+          if (!listing || !listing.ok) {
+            throw new Error(listing?.error?.message || '读取 FileGDB 图层列表失败')
+          }
+          const allLayers = listing.layers ?? []
+          const layerCounts = listing.layerDetails
+            ? Object.fromEntries(listing.layerDetails.map(item => [item.name, item.featureCount]))
+            : undefined
+          const nonEmptyLayers = allLayers.filter(name => (layerCounts?.[name] ?? -1) !== 0)
+          const emptyLayers = allLayers.filter(name => (layerCounts?.[name] ?? -1) === 0)
+          if (allLayers.length > 0 && nonEmptyLayers.length === 0) {
+            throw new Error(`FileGDB 内的图层均为空（不含要素）：${emptyLayers.join('、')}`)
+          }
+          if (allLayers.length > 1) {
             if (fileList.length === 1) {
-              setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
-              setPickedLayers([...listing.layers!])
+              setLayerPick({
+                descriptor,
+                kind: 'filegdb',
+                layers: allLayers,
+                ...(layerCounts ? { layerCounts } : {}),
+              })
+              setPickedLayers(nonEmptyLayers)
               setDialogError(null)
               return
             }
             appendDescriptors(
-              listing.layers!.map(layerName => ({
+              nonEmptyLayers.map(layerName => ({
                 ...descriptor,
                 title: layerName,
                 filegdb: { ...(descriptor.filegdb ?? {}), layerName },
@@ -2887,6 +3038,111 @@ export function MapPanel(props: MapPanelProps) {
     } finally {
       setBusy(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  /** 把带相对路径的文件中属于 .gdb 目录的部分分别打包成 <目录名>.zip。 */
+  async function buildGdbZipsFromPaths(
+    items: Array<{ file: File; path: string }>,
+  ): Promise<{ zips: File[]; outsideFiles: File[] }> {
+    const grouped = new Map<string, Array<{ zipPath: string; file: File }>>()
+    const outsideFiles: File[] = []
+    for (const item of items) {
+      const segments = item.path.replace(/\\/g, '/').split('/').filter(Boolean)
+      const gdbIndex = segments.findIndex(segment => /\.gdb$/i.test(segment))
+      if (gdbIndex < 0) {
+        outsideFiles.push(item.file)
+        continue
+      }
+      const gdbDirName = segments[gdbIndex]!
+      const list = grouped.get(gdbDirName) ?? []
+      list.push({ zipPath: segments.slice(gdbIndex).join('/'), file: item.file })
+      grouped.set(gdbDirName, list)
+    }
+    const zips: File[] = []
+    for (const [gdbDirName, files] of grouped) {
+      const entries: Record<string, Uint8Array> = {}
+      for (const entry of files) {
+        entries[entry.zipPath] = new Uint8Array(await entry.file.arrayBuffer())
+      }
+      const zipped = zipSync(entries)
+      const zipBuffer = zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength) as ArrayBuffer
+      zips.push(new File([zipBuffer], `${gdbDirName}.zip`, { type: 'application/zip' }))
+    }
+    return { zips, outsideFiles }
+  }
+
+  /** 统一上传框拖拽：支持直接拖入 .gdb 文件夹（自动递归打包）与普通空间文件。 */
+  async function handleDropzoneDrop(dataTransfer: DataTransfer) {
+    type DropEntry = {
+      name?: string
+      isFile?: boolean
+      isDirectory?: boolean
+      file?: (success: (file: File) => void, error?: (err: unknown) => void) => void
+      createReader?: () => {
+        readEntries: (success: (entries: DropEntry[]) => void, error?: (err: unknown) => void) => void
+      }
+    }
+
+    const readFileFromEntry = (entry: DropEntry) =>
+      new Promise<File | null>(resolve => {
+        if (!entry.file) return resolve(null)
+        entry.file(file => resolve(file), () => resolve(null))
+      })
+
+    const walkEntry = async (entry: DropEntry, prefix: string, out: Array<{ file: File; path: string }>) => {
+      const currentPath = prefix ? `${prefix}/${entry.name ?? ''}` : (entry.name ?? '')
+      if (entry.isFile) {
+        const file = await readFileFromEntry(entry)
+        if (file) out.push({ file, path: currentPath })
+        return
+      }
+      if (!entry.isDirectory || !entry.createReader) return
+      const reader = entry.createReader()
+      for (;;) {
+        const batch = await new Promise<DropEntry[]>(resolve => reader!.readEntries(resolve, () => resolve([])))
+        if (batch.length === 0) break
+        for (const child of batch) await walkEntry(child, currentPath, out)
+      }
+    }
+
+    setBusy(true)
+    setDialogError(null)
+    try {
+      const items = dataTransfer.items ? Array.from(dataTransfer.items) : []
+      const roots: DropEntry[] = []
+      for (const item of items) {
+        const getter = (item as unknown as { webkitGetAsEntry?: () => DropEntry | null }).webkitGetAsEntry
+        const entry = typeof getter === 'function' ? getter.call(item) : null
+        if (entry) roots.push(entry)
+      }
+
+      const looseFiles: File[] = []
+      const walked: Array<{ file: File; path: string }> = []
+      if (roots.length > 0) {
+        for (const root of roots) {
+          if (root.isDirectory) await walkEntry(root, root.name ?? '', walked)
+          else if (root.isFile) {
+            const file = await readFileFromEntry(root)
+            if (file) looseFiles.push(file)
+          }
+        }
+      } else {
+        looseFiles.push(...Array.from(dataTransfer.files ?? []))
+      }
+
+      const { zips, outsideFiles } = await buildGdbZipsFromPaths(walked)
+      const spatialOutside = outsideFiles.filter(file => /\.(zip|tif|tiff|cog|geojson|json|csv)$/i.test(file.name))
+      const combined = [...looseFiles, ...zips, ...spatialOutside]
+      if (combined.length === 0) {
+        setDialogError('未识别到可加载的数据：请拖入 .gdb 文件夹、.gdb.zip 或空间数据文件')
+        setBusy(false)
+        return
+      }
+      await handleFiles(combined)
+    } catch (cause) {
+      setDialogError(errorText(cause))
+      setBusy(false)
     }
   }
 
@@ -2919,9 +3175,11 @@ export function MapPanel(props: MapPanelProps) {
       descriptors.push(descriptor)
     }
     appendDescriptors(descriptors)
-    // 清空 layerPick 状态，但不关闭弹框——用户可能还想继续浏览工作区加载更多数据
     setLayerPick(null)
     setPickedLayers([])
+    // 从“从文件添加”进入的子图层选择：点击添加即完成本次导入，直接关闭弹窗；
+    // 从“工作区”进入时保留弹框，方便继续浏览并添加更多数据。
+    if (dialog === 'file') setDialog('none')
   }
 
   async function addUrl() {
@@ -3247,8 +3505,17 @@ export function MapPanel(props: MapPanelProps) {
       if (descriptor.sourceType === 'filegdb') {
         const listing = await bridge.gdbLayers(descriptor.ref).catch(() => null)
         if (listing?.ok && (listing.layers?.length ?? 0) > 1) {
-          setLayerPick({ descriptor, kind: 'filegdb', layers: listing.layers! })
-          setPickedLayers([...listing.layers!])
+          const layerCounts = listing.layerDetails
+            ? Object.fromEntries(listing.layerDetails.map(item => [item.name, item.featureCount]))
+            : undefined
+          const nonEmptyLayers = listing.layers!.filter(name => (layerCounts?.[name] ?? -1) !== 0)
+          setLayerPick({
+            descriptor,
+            kind: 'filegdb',
+            layers: listing.layers!,
+            ...(layerCounts ? { layerCounts } : {}),
+          })
+          setPickedLayers(nonEmptyLayers)
           return
         }
       }
@@ -3380,9 +3647,18 @@ export function MapPanel(props: MapPanelProps) {
     if (cached.template === 'location' && (rt === 'simple' || rt === undefined)) return inferred
     if (cached.template === 'unique' && rt !== 'unique-value') return inferred
     if ((cached.template === 'color' || cached.template === 'size') && rt !== 'class-breaks') return inferred
+    if (cached.template === 'color-size' && rt !== 'class-breaks') return inferred
+    if (cached.template === 'unique-size' && rt !== 'unique-value') return inferred
+    if (cached.template === 'dot-density' && rt !== 'dot-density') return inferred
+    if (cached.valueExpression) {
+      if (!item.renderer || (item.renderer.type !== 'unique-value' && item.renderer.type !== 'class-breaks') || item.renderer.valueExpression !== cached.valueExpression) {
+        return inferred
+      }
+    }
     if (
       cached.field &&
-      (item.renderer?.type === 'unique-value' || item.renderer?.type === 'class-breaks') &&
+      !cached.valueExpression &&
+      (item.renderer?.type === 'unique-value' || item.renderer?.type === 'class-breaks' || item.renderer?.type === 'dot-density') &&
       item.renderer.field !== cached.field
     ) {
       return inferred
@@ -3390,18 +3666,109 @@ export function MapPanel(props: MapPanelProps) {
     return cached
   }
 
-  /** 应用线智能制图参数：采样值已缓存时同步纯函数重算，否则查询一次字段样本。 */
+  const updateDescriptorFields = (id: string, patch: Partial<GeoLayerDescriptor>) => {
+    setDescriptors(previous => previous.map(d => (d.id === id ? { ...d, ...patch } : d)))
+  }
+
+  const updateRendererFields = (id: string, patch: Record<string, unknown>) => {
+    setDescriptors(previous =>
+      previous.map(d => (d.id === id && d.renderer ? { ...d, renderer: { ...d.renderer, ...patch } as GeoRendererSpec } : d)),
+    )
+  }
+
+  const patchSmartParamsFor = (item: GeoLayerDescriptor, patch: Record<string, unknown>, isLine: boolean, geometry: FeatureSmartGeometry | 'line') => {
+    if (isLine) setLineSmartState(previous => ({ ...previous, [item.id]: { ...lineParamsFor(item), ...patch } }))
+    else setFeatureSmartState(previous => ({ ...previous, [item.id]: { ...featureParamsFor(item, geometry as FeatureSmartGeometry), ...patch } }))
+  }
+
+  /** 应用线智能制图参数：采样值已缓存时同步纯函数重算，否则查询一次字段或 Arcade 表达式样本（含手动断点校验）。 */
   const runLineSmart = (item: GeoLayerDescriptor, next: LineSmartParams) => {
-    setLineSmartState(previous => ({ ...previous, [item.id]: next }))
-    if (next.template === 'location' || !next.field) {
-      applyLineRendererSpec(item.id, buildLineSmartRenderer(next, [], item.renderer))
+    // field 与 valueExpression 严格互斥：表达式存在时不携带 field，反之清除表达式字段。
+    const cleanParams: LineSmartParams = next.valueExpression?.trim()
+      ? { ...next, valueExpression: next.valueExpression.trim(), field: undefined, normalizationField: undefined }
+      : { ...next, field: next.field || undefined, valueExpression: undefined, valueExpressionTitle: undefined }
+    const effNorm = cleanParams.valueExpression ? undefined : effectiveNormalizationField(cleanParams.template, cleanParams.normalizationField)
+    const effectiveParams: LineSmartParams = { ...cleanParams, normalizationField: effNorm }
+    setLineSmartState(previous => ({ ...previous, [item.id]: effectiveParams }))
+    const clearManualError = () =>
+      setManualBreakErrors(previous => {
+        if (!(item.id in previous)) return previous
+        const nextMap = { ...previous }
+        delete nextMap[item.id]
+        return nextMap
+      })
+    if (next.template === 'dot-density' && !effectiveParams.field?.trim()) {
+      clearManualError()
+      setNotice('点密度模板需要指定数值字段（field），当前未提供可用字段，已保持当前样式不变')
+      return
+    }
+    const hasTarget = Boolean(effectiveParams.field || effectiveParams.valueExpression)
+    if (
+      next.template === 'location' ||
+      next.template === 'heatmap' ||
+      !hasTarget
+    ) {
+      clearManualError()
+      applyLineRendererSpec(
+        item.id,
+        computeSmartSpecFromSample({
+          geometry: 'line',
+          field: effectiveParams.valueExpression ? undefined : effectiveParams.field,
+          valueExpression: effectiveParams.valueExpression,
+          rawValues: [],
+          params: effectiveParams,
+          existing: item.renderer,
+        }),
+      )
       return
     }
     const layer = layersRef.current.get(item.id)?.layer
-    const sampleKey = `${item.id}:${next.field}`
+    const sampleKey = smartSampleCacheKey(item.id, effectiveParams.field ?? '', effNorm, effectiveParams.valueExpression)
+    const needsSecondary = Boolean(next.secondaryField) && (next.template === 'color-size' || next.template === 'unique-size')
+    let secondarySamplesForBuild: unknown[] | undefined = next.secondarySamples
+    const applyWithValues = (values: unknown[]): boolean => {
+      let paramsForBuild = secondarySamplesForBuild !== undefined ? { ...effectiveParams, secondarySamples: secondarySamplesForBuild } : effectiveParams
+      if (effectiveParams.method === 'manual' && effectiveParams.manualBreaks === undefined) {
+        const derived = computeLineBreaks(values, effectiveParams.classes ?? DEFAULT_CLASSES, 'equal-interval')
+          .slice(0, -1)
+          .map(b => b.max)
+        paramsForBuild = { ...paramsForBuild, manualBreaks: derived }
+        setLineSmartState(previous => ({ ...previous, [item.id]: paramsForBuild }))
+      }
+      if (paramsForBuild.method === 'manual') {
+        const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        if (!nums.length) {
+          setManualBreakErrors(previous => ({ ...previous, [item.id]: '手动分级样本为空，当前样式未修改' }))
+          return false
+        }
+        const minV = Math.min(...nums)
+        const maxV = Math.max(...nums)
+        if (minV !== maxV) {
+          const msg = validateManualBreaks(paramsForBuild.manualBreaks, minV, maxV)
+          if (msg) {
+            setManualBreakErrors(previous => ({ ...previous, [item.id]: msg }))
+            return false
+          }
+        }
+      }
+      clearManualError()
+      applyLineRendererSpec(
+        item.id,
+        computeSmartSpecFromSample({
+          geometry: 'line',
+          field: effectiveParams.valueExpression ? undefined : effectiveParams.field,
+          valueExpression: effectiveParams.valueExpression,
+          rawValues: values,
+          params: paramsForBuild,
+          existing: item.renderer,
+        }),
+      )
+      return true
+    }
+
     const cachedValues = lineSmartSamplesRef.current.get(sampleKey)
-    if (cachedValues) {
-      applyLineRendererSpec(item.id, buildLineSmartRenderer(next, cachedValues, item.renderer))
+    if (cachedValues && (!needsSecondary || secondarySamplesForBuild !== undefined)) {
+      applyWithValues(cachedValues)
       return
     }
     if (!layer) {
@@ -3411,15 +3778,23 @@ export function MapPanel(props: MapPanelProps) {
     const seq = (lineSmartSeqRef.current[item.id] ?? 0) + 1
     lineSmartSeqRef.current[item.id] = seq
     setLineSmartLoading(previous => ({ ...previous, [item.id]: true }))
-    queryLineFieldValues(layer, next.field)
-      .then(values => {
+    const primaryPromise: Promise<unknown[]> = effectiveParams.valueExpression
+      ? sampleArcadeExpressionValues(layer, effectiveParams.valueExpression, arcgisRef.current?.arcade).then(r => r.values)
+      : queryLineFieldValues(layer, effectiveParams.field ?? '', effNorm)
+    const secondaryPromise: Promise<unknown[] | undefined> = needsSecondary && next.secondaryField
+      ? (secondarySamplesForBuild ? Promise.resolve(secondarySamplesForBuild) : queryLineFieldValues(layer, next.secondaryField))
+      : Promise.resolve(undefined)
+    Promise.all([primaryPromise, secondaryPromise])
+      .then(([values, secValues]) => {
         lineSmartSamplesRef.current.set(sampleKey, values)
+        secondarySamplesForBuild = secValues ?? secondarySamplesForBuild
         if (lineSmartSeqRef.current[item.id] !== seq) return
-        applyLineRendererSpec(item.id, buildLineSmartRenderer(next, values, item.renderer))
+        applyWithValues(values)
       })
       .catch(err => {
         if (lineSmartSeqRef.current[item.id] !== seq) return
-        setError(`智能制图读取字段「${next.field}」失败：${err instanceof Error ? err.message : String(err)}`)
+        const label = effectiveParams.valueExpression ? `表达式「${effectiveParams.valueExpression}」` : `字段「${effectiveParams.field}」`
+        setError(`智能制图读取${label}失败：${err instanceof Error ? err.message : String(err)}`)
       })
       .finally(() => {
         if (lineSmartSeqRef.current[item.id] !== seq) return
@@ -3435,170 +3810,192 @@ export function MapPanel(props: MapPanelProps) {
     return fallback
   }
 
-  /** 模板卡片缩略预览（SVG 线型示意，参照 MapViewer 选取样式卡片）。 */
-  const lineCardPreview = (template: LineSmartTemplate, params: LineSmartParams) => {
-    const dash = (value?: string) =>
-      value === 'dash'
-        ? '6 3.5'
-        : value === 'dot'
-          ? '1.5 3'
-          : value === 'dash-dot'
-            ? '5 2.5 1.5 2.5'
-            : value === 'long-dash'
-              ? '11 3.5'
-              : value === 'long-dash-dot'
-                ? '10 3 2 3'
-                : value === 'short-dash'
-                  ? '3 2.5'
-                  : value === 'short-dot'
-                    ? '1 2'
-                    : undefined
-    const da = dash(params.lineStyle)
-    const lines: any[] = []
-    const line = (y: number, stroke: string, sw: number, key: number) =>
-      createElement('path', {
-        key,
-        d: `M6 ${y} C 32 ${y - 3}, 68 ${y + 3}, 114 ${y}`,
-        fill: 'none',
-        stroke,
-        strokeWidth: sw,
-        strokeLinecap: 'round',
-        ...(da ? { strokeDasharray: da } : {}),
-      })
-
-    if (template === 'location') {
-      const w = Math.max(1, Math.min(7, params.baseWidth ?? 2))
-      lines.push(line(23, params.color ?? '#0f766e', w, 0))
-    } else if (template === 'color') {
-      let anchors = (LINE_COLOR_RAMPS.find(r => r.id === params.rampId) ?? LINE_COLOR_RAMPS[0]!).colors
-      if (params.theme === 'low-to-high') anchors = [...anchors].reverse()
-      const colors = params.theme === 'diverging' ? sampleColorRamp(DIVERGING_RAMP_COLORS, 4) : sampleColorRamp(anchors, 4)
-      colors.forEach((c, i) => lines.push(line(9 + i * 9.5, c, 4, i)))
-    } else if (template === 'size') {
-      const thinToThick = (params.theme ?? 'high-to-low') === 'high-to-low'
-      const widths = [1.2, 2.6, 4.4, 6.8]
-      if (!thinToThick) widths.reverse()
-      const c = params.color ?? '#0f766e'
-      widths.forEach((w, i) => lines.push(line(8 + i * 10, c, w, i)))
-    } else {
-      const colors = (LINE_UNIQUE_PALETTES.find(p => p.id === params.paletteId) ?? LINE_UNIQUE_PALETTES[0]!).colors
-      for (let i = 0; i < 4; i++) lines.push(line(9 + i * 9.5, colors[i]!, 3.4, i))
+  /** 点/面智能制图参数与当前 renderer 一致性校验。 */
+  const featureParamsFor = (item: GeoLayerDescriptor, geometry: FeatureSmartGeometry): FeatureSmartParams => {
+    const cached = featureSmartState[item.id]
+    const inferred = inferFeatureSmartParams(geometry, item.renderer)
+    const rt = item.renderer?.type
+    if (rt === 'heatmap' || cached?.template === 'heatmap') return inferred
+    if (!cached) return inferred
+    if (cached.template === 'location' && (rt === 'simple' || rt === undefined)) return inferred
+    if (cached.template === 'unique' && rt !== 'unique-value') return inferred
+    if ((cached.template === 'color' || cached.template === 'size') && rt !== 'class-breaks') return inferred
+    if (cached.template === 'color-size' && rt !== 'class-breaks') return inferred
+    if (cached.template === 'unique-size' && rt !== 'unique-value') return inferred
+    if (cached.template === 'dot-density' && rt !== 'dot-density') return inferred
+    if (geometry === 'polygon' && (cached.template === 'size')) return inferred
+    if (cached.valueExpression) {
+      if (!item.renderer || (item.renderer.type !== 'unique-value' && item.renderer.type !== 'class-breaks') || item.renderer.valueExpression !== cached.valueExpression) {
+        return inferred
+      }
     }
-    return createElement('svg', { viewBox: '0 0 120 46', width: '100%', height: 46, 'aria-hidden': true }, ...lines)
+    if (
+      cached.field &&
+      !cached.valueExpression &&
+      (item.renderer?.type === 'unique-value' || item.renderer?.type === 'class-breaks' || item.renderer?.type === 'dot-density') &&
+      item.renderer.field !== cached.field
+    ) {
+      return inferred
+    }
+    return cached
   }
 
-  /** 线图层智能制图面板：选择属性 → 选取样式模板卡片 → 当前模板样式选项（实时生效）。 */
-  const renderLineSmartMapping = (item: GeoLayerDescriptor) => {
-    const styleable = STYLEABLE_COLOR.has(item.sourceType)
+  /** 应用点/面智能制图参数：与 runLineSmart 同一采样键、表达式互斥、归一化与手动断点校验语义。 */
+  const runFeatureSmart = (item: GeoLayerDescriptor, geometry: FeatureSmartGeometry, next: FeatureSmartParams) => {
+    const cleanParams: FeatureSmartParams = next.valueExpression?.trim()
+      ? { ...next, valueExpression: next.valueExpression.trim(), field: undefined, normalizationField: undefined }
+      : { ...next, field: next.field || undefined, valueExpression: undefined, valueExpressionTitle: undefined }
+    const effNorm = cleanParams.valueExpression ? undefined : effectiveNormalizationField(cleanParams.template, cleanParams.normalizationField)
+    const effectiveParams: FeatureSmartParams = { ...cleanParams, normalizationField: effNorm }
+    setFeatureSmartState(previous => ({ ...previous, [item.id]: effectiveParams }))
+    const clearManualError = () =>
+      setManualBreakErrors(previous => {
+        if (!(item.id in previous)) return previous
+        const nextMap = { ...previous }
+        delete nextMap[item.id]
+        return nextMap
+      })
+    if (next.template === 'heatmap') {
+      clearManualError()
+      applyLineRendererSpec(
+        item.id,
+        computeSmartSpecFromSample({
+          geometry,
+          field: effectiveParams.field,
+          valueExpression: undefined,
+          rawValues: [],
+          params: geometry === 'point' ? effectiveParams : { ...effectiveParams, template: 'location' },
+          existing: item.renderer,
+        }),
+      )
+      return
+    }
+    if (next.template === 'dot-density' && !effectiveParams.field?.trim()) {
+      clearManualError()
+      setNotice('点密度模板需要指定数值字段（field），当前未提供可用字段，已保持当前样式不变')
+      return
+    }
+    const hasTarget = Boolean(effectiveParams.field || effectiveParams.valueExpression)
+    if (
+      next.template === 'location' ||
+      !hasTarget ||
+      (geometry === 'polygon' && next.template === 'size')
+    ) {
+      clearManualError()
+      applyLineRendererSpec(
+        item.id,
+        computeSmartSpecFromSample({
+          geometry,
+          field: effectiveParams.valueExpression ? undefined : effectiveParams.field,
+          valueExpression: effectiveParams.valueExpression,
+          rawValues: [],
+          params: effectiveParams,
+          existing: item.renderer,
+        }),
+      )
+      return
+    }
     const layer = layersRef.current.get(item.id)?.layer
-    const params = lineParamsFor(item)
-    const fieldOptions = layer
-      ? listLineMappingFields(layer)
-      : (layerFields[item.id] ?? []).map(f => ({ name: f.name, alias: f.alias, numeric: false }))
-    const currentFieldOpt = fieldOptions.find(f => f.name === params.field)
-    const isNumericField = params.field
-      ? (currentFieldOpt ? currentFieldOpt.numeric : layer ? fieldKindOf(layer, params.field) === 'numeric' : false)
-      : false
-    const fieldSelected = Boolean(params.field)
-
-    const templates: Array<{ id: LineSmartTemplate; title: string }> = [
-      { id: 'location', title: '位置(单一符号)' },
-    ]
-    if (fieldSelected && isNumericField) {
-      templates.push({ id: 'color', title: '计数和数量(颜色)' }, { id: 'size', title: '计数和数量(大小)' })
-    } else if (fieldSelected && !isNumericField) {
-      templates.push({ id: 'unique', title: '类型(唯一值符号)' })
-    }
-    // 若当前缓存模板对字段类型不适用（如刚切换字段类型），显示层保证高亮合法卡片。
-    const activeTemplate: LineSmartTemplate = templates.some(t => t.id === params.template)
-      ? params.template
-      : 'location'
-    const activeTitle = templates.find(t => t.id === activeTemplate)?.title ?? '位置(单一符号)'
-
-    const handleFieldChange = (fieldName: string) => {
-      if (!fieldName) {
-        runLineSmart(item, { ...params, field: undefined, template: 'location' })
-        return
+    const sampleKey = smartSampleCacheKey(item.id, effectiveParams.field ?? '', effNorm, effectiveParams.valueExpression)
+    const needsSecondary = Boolean(next.secondaryField) && (next.template === 'color-size' || next.template === 'unique-size')
+    let secondarySamplesForBuild: unknown[] | undefined = next.secondarySamples
+    const applyWithValues = (values: unknown[]): boolean => {
+      let paramsForBuild = secondarySamplesForBuild !== undefined ? { ...effectiveParams, secondarySamples: secondarySamplesForBuild } : effectiveParams
+      if (effectiveParams.method === 'manual' && effectiveParams.manualBreaks === undefined) {
+        const derived = computeLineBreaks(values, effectiveParams.classes ?? DEFAULT_CLASSES, 'equal-interval')
+          .slice(0, -1)
+          .map(b => b.max)
+        paramsForBuild = { ...paramsForBuild, manualBreaks: derived }
+        setFeatureSmartState(previous => ({ ...previous, [item.id]: paramsForBuild }))
       }
-      const opt = fieldOptions.find(f => f.name === fieldName)
-      const numeric = opt ? opt.numeric : layer ? fieldKindOf(layer, fieldName) === 'numeric' : false
-      const nextTemplate: LineSmartTemplate = numeric ? 'color' : 'unique'
-      const next: LineSmartParams =
-        params.field === fieldName && params.template !== 'location'
-          ? { ...params, field: fieldName }
-          : {
-              ...params,
-              field: fieldName,
-              template: nextTemplate,
-              valueColors: undefined,
-              // 切到数值字段时色带方向默认高到低（深→浅两端），切到分类字段恢复实线宽度合理默认。
-              theme: params.theme === 'diverging' ? 'high-to-low' : params.theme,
-            }
-      runLineSmart(item, next)
-    }
-
-    const patchParams = (patch: Partial<LineSmartParams>) => {
-      // 单一符号且当前为 CIM 符号：仅把本次改动的参数同步到 CIM 细调参数，不重建/覆盖其它 CIM 属性。
-      if (activeTemplate === 'location' && item.renderer?.type === 'simple' && item.renderer.symbol?.cimRef) {
-        const nextRenderer = patchCimLocationRenderer(item.renderer, patch, 'line')
-        if (nextRenderer) {
-          applyLineRendererSpec(item.id, nextRenderer)
-          return
+      if (paramsForBuild.method === 'manual') {
+        const nums = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        if (!nums.length) {
+          setManualBreakErrors(previous => ({ ...previous, [item.id]: '手动分级样本为空，当前样式未修改' }))
+          return false
+        }
+        const minV = Math.min(...nums)
+        const maxV = Math.max(...nums)
+        if (minV !== maxV) {
+          const msg = validateManualBreaks(paramsForBuild.manualBreaks, minV, maxV)
+          if (msg) {
+            setManualBreakErrors(previous => ({ ...previous, [item.id]: msg }))
+            return false
+          }
         }
       }
-      const next = { ...params, ...patch }
-      runLineSmart(item, next)
+      clearManualError()
+      applyLineRendererSpec(
+        item.id,
+        computeSmartSpecFromSample({
+          geometry,
+          field: effectiveParams.valueExpression ? undefined : effectiveParams.field,
+          valueExpression: effectiveParams.valueExpression,
+          rawValues: values,
+          params: paramsForBuild,
+          existing: item.renderer,
+        }),
+      )
+      return true
     }
 
-    const numRow = (
-      key: string,
-      label: string,
-      value: number,
-      opts: { min: number; max: number; step: number; unit?: string; title?: string },
-      onChange: (v: number) => void,
-    ) =>
-      createElement(
-        'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field-ctl' },
-          createElement('input', {
-            type: 'range',
-            className: 'dsh-geo-cim-range',
-            value: String(value),
-            min: opts.min,
-            max: opts.max,
-            step: opts.step,
-            disabled: !styleable || Boolean(lineSmartLoading[item.id]),
-            title: opts.title ?? label,
-            onChange: (event: { target: { value: string } }) => onChange(Number(event.target.value)),
-          }),
-          createElement(CimNumberField, {
-            value,
-            min: opts.min,
-            max: opts.max,
-            step: opts.step,
-            unit: opts.unit,
-            title: opts.title ?? label,
-            disabled: !styleable,
-            onChange,
-          }),
-        ),
-      )
+    const cachedValues = lineSmartSamplesRef.current.get(sampleKey)
+    if (cachedValues && (!needsSecondary || secondarySamplesForBuild !== undefined)) {
+      applyWithValues(cachedValues)
+      return
+    }
+    if (!layer) {
+      setError('图层尚未加载完成，暂时无法生成智能制图样式')
+      return
+    }
+    const seq = (lineSmartSeqRef.current[item.id] ?? 0) + 1
+    lineSmartSeqRef.current[item.id] = seq
+    setLineSmartLoading(previous => ({ ...previous, [item.id]: true }))
+    const primaryPromise: Promise<unknown[]> = effectiveParams.valueExpression
+      ? sampleArcadeExpressionValues(layer, effectiveParams.valueExpression, arcgisRef.current?.arcade).then(r => r.values)
+      : queryLineFieldValues(layer, effectiveParams.field ?? '', effNorm)
+    const secondaryPromise: Promise<unknown[] | undefined> = needsSecondary && next.secondaryField
+      ? (secondarySamplesForBuild ? Promise.resolve(secondarySamplesForBuild) : queryLineFieldValues(layer, next.secondaryField))
+      : Promise.resolve(undefined)
+    Promise.all([primaryPromise, secondaryPromise])
+      .then(([values, secValues]) => {
+        lineSmartSamplesRef.current.set(sampleKey, values)
+        secondarySamplesForBuild = secValues ?? secondarySamplesForBuild
+        if (lineSmartSeqRef.current[item.id] !== seq) return
+        applyWithValues(values)
+      })
+      .catch(err => {
+        if (lineSmartSeqRef.current[item.id] !== seq) return
+        const label = effectiveParams.valueExpression ? `表达式「${effectiveParams.valueExpression}」` : `字段「${effectiveParams.field}」`
+        setError(`智能制图读取${label}失败：${err instanceof Error ? err.message : String(err)}`)
+      })
+      .finally(() => {
+        if (lineSmartSeqRef.current[item.id] !== seq) return
+        setLineSmartLoading(previous => ({ ...previous, [item.id]: false }))
+      })
+  }
 
-    const selectRow = (
-      key: string,
-      label: string,
-      value: string,
-      options: Array<{ value: string; label: string }>,
-      onChange: (v: string) => void,
-    ) =>
+  const previewBreaks = [0, 1, 2, 3].map(i => ({ min: i * 25, max: (i + 1) * 25 }))
+  const previewDomain = { min: 0, max: 100, mean: 50, stdDev: 20 }
+
+  /** 主题下拉（6 个 GeoScene 中文主题名；旧 low-to-high / diverging 当前生效时保留兼容选项）。 */
+  const smartThemeSelectRow = (
+    item: GeoLayerDescriptor,
+    params: LineSmartParams | FeatureSmartParams,
+    onPatch: (patch: any) => void,
+    disabled: boolean,
+    key: string,
+  ) => {
+    const current = params.theme ?? 'high-to-low'
+    const legacy = current === 'low-to-high' || current === 'diverging' ? current : null
+    const currentOpt = NUMERIC_THEME_OPTIONS.find(o => o.value === current)
+    return createElement(
+      'div',
+      { className: 'dsh-geo-cim-field', key, style: { flexDirection: 'column', alignItems: 'stretch', gap: 4 } },
       createElement(
         'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+        { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        createElement('span', { className: 'dsh-geo-cim-field-label' }, '主题'),
         createElement(
           'div',
           { className: 'dsh-geo-cim-field-ctl' },
@@ -3606,35 +4003,867 @@ export function MapPanel(props: MapPanelProps) {
             'select',
             {
               className: 'dsh-geo-input dsh-geo-cim-select',
-              value,
-              disabled: !styleable,
-              title: label,
-              onChange: (event: { target: { value: string } }) => onChange(event.target.value),
+              value: current,
+              disabled,
+              title: currentOpt?.hint ?? (legacy === 'diverging' ? '兼容旧冷暖发散主题' : legacy === 'low-to-high' ? '兼容旧低到高主题' : '选择数值主题'),
+              'aria-label': '数值主题',
+              onChange: (e: { target: { value: string } }) => {
+                const v = e.target.value as LineSmartTheme
+                onPatch({ theme: v, themeAnchor: v === 'high-to-low' ? undefined : params.themeAnchor })
+              },
             },
-            ...options.map(opt => createElement('option', { key: opt.value, value: opt.value }, opt.label)),
+            ...NUMERIC_THEME_OPTIONS.map(o => createElement('option', { key: o.value, value: o.value, title: o.hint }, o.label)),
+            legacy === 'low-to-high' ? createElement('option', { key: 'low-to-high', value: 'low-to-high', title: '兼容旧主题：低到高' }, '低到高（旧主题兼容）') : null,
+            legacy === 'diverging' ? createElement('option', { key: 'diverging', value: 'diverging', title: '兼容旧主题：冷暖发散' }, '冷暖发散（旧主题兼容）') : null,
           ),
         ),
-      )
+      ),
+      currentOpt ? createElement('p', { className: 'dsh-geo-ls-hint', style: { paddingLeft: 2 } }, currentOpt.hint) : null,
+    )
+  }
 
-    const colorRow = (key: string, label: string, value: string, onPick: (v: string) => void) =>
+  const smartNumRow = (
+    key: string,
+    label: string,
+    value: number,
+    opts: { min: number; max: number; step: number; unit?: string; title?: string },
+    onChange: (v: number) => void,
+    disabled: boolean,
+  ) =>
+    createElement(
+      'div',
+      { className: 'dsh-geo-cim-field', key },
+      createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
       createElement(
         'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+        { className: 'dsh-geo-cim-field-ctl' },
+        createElement('input', {
+          type: 'range',
+          className: 'dsh-geo-cim-range',
+          value: String(value),
+          min: opts.min,
+          max: opts.max,
+          step: opts.step,
+          disabled,
+          title: opts.title ?? label,
+          onChange: (e: { target: { value: string } }) => onChange(Number(e.target.value)),
+        }),
+        createElement(CimNumberField, {
+          value,
+          min: opts.min,
+          max: opts.max,
+          step: opts.step,
+          unit: opts.unit,
+          title: opts.title ?? label,
+          disabled,
+          onChange,
+        }),
+      ),
+    )
+
+  const smartNumRowBound = (
+    sliderDisabled: boolean,
+    _numberDisabled: boolean,
+  ) => (
+    key: string,
+    label: string,
+    value: number,
+    opts: { min: number; max: number; step: number; unit?: string; title?: string },
+    onChange: (v: number) => void,
+  ) => smartNumRow(key, label, value, opts, onChange, sliderDisabled)
+
+  const smartSelectRow = (
+    key: string,
+    label: string,
+    value: string,
+    options: Array<{ value: string; label: string }>,
+    onChange: (v: string) => void,
+    disabled: boolean,
+  ) =>
+    createElement(
+      'div',
+      { className: 'dsh-geo-cim-field', key },
+      createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-field-ctl' },
+        createElement(
+          'select',
+          {
+            className: 'dsh-geo-input dsh-geo-cim-select',
+            value,
+            disabled,
+            title: label,
+            onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+          },
+          ...options.map(opt => createElement('option', { key: opt.value, value: opt.value }, opt.label)),
+        ),
+      ),
+    )
+
+  const smartColorRow = (key: string, label: string, value: string, onPick: (v: string) => void, disabled: boolean) =>
+    createElement(
+      'div',
+      { className: 'dsh-geo-cim-field', key },
+      createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-field-ctl dsh-geo-ls-color-ctl' },
+        createElement('span', { className: 'dsh-geo-cim-hex' }, value.toUpperCase()),
+        createElement(ColorPickerField, { color: hexInputColor(value, '#0f766e'), disabled, title: label, onChange: onPick }),
+      ),
+    )
+
+  /** 当前色带预览 + 图库入口 + 翻转按钮（翻转与直方图双向同步 reverseRamp）。 */
+  const rampToolbarRow = (
+    item: GeoLayerDescriptor,
+    params: LineSmartParams | FeatureSmartParams,
+    onPatch: (patch: any) => void,
+    disabled: boolean,
+    key: string,
+  ) => {
+    const colors = themeColorsForBreaks(previewBreaks, params, previewDomain)
+    return createElement(
+      'div',
+      { key, style: { display: 'flex', alignItems: 'center', gap: 6 } },
+      createElement('div', {
+        style: { flex: 1, height: 16, borderRadius: 3, border: '1px solid var(--geo-border)', background: `linear-gradient(90deg, ${colors.join(',')})` },
+        title: `当前色带预览${params.reverseRamp ? '（已翻转）' : ''}`,
+      }),
+      createElement('button', {
+        type: 'button',
+        className: `dsh-geo-mini${params.reverseRamp ? ' is-active' : ''}`,
+        style: {
+          fontSize: 11,
+          padding: '2px 6px',
+          borderColor: params.reverseRamp ? 'var(--glb-accent, #0f766e)' : undefined,
+          color: params.reverseRamp ? 'var(--glb-accent, #0f766e)' : undefined,
+        },
+        disabled,
+        'aria-pressed': Boolean(params.reverseRamp),
+        title: '翻转色带颜色（作用到分级颜色与直方图）',
+        onClick: () => onPatch({ reverseRamp: !params.reverseRamp }),
+      }, '⇅ 翻转'),
+    )
+  }
+
+  /** 内联平铺滚动色带/色板选择（替代原弹框图库）。 */
+  const inlineColorRampGallery = (
+    params: LineSmartParams | FeatureSmartParams,
+    mode: 'color' | 'palette',
+    patchParams: (patch: any) => void,
+    key: string,
+  ) =>
+    createElement(ColorRampGallery, {
+      key,
+      mode,
+      selectedId: mode === 'color' ? params.rampId : params.paletteId,
+      reverseRamp: Boolean(params.reverseRamp),
+      onSelect: ramp => {
+        if (mode === 'color') {
+          const nextTheme = params.theme === 'diverging'
+            ? (ramp.type === 'diverging' ? 'above-below' : 'high-to-low')
+            : params.theme
+          patchParams({ rampId: ramp.id, theme: nextTheme })
+        } else {
+          patchParams({ paletteId: ramp.id, paletteColors: ramp.colors, valueColors: undefined })
+        }
+      },
+      onFlipRamp: mode === 'color' ? () => patchParams({ reverseRamp: !params.reverseRamp }) : undefined,
+    })
+
+  /** 展开当前图层的内联符号样式参数并平滑滚动到参数编辑区。 */
+  const openAndScrollSymbolStyleParams = (layerId: string) => {
+    setSymbolStyleParamsOpen(previous => ({ ...previous, [layerId]: true }))
+    setCimBlocksOpen({ stroke: true, marker: true, fill: true })
+    setLineSmartOptsOpen(true)
+    const runScroll = () => {
+      const el = styleParamsRefs.current.get(layerId)
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+    }
+    if (typeof setTimeout === 'function') setTimeout(runScroll, 40)
+  }
+
+  const themeAnchorControls = (
+    params: LineSmartParams | FeatureSmartParams,
+    sampleNumbers: number[],
+    onPatch: (patch: any) => void,
+    disabled: boolean,
+  ): any[] => {
+    if (!themeUsesAnchor(params.theme)) return []
+    const stats = numericStatsOf(sampleNumbers)
+    const minV = stats ? stats.min : 0
+    const maxV = stats ? stats.max : 100
+    const span = Math.max(1e-6, maxV - minV)
+    const anchor = params.themeAnchor ?? stats?.mean ?? (minV + maxV) / 2
+    const out = [
+      smartNumRow('theme-anchor', '参考值', Number(anchor.toFixed(4)), { min: minV, max: maxV, step: span / 100, title: '主题参考值（默认样本均值）' }, v => onPatch({ themeAnchor: v }), disabled),
+    ]
+    if (params.theme === 'center') {
+      const bw = params.themeBandWidth ?? 0.5 * (stats?.stdDev ?? span / 8)
+      out.push(smartNumRow('theme-band', '半宽范围', Number(bw.toFixed(4)), { min: 0, max: span * 2, step: span / 200, title: 'center 主题高亮半宽（默认 0.5×标准差）' }, v => onPatch({ themeBandWidth: Math.max(0, v) }), disabled))
+    }
+    return out
+  }
+
+  const initialManualCuts = (item: GeoLayerDescriptor, values: unknown[], classes: number): number[] => {
+    if (item.renderer?.type === 'class-breaks' && item.renderer.field) {
+      const infos = item.renderer.classBreakInfos ?? []
+      if (infos.length > 1) return infos.slice(0, -1).map(i => i.max)
+    }
+    return computeLineBreaks(values, classes, 'equal-interval').slice(0, -1).map(b => b.max)
+  }
+
+  /** 分级方法、标准差倍数与手动断点输入（按需求去掉分级数、分类值取整与划分依据控件）。 */
+  const classificationCoreControls = (
+    item: GeoLayerDescriptor,
+    params: LineSmartParams | FeatureSmartParams,
+    onPatch: (patch: any) => void,
+    disabled: boolean,
+    rawSampleValues: unknown[],
+    labelPrefix: string,
+  ): any[] => {
+    const method = params.method ?? 'natural-breaks'
+    const numericSample = rawSampleValues.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    const cls = clampClasses(params.classes)
+    const out: any[] = [
+      smartSelectRow(
+        `${labelPrefix}-method`,
+        '分级方法',
+        method,
+        SMART_CLASSIFY_METHOD_OPTIONS.map(o => ({ value: o.value, label: o.label })),
+        v => {
+          const nextMethod = v as LineSmartMethod
+          if (nextMethod === 'manual') {
+            const cuts = initialManualCuts(item, rawSampleValues, cls)
+            setManualBreakDrafts(prev => {
+              const nextDrafts = { ...prev }
+              delete nextDrafts[item.id]
+              return nextDrafts
+            })
+            onPatch({ method: 'manual', manualBreaks: cuts })
+          } else {
+            onPatch({ method: nextMethod })
+          }
+        },
+        disabled,
+      ),
+    ]
+    if (method === 'std-dev') {
+      out.push(smartSelectRow(
+        `${labelPrefix}-std-mult`,
+        '标准差倍数',
+        String(params.stdDevMultiplier ?? 1),
+        [{ value: '0.5', label: '0.5 × σ' }, { value: '1', label: '1 × σ（默认）' }, { value: '2', label: '2 × σ' }],
+        v => onPatch({ stdDevMultiplier: Number(v) }),
+        disabled,
+      ))
+    }
+    if (method === 'manual') {
+      const draft = manualBreakDrafts[item.id] ?? (params.manualBreaks ?? []).join(', ')
+      const errorText = manualBreakErrors[item.id]
+      out.push(createElement(
+        'div',
+        { key: `${labelPrefix}-manual-box`, style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 0' } },
+        createElement('span', { className: 'dsh-geo-cim-field-label', style: { width: 'auto' } }, '手动断点（逗号或空格分隔，严格递增）'),
+        createElement('textarea', {
+          className: 'dsh-geo-input',
+          value: draft,
+          rows: 2,
+          disabled,
+          placeholder: '例如：10, 50, 100（可含首尾 min/max）',
+          'aria-label': '手动分级断点',
+          style: { width: '100%', fontSize: 11, resize: 'vertical', boxSizing: 'border-box' },
+          onChange: (e: { target: { value: string } }) => {
+            const text = e.target.value
+            setManualBreakDrafts(prev => ({ ...prev, [item.id]: text }))
+            const tokens = text.split(/[\s,，;；]+/).map(s => s.trim()).filter(Boolean)
+            const parsed = tokens.map(t => Number(t))
+            const minV = numericSample.length ? Math.min(...numericSample) : Number.NaN
+            const maxV = numericSample.length ? Math.max(...numericSample) : Number.NaN
+            const err = !numericSample.length
+              ? '样本尚未加载完成，当前样式未修改'
+              : minV === maxV
+                ? '样本最大值与最小值相等，无需手动断点'
+                : validateManualBreaks(parsed, minV, maxV)
+            if (err) {
+              setManualBreakErrors(prev => ({ ...prev, [item.id]: err }))
+            } else {
+              setManualBreakErrors(prev => {
+                const nextErr = { ...prev }
+                delete nextErr[item.id]
+                return nextErr
+              })
+              onPatch({ method: 'manual', manualBreaks: parsed })
+            }
+          },
+        }),
+        errorText
+          ? createElement('span', { role: 'alert', style: { fontSize: 11, color: '#dc2626', lineHeight: 1.4 } }, errorText)
+          : createElement('span', { className: 'dsh-geo-ls-hint' }, '修改实时生效；输入非法（乱序、NaN、超界）时保留当前生效样式。'),
+      ))
+    }
+    return out
+  }
+
+  /** 分级色块列表：点击色块在该行下方展开内联修改样式面板（颜色 + 共用符号样式参数）。 */
+  const breakSwatchListControls = (item: GeoLayerDescriptor, keyPrefix: string): any[] => {
+    const r = item.renderer?.type === 'class-breaks' ? item.renderer : null
+    const infos = r?.classBreakInfos ?? []
+    if (!r || infos.length === 0) return []
+    const fmt = (n: number) => (Number.isFinite(n) ? Number(n.toFixed(3)) : n)
+    const applyBreakColor = (index: number, color: string) => {
+      const cur = item.renderer?.type === 'class-breaks' ? item.renderer : null
+      if (!cur?.classBreakInfos) return
+      const next = cur.classBreakInfos.map((b, i) => (i === index ? { ...b, color } : b))
+      applyLineRendererSpec(item.id, { ...cur, unifiedColor: undefined, classBreakInfos: next })
+    }
+    return [
+      createElement(
+        'div',
+        { className: 'dsh-geo-cb-swatch-list', key: `${keyPrefix}-cb-swatches` },
+        createElement('span', { className: 'dsh-geo-cim-field-label', style: { width: 'auto' } }, '分级色块（点击色块在下方修改颜色与符号参数）'),
+        ...infos.map((info, index) => {
+          const swKey = `${item.id}:cb:${index}`
+          const active = activeSwatchEditor === swKey
+          const label = info.label ?? `${fmt(info.min)} - ${fmt(info.max)}`
+          return createElement(
+            'div',
+            { className: 'dsh-geo-uv-item', key: `${swKey}-${index}` },
+            createElement(
+              'div',
+              { className: 'dsh-geo-cb-swatch-row' },
+              createElement('button', {
+                type: 'button',
+                className: `dsh-geo-inline-swatch-btn${active ? ' is-active' : ''}`,
+                style: { background: info.color },
+                title: `点击修改分级「${label}」的颜色与样式`,
+                'aria-label': `分级色块 ${label}`,
+                'aria-expanded': active,
+                onClick: () => setActiveSwatchEditor(prev => (prev === swKey ? null : swKey)),
+              }),
+              createElement('span', { className: 'dsh-geo-cb-swatch-label', title: label }, label),
+              createElement('span', { className: 'dsh-geo-cb-swatch-hex' }, info.color.toUpperCase()),
+            ),
+            active
+              ? renderStyleEditor(item, {
+                  color: info.color,
+                  onPickColor: c => applyBreakColor(index, c),
+                  title: label,
+                  onClose: () => setActiveSwatchEditor(null),
+                })
+              : null,
+          )
+        }),
+      ),
+    ]
+  }
+
+  const histogramControl = (
+    item: GeoLayerDescriptor,
+    params: LineSmartParams | FeatureSmartParams,
+    isLine: boolean,
+    geometry: FeatureSmartGeometry | undefined,
+    rawSampleValues: unknown[],
+    onPatch: (patch: any) => void,
+    key: string,
+  ) => {
+    const infos = item.renderer?.type === 'class-breaks' && item.renderer.field === params.field ? item.renderer.classBreakInfos ?? [] : []
+    const numbers = rawSampleValues.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    const fallbackMin = numbers.length ? Math.min(...numbers) : infos[0]?.min ?? 0
+    const fallbackMax = numbers.length ? Math.max(...numbers) : infos[infos.length - 1]?.max ?? 1
+    const lo = infos[0] ? Math.min(infos[0].min, infos[0].max) : fallbackMin
+    const hi = infos.length ? infos[infos.length - 1]!.max : fallbackMax
+    const selectedThemeRamp =
+      params.theme === 'above-below'
+        ? (getColorRamp(params.rampId)?.type === 'diverging' ? getColorRamp(params.rampId)!.colors : DIVERGING_RAMP_COLORS)
+        : (getColorRamp(params.rampId)?.type !== 'qualitative' ? getColorRamp(params.rampId)?.colors : undefined)
+    const baseRampColors = params.theme === 'diverging' ? DIVERGING_RAMP_COLORS : selectedThemeRamp
+    const stats = numericStatsOf(numbers)
+    return createElement(StyleHistogram, {
+      key,
+      values: numbers,
+      min: lo > fallbackMin || hi < fallbackMax ? lo : fallbackMin,
+      max: lo > fallbackMin || hi < fallbackMax ? hi : fallbackMax,
+      anchor: params.themeAnchor ?? stats?.mean ?? (fallbackMin + fallbackMax) / 2,
+      showAnchor: themeUsesAnchor(params.theme),
+      rampColors: baseRampColors,
+      rampId: params.rampId,
+      reverseRamp: Boolean(params.reverseRamp),
+      onChangeRange: (nextMin: number, nextMax: number) => {
+        if (item.renderer?.type !== 'class-breaks') return
+        // 始终从未裁剪的完整分级出发裁剪，避免对已裁剪结果二次叠加形成单边棘轮。
+        // __histogramBaseSpec 为非枚举属性，不影响 JSON.stringify/renderSig/deepEqual；其它参数重算会生成新 renderer 对象自然失效。
+        const current = item.renderer as GeoRendererSpec & { __histogramBaseSpec?: GeoRendererSpec }
+        const fullSpec =
+          current.__histogramBaseSpec && current.__histogramBaseSpec.type === 'class-breaks'
+            ? current.__histogramBaseSpec
+            : item.renderer
+        const cropped = applyClassBreaksRange(fullSpec, nextMin, nextMax)
+        if (cropped !== fullSpec) {
+          Object.defineProperty(cropped, '__histogramBaseSpec', { value: fullSpec, enumerable: false, configurable: true })
+        }
+        applyLineRendererSpec(item.id, cropped)
+      },
+      onResetRange: () => {
+        const validNums = rawSampleValues.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        if (validNums.length > 0) {
+          const nextSpec = computeSmartSpecFromSample({
+            geometry: isLine ? 'line' : geometry ?? 'point',
+            field: params.field,
+            rawValues: rawSampleValues,
+            params: { ...params, template: 'color' },
+            existing: item.renderer,
+          })
+          if (nextSpec.type === 'class-breaks') applyLineRendererSpec(item.id, nextSpec)
+          return
+        }
+        // 刷新/重开面板后内存样本缓存为空：绝不用空样本把分级覆盖成 simple；走既有抽样入口重查恢复完整分级。
+        if (typeof runLineSmart !== 'undefined' && typeof runFeatureSmart !== 'undefined' && params.field) {
+          if (isLine) runLineSmart(item, { ...params, template: 'color' } as LineSmartParams)
+          else runFeatureSmart(item, geometry ?? 'point', { ...params, template: 'color' } as FeatureSmartParams)
+        }
+      },
+      onChangeAnchor: (v: number) => onPatch({ themeAnchor: v }),
+      onFlipRamp: () => onPatch({ reverseRamp: !params.reverseRamp }),
+    })
+  }
+
+  const legendControlsFor = (item: GeoLayerDescriptor): any[] => [
+    createElement(
+      'div',
+      { className: 'dsh-geo-cim-field', key: 'legend-title-row' },
+      createElement('span', { className: 'dsh-geo-cim-field-label' }, '图例标题'),
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-field-ctl' },
+        createElement('input', {
+          type: 'text',
+          className: 'dsh-geo-input dsh-geo-cim-select',
+          value: item.legendTitle ?? '',
+          placeholder: `${item.title ?? '图层'}（默认标题）`,
+          title: '图例标题（留空回退图层名称或「图例」）',
+          'aria-label': '图例标题',
+          onChange: (e: { target: { value: string } }) => updateDescriptorFields(item.id, { legendTitle: e.target.value || undefined }),
+        }),
+      ),
+    ),
+    createElement(
+      'label',
+      { key: 'legend-visible-row', style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, padding: '4px 0', cursor: 'pointer', color: 'var(--geo-fg)' } },
+      createElement('input', {
+        type: 'checkbox',
+        checked: item.legendVisible === true,
+        'aria-label': '在地图上显示图例',
+        onChange: (e: { target: { checked: boolean } }) => updateDescriptorFields(item.id, { legendVisible: e.target.checked }),
+      }),
+      '在地图上显示图例',
+      createElement('span', { style: { fontSize: 10, color: 'var(--geo-desc)' } }, item.legendVisible ? '' : '（默认关闭）'),
+    ),
+  ]
+
+  const fallbackControlsFor = (item: GeoLayerDescriptor, isClassBreaks: boolean, disabled: boolean) => {
+    const r = item.renderer
+    if (r?.type !== 'unique-value' && r?.type !== 'class-breaks') return null
+    return createElement(
+      'details',
+      { key: 'default-fallback-block', className: 'dsh-geo-cim-block', style: { marginTop: 4, padding: '4px 6px' } },
+      createElement('summary', { style: { cursor: 'pointer', fontSize: 11.5, fontWeight: 600 } }, isClassBreaks ? '显示不含值或超出范围的要素' : '显示不含值的要素'),
+      createElement(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 } },
+        createElement(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, cursor: 'pointer' } },
+          createElement('input', {
+            type: 'checkbox',
+            checked: r.showDefault !== false,
+            disabled,
+            onChange: (e: { target: { checked: boolean } }) => updateRendererFields(item.id, { showDefault: e.target.checked }),
+          }),
+          isClassBreaks ? '显示不含值或超出范围的要素' : '显示不含值的要素',
+        ),
+        smartColorRow('default-color', '兜底颜色', r.defaultColor ?? '#94a3b8', v => updateRendererFields(item.id, { defaultColor: v }), disabled),
         createElement(
           'div',
-          { className: 'dsh-geo-cim-field-ctl dsh-geo-ls-color-ctl' },
-          createElement('span', { className: 'dsh-geo-cim-hex' }, value.toUpperCase()),
-          createElement('input', {
-            type: 'color',
-            className: 'dsh-geo-color',
-            value: hexInputColor(value, '#0f766e'),
-            disabled: !styleable,
-            title: label,
-            onChange: (event: { target: { value: string } }) => onPick(event.target.value),
-          }),
+          { className: 'dsh-geo-cim-field' },
+          createElement('span', { className: 'dsh-geo-cim-field-label' }, '标注'),
+          createElement('div', { className: 'dsh-geo-cim-field-ctl' },
+            createElement('input', {
+              type: 'text',
+              className: 'dsh-geo-input dsh-geo-cim-select',
+              value: r.defaultLabel ?? '其他',
+              disabled,
+              'aria-label': '不含值标注',
+              onChange: (e: { target: { value: string } }) => updateRendererFields(item.id, { defaultLabel: e.target.value }),
+            }),
+          ),
         ),
+        createElement(
+          'label',
+          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, cursor: 'pointer' } },
+          createElement('input', {
+            type: 'checkbox',
+            checked: r.includeDefaultInLegend !== false,
+            onChange: (e: { target: { checked: boolean } }) => updateRendererFields(item.id, { includeDefaultInLegend: e.target.checked }),
+          }),
+          '包含在图例中',
+        ),
+      ),
+    )
+  }
+
+  const uniqueListAndFallback = (
+    item: GeoLayerDescriptor,
+    params: LineSmartParams | FeatureSmartParams,
+    isLine: boolean,
+    geometry: FeatureSmartGeometry | 'line',
+    sampleVals: unknown[],
+    patchParams: (patch: any) => void,
+    keyPrefix: string,
+  ): any[] => {
+    const r = item.renderer?.type === 'unique-value' && item.renderer.field === params.field ? item.renderer : null
+    const currentValues = r?.values ?? []
+    const countOf = (value: string | number): number => {
+      const target = String(value)
+      return sampleVals.reduce<number>((sum, v) => (v !== null && v !== undefined && String(v) === target ? sum + 1 : sum), 0)
+    }
+    const totalDistinct = new Set(sampleVals.filter(v => v !== null && v !== undefined && v !== '').map(v => String(v))).size
+
+    const writeValues = (nextValues: Array<{ value: string | number; color: string; label?: string }>, cachePatch: Record<string, unknown>, clearUnified = false) => {
+      if (!r) return
+      const fresh = item.renderer?.type === 'unique-value' ? item.renderer : r
+      applyLineRendererSpec(item.id, { ...fresh, ...(clearUnified ? { unifiedColor: undefined } : {}), values: nextValues })
+      patchSmartParamsFor(item, cachePatch, isLine, geometry)
+    }
+
+    const rows = currentValues.map((v, index) => {
+      const hidden = isUniqueValueHidden(r?.hiddenValues, v.value)
+      const move = (delta: -1 | 1) => {
+        const target = index + delta
+        if (target < 0 || target >= currentValues.length) return
+        const next = [...currentValues]
+        const tmp = next[index]!
+        next[index] = next[target]!
+        next[target] = tmp
+        writeValues(next, {
+          valueOrder: next.map(entry => entry.value),
+          valueColors: Object.fromEntries(next.map(entry => [String(entry.value), entry.color])),
+          valueLabels: { ...(params.valueLabels ?? {}), ...Object.fromEntries(next.map(entry => [String(entry.value), entry.label ?? String(entry.value)])) },
+        })
+      }
+      const swKey = `${item.id}:uv:${uniqueValueKey(v.value)}`
+      const swActive = activeSwatchEditor === swKey
+      const applyColor = (color: string) => {
+        const next = currentValues.map((entry, i) => (i === index ? { ...entry, color } : entry))
+        writeValues(next, { valueColors: { ...(params.valueColors ?? {}), [String(v.value)]: color } }, true)
+      }
+      return createElement(
+        'div',
+        { className: 'dsh-geo-uv-item', key: `${uniqueValueKey(v.value)}-${index}` },
+        createElement(
+        'div',
+        { className: 'dsh-geo-ls-uv-row', style: { flexWrap: 'wrap', gap: 4, opacity: hidden ? 0.6 : 1 } },
+        createElement('input', {
+          type: 'checkbox',
+          checked: !hidden,
+          disabled: !r,
+          title: '取消勾选后该值不写入渲染器分类，归入「其他」兜底符号',
+          'aria-label': `显示分类 ${String(v.value)}`,
+          onChange: (e: { target: { checked: boolean } }) => {
+            if (!r) return
+            const nextHidden: Record<string, boolean> = { ...(r.hiddenValues ?? {}) }
+            if (e.target.checked) delete nextHidden[uniqueValueKey(v.value)]
+            else nextHidden[uniqueValueKey(v.value)] = true
+            updateRendererFields(item.id, { hiddenValues: nextHidden })
+            patchSmartParamsFor(item, { hiddenValues: nextHidden }, isLine, geometry)
+          },
+        }),
+        createElement('button', {
+          type: 'button',
+          className: `dsh-geo-inline-swatch-btn dsh-geo-ls-uv-color-picker${swActive ? ' is-active' : ''}`,
+          style: { background: v.color },
+          title: `点击在下方修改「${v.label ?? v.value}」颜色与样式`,
+          'aria-label': `修改色块 ${String(v.value)}`,
+          'aria-expanded': swActive,
+          onClick: () => setActiveSwatchEditor(prev => (prev === swKey ? null : swKey)),
+        }),
+        createElement('input', {
+          type: 'text',
+          className: 'dsh-geo-input dsh-geo-ls-uv-label',
+          value: v.label ?? String(v.value),
+          title: `类别原值：${String(v.value)}（可直接编辑图例标签）`,
+          'aria-label': `分类标签 ${String(v.value)}`,
+          style: { height: 22, fontSize: 11, padding: '1px 5px', minWidth: 60 },
+          onChange: (e: { target: { value: string } }) => {
+            const label = e.target.value
+            const next = currentValues.map((entry, i) => (i === index ? { ...entry, label } : entry))
+            writeValues(next, { valueLabels: { ...(params.valueLabels ?? {}), [String(v.value)]: label } })
+          },
+        }),
+        createElement('span', { className: 'dsh-geo-ls-uv-count', title: `原值 ${String(v.value)} · 样本频次` }, `${String(v.value)}${countOf(v.value) > 0 ? ` (${countOf(v.value)})` : ''}`),
+        createElement('button', {
+          type: 'button',
+          className: 'dsh-geo-icon-btn',
+          disabled: index === 0,
+          title: '上移该分类',
+          'aria-label': `上移 ${String(v.value)}`,
+          style: { padding: '0 3px', fontSize: 11 },
+          onClick: () => move(-1),
+        }, '↑'),
+        createElement('button', {
+          type: 'button',
+          className: 'dsh-geo-icon-btn',
+          disabled: index === currentValues.length - 1,
+          title: '下移该分类',
+          'aria-label': `下移 ${String(v.value)}`,
+          style: { padding: '0 3px', fontSize: 11 },
+          onClick: () => move(1),
+        }, '↓'),
+        ),
+        swActive
+          ? renderStyleEditor(item, {
+              color: hexInputColor(v.color, '#0f766e'),
+              onPickColor: applyColor,
+              title: String(v.label ?? v.value),
+              onClose: () => setActiveSwatchEditor(null),
+            })
+          : null,
       )
+    })
+
+    return [
+      createElement(
+        'div',
+        { className: 'dsh-geo-cim-field', key: `${keyPrefix}-uv-list-wrap`, style: { alignItems: 'flex-start', flexDirection: 'column', gap: 4 } },
+        createElement(
+          'span',
+          { className: 'dsh-geo-cim-field-label', style: { width: 'auto' } },
+          `值列表（勾选显示 · 色块改色 · 标签可编辑 · 排序${totalDistinct > currentValues.length ? ` · 共 ${totalDistinct} 类，显示 ${currentValues.length} 类` : ''}）`,
+        ),
+        createElement(
+          'div',
+          { className: 'dsh-geo-ls-uv-list' },
+          ...(rows.length ? rows : [createElement('span', { className: 'dsh-geo-style-empty', key: 'empty', style: { padding: 4 } }, '暂无分类值')]),
+        ),
+        createElement('p', { className: 'dsh-geo-ls-hint' }, '取消勾选后该值落入「其他」兜底符号（写入 UniqueValueRenderer.defaultSymbol）。'),
+        createElement(
+          'div',
+          { className: 'dsh-geo-ls-uv-row', style: { width: '100%', borderTop: '1px dashed var(--geo-border)', paddingTop: 5, marginTop: 2 } },
+          createElement(ColorPickerField, {
+            color: hexInputColor(r?.defaultColor, '#94a3b8'),
+            className: 'dsh-geo-ls-uv-color-picker',
+            disabled: r?.showDefault === false,
+            title: '其他（未匹配值）颜色',
+            onChange: (value: string) => updateRendererFields(item.id, { defaultColor: value }),
+          }),
+          createElement('input', {
+            type: 'text',
+            className: 'dsh-geo-input dsh-geo-ls-uv-label',
+            value: r?.defaultLabel ?? '其他',
+            disabled: r?.showDefault === false,
+            title: r?.showDefault === false ? '当前已关闭显示不含值的要素' : '其他（未匹配值）标注',
+            'aria-label': '其他兜底标注',
+            style: { height: 22, fontSize: 11, padding: '1px 5px' },
+            onChange: (e: { target: { value: string } }) => updateRendererFields(item.id, { defaultLabel: e.target.value }),
+          }),
+          createElement('span', { className: 'dsh-geo-ls-uv-count' }, r?.showDefault === false ? '（已隐藏）' : '其他（未匹配值）'),
+        ),
+      ),
+      fallbackControlsFor(item, false, false),
+    ]
+  }
+
+  /** 线图层智能制图面板。 */
+  /** 计算字段/表达式的属性类型（date 单独成类，表达式记为 expr 与数值模板同组推荐）。 */
+  const attributeKindOfField = (layer: any, fieldName: string): AttributeKind => {
+    if (layer) {
+      const k = fieldMappingKindOf(layer, fieldName)
+      if (k === 'numeric') return 'numeric'
+      if (k === 'date') return 'date'
+      return 'categorical'
+    }
+    return 'categorical'
+  }
+
+  /** 有序属性对应的属性类型数组（最多前 3 个，供模板推荐矩阵使用）。 */
+  const attributeKindsForParams = (
+    layer: any,
+    params: { field?: string; valueExpression?: string; secondaryField?: string },
+  ): AttributeKind[] => {
+    const kinds: AttributeKind[] = []
+    if (params.valueExpression?.trim()) kinds.push('expr')
+    else if (params.field?.trim()) kinds.push(attributeKindOfField(layer, params.field))
+    if (params.secondaryField?.trim() && kinds.length < 3) kinds.push(attributeKindOfField(layer, params.secondaryField))
+    return kinds
+  }
+  /** 「智能制图」标题行：标题后带说明图标，中文介绍在悬停/聚焦时以浮动气泡显示（不再内联展开）。 */
+  const renderSmartMappingHeader = (geometryLabel: string, loading: boolean, showHeatmapTip: boolean) =>
+    createElement(
+      'div',
+      { className: 'dsh-geo-ls-head' },
+      createElement(
+        'span',
+        { className: 'dsh-geo-ls-head-title' },
+        createElement('span', null, '智能制图'),
+        createElement(
+          'span',
+          {
+            className: 'dsh-geo-ls-info-tip',
+            tabIndex: 0,
+            role: 'button',
+            'aria-label': '智能制图说明',
+          },
+          createElement(
+            'svg',
+            { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, 'aria-hidden': true },
+            createElement('circle', { cx: 8, cy: 8, r: 6.3 }),
+            createElement('line', { x1: 8, y1: 7.2, x2: 8, y2: 11.4, strokeLinecap: 'round' }),
+            createElement('circle', { cx: 8, cy: 4.6, r: 0.9, fill: 'currentColor', stroke: 'none' }),
+          ),
+          createElement(
+            'span',
+            { className: 'dsh-geo-ls-info-bubble', role: 'tooltip' },
+            `选择要映射的字段以获取更多${geometryLabel}样式；不选字段时使用单一符号。${showHeatmapTip ? '点图层也可在选字段后使用「热点图」按点密度渲染。' : ''}选择字段后下方显示推荐样式卡片与样式选项。`,
+          ),
+        ),
+      ),
+      loading ? createElement('span', { className: 'dsh-geo-ls-loading' }, '正在计算样式…') : null,
+    )
+
+  /** 双变量模板（颜色和大小 / 类型和大小）的第二属性与大小范围控件。 */
+  const secondarySizeControls = (
+    geometryKey: 'point' | 'line' | 'polygon',
+    params: LineSmartParams | FeatureSmartParams,
+    fieldOptions: Array<{ name: string; alias: string; numeric: boolean; kind?: string }>,
+    patchParams: (patch: any) => void,
+    disabled: boolean,
+    prefix: string,
+  ): any[] => {
+    const numRow = smartNumRowBound(disabled, !disabled)
+    const defaultRange: [number, number] = geometryKey === 'point' ? [6, 28] : [1, 10]
+    const range: [number, number] = params.sizeRange ?? defaultRange
+    const numericFields = fieldOptions.filter(f => f.numeric)
+    const out: any[] = [
+      smartSelectRow(
+        `${prefix}-sec-field`,
+        '大小字段',
+        params.secondaryField ?? '',
+        [
+          { value: '', label: numericFields.length ? '选择第 2 属性（数值字段）' : '暂无其他数值字段' },
+          ...numericFields.map(f => ({ value: f.name, label: `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''}` })),
+        ],
+        v => patchParams({ secondaryField: v || undefined, sizeMinValue: undefined, sizeMaxValue: undefined, secondarySamples: undefined }),
+        disabled,
+      ),
+    ]
+    if (geometryKey === 'polygon') {
+      out.push(createElement('p', { key: `${prefix}-poly-note`, className: 'dsh-geo-ls-hint' }, '面图层按面积缩放大小易引起误读，仅映射颜色/分类；如需面要素密度可视化建议选用「点密度」模板。'))
+      return out
+    }
+    out.push(
+      numRow(
+        `${prefix}-size-min`,
+        '最小符号大小',
+        range[0],
+        { min: 0.5, max: 50, step: 0.5, unit: '像素', title: '大小视觉变量像素下限（minSize）' },
+        v => patchParams({ sizeRange: [v, Math.max(v, range[1])] }),
+      ),
+      numRow(
+        `${prefix}-size-max`,
+        '最大符号大小',
+        range[1],
+        { min: 1, max: 80, step: 1, unit: '像素', title: '大小视觉变量像素上限（maxSize）' },
+        v => patchParams({ sizeRange: [Math.min(v, range[0]), v] }),
+      ),
+    )
+    return out
+  }
+
+  /** 点密度选项控件组。 */
+  const dotDensityOptionControls = (
+    fieldOptions: Array<{ name: string; alias: string; numeric: boolean; kind?: string }>,
+    params: { field?: string; color?: string; dotValue?: number; dotSize?: number },
+    patchParams: (patch: any) => void,
+    colorRow: (key: string, label: string, value: string, onPick: (v: string) => void) => any,
+    numRow: (key: string, label: string, value: number, opts: { min: number; max: number; step: number; unit?: string; title?: string }, onChange: (v: number) => void) => any,
+    selectRow: (key: string, label: string, value: string, options: Array<{ value: string; label: string }>, onChange: (v: string) => void) => any,
+    prefix: string,
+  ): any[] => {
+    const numericFields = fieldOptions.filter(f => f.numeric)
+    return [
+      selectRow(`${prefix}-dot-field`, '点密度字段', params.field ?? '', [
+        { value: '', label: '选择数值字段（必填）' },
+        ...numericFields.map(f => ({ value: f.name, label: `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''}` })),
+      ], v => patchParams({ field: v || undefined, valueExpression: undefined })),
+      colorRow(`${prefix}-dot-color`, '点颜色', params.color ?? '#2563eb', v => patchParams({ color: v })),
+      numRow(`${prefix}-dot-value`, '每个点代表', params.dotValue ?? 1, { min: 0.1, max: 10000000, step: 1, title: '每个点代表的数值（dotValue 必须大于 0）' }, v => {
+        if (Number.isFinite(v) && v > 0) patchParams({ dotValue: v })
+      }),
+      numRow(`${prefix}-dot-size`, '点大小', params.dotSize ?? 2, { min: 1, max: 10, step: 0.5, unit: '像素', title: '点大小 dotSize（1–10 像素）' }, v => patchParams({ dotSize: Math.max(1, Math.min(10, v)) })),
+      createElement('p', { key: `${prefix}-dot-hint`, className: 'dsh-geo-ls-hint' }, '点密度图例将显示「每个点代表 X」；面与点图层均可用，数值越大点越稀疏。'),
+    ]
+  }
+
+  const renderLineSmartMapping = (item: GeoLayerDescriptor) => {
+    const styleable = STYLEABLE_COLOR.has(item.sourceType)
+    const layer = layersRef.current.get(item.id)?.layer
+    const params = lineParamsFor(item)
+    const fieldOptions = layer
+      ? listLineMappingFields(layer)
+      : (layerFields[item.id] ?? []).map(f => ({ name: f.name, alias: f.alias, numeric: false, kind: undefined as string | undefined, type: f.type ?? '' }))
+    const fieldSelected = Boolean(params.field || params.valueExpression)
+    const attrKinds = attributeKindsForParams(layer, params)
+
+    const templates: Array<{ id: LineSmartTemplate; title: string }> = recommendTemplates('line', attrKinds)
+      .map(t => ({ id: t.id as LineSmartTemplate, title: t.title }))
+    if (!templates.some(t => t.id === params.template)) {
+      templates.push({ id: params.template, title: SMART_TEMPLATE_TITLES[params.template] })
+    }
+    const activeTemplate: LineSmartTemplate = templates.some(t => t.id === params.template) ? params.template : 'location'
+    const activeTitle = templates.find(t => t.id === activeTemplate)?.title ?? '位置(单一符号)'
+
+    const handleFieldChange = (fieldName: string) => {
+      if (!fieldName) {
+        runLineSmart(item, { ...params, field: undefined, valueExpression: undefined, valueExpressionTitle: undefined, secondaryField: undefined, normalizationField: undefined, template: 'location' })
+        return
+      }
+      const opt = fieldOptions.find(f => f.name === fieldName)
+      const numeric = opt ? opt.numeric : layer ? fieldKindOf(layer, fieldName) === 'numeric' : false
+      const nextTemplate: LineSmartTemplate = params.field === fieldName && !params.valueExpression && params.template !== 'location'
+        ? params.template
+        : numeric ? 'color' : 'unique'
+      runLineSmart(item, {
+        ...params,
+        field: fieldName,
+        valueExpression: undefined,
+        valueExpressionTitle: undefined,
+        template: nextTemplate,
+        valueColors: undefined,
+        valueOrder: undefined,
+        valueLabels: undefined,
+        normalizationField: undefined,
+      })
+    }
+
+    const patchParams = (patch: Partial<LineSmartParams>) => {
+      if (activeTemplate === 'location' && item.renderer?.type === 'simple' && item.renderer.symbol?.cimRef) {
+        const nextRenderer = patchCimLocationRenderer(item.renderer, patch, 'line')
+        if (nextRenderer) {
+          applyLineRendererSpec(item.id, nextRenderer)
+          return
+        }
+      }
+      runLineSmart(item, { ...params, ...patch })
+    }
+
+    const numRow = smartNumRowBound(!styleable || Boolean(lineSmartLoading[item.id]), styleable)
+    const selectRow = (key: string, label: string, value: string, options: Array<{ value: string; label: string }>, onChange: (v: string) => void) =>
+      smartSelectRow(key, label, value, options, onChange, !styleable)
+    const colorRow = (key: string, label: string, value: string, onPick: (v: string) => void) =>
+      smartColorRow(key, label, value, onPick, !styleable)
 
     const transparencyRow = numRow(
       'ls-transparency',
@@ -3651,506 +4880,180 @@ export function MapPanel(props: MapPanelProps) {
       v => patchParams({ baseWidth: v }),
     )
 
+    const effNorm = effectiveNormalizationField(params.template, params.normalizationField)
+    const sampleKey = params.field || params.valueExpression
+      ? smartSampleCacheKey(item.id, params.field ?? '', params.valueExpression ? undefined : effNorm, params.valueExpression)
+      : ''
+    const rawSampleVals = sampleKey ? lineSmartSamplesRef.current.get(sampleKey) ?? [] : []
+    const sampleNumbers = rawSampleVals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+
     let optionControls: any[] = []
     if (activeTemplate === 'location') {
+      optionControls = [colorRow('ls-color', '颜色', params.color ?? '#0f766e', v => patchParams({ color: v })), baseWidthRow, transparencyRow]
+    } else if (activeTemplate === 'color' || activeTemplate === 'color-size') {
       optionControls = [
-        colorRow('ls-color', '颜色', params.color ?? '#0f766e', v => patchParams({ color: v })),
+        inlineColorRampGallery(params, 'color', patchParams, 'ls-color-ramp-gallery'),
+        rampToolbarRow(item, params, patchParams, !styleable, 'ls-ramp-toolbar'),
+        smartThemeSelectRow(item, params, patchParams, !styleable, 'ls-theme'),
+        ...themeAnchorControls(params, sampleNumbers, patchParams, !styleable),
+        ...classificationCoreControls(item, params, patchParams, !styleable || Boolean(lineSmartLoading[item.id]), rawSampleVals, '颜色'),
+        ...breakSwatchListControls(item, 'ls-color'),
+        histogramControl(item, params, true, undefined, rawSampleVals, patchParams, 'ls-histogram'),
+        ...(activeTemplate === 'color-size' ? secondarySizeControls('line', params, fieldOptions, patchParams, !styleable, 'ls-cs') : []),
         baseWidthRow,
         transparencyRow,
-      ]
-    } else if (activeTemplate === 'color') {
-      const rampBar = (id: string, label: string, colors: string[]) => {
-        const isDivergingBtn = id === '__diverging'
-        const active = isDivergingBtn ? params.theme === 'diverging' : params.rampId === id && params.theme !== 'diverging'
-        return createElement(
-          'div',
-          { className: 'dsh-geo-ls-ramp-row', key: id },
-          createElement('button', {
-            type: 'button',
-            className: `dsh-geo-ls-ramp-btn${active ? ' is-active' : ''}`,
-            style: { background: `linear-gradient(90deg, ${colors.join(',')})` },
-            title: `色带：${label}`,
-            'aria-label': `色带 ${label}`,
-            disabled: !styleable || Boolean(lineSmartLoading[item.id]),
-            onClick: () => {
-              if (isDivergingBtn) patchParams({ theme: 'diverging' })
-              else patchParams({ rampId: id, theme: params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low' })
-            },
-          }),
-          createElement('span', { className: 'dsh-geo-ls-ramp-label' }, label),
-        )
-      }
-      optionControls = [
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-ramp-group', key: 'ls-ramps' },
-          ...LINE_COLOR_RAMPS.map(r => rampBar(r.id, r.label, r.colors)),
-          rampBar('__diverging', '冷暖', DIVERGING_RAMP_COLORS),
-        ),
-        selectRow(
-          'ls-theme',
-          '主题',
-          params.theme === 'diverging' ? '__div' : params.theme ?? 'high-to-low',
-          [
-            { value: 'high-to-low', label: '高到低（值越高颜色越深）' },
-            { value: 'low-to-high', label: '低到高（值越低颜色越深）' },
-            { value: '__div', label: '冷暖发散（蓝-白-红）' },
-          ],
-          v => {
-            if (v === '__div') patchParams({ theme: 'diverging' })
-            else patchParams({ theme: v as LineSmartParams['theme'] })
-          },
-        ),
-        selectRow(
-          'ls-method',
-          '分级方法',
-          params.method ?? 'natural-breaks',
-          [
-            { value: 'natural-breaks', label: '自然间断点' },
-            { value: 'equal-interval', label: '等间隔' },
-            { value: 'quantile', label: '分位数' },
-          ],
-          v => patchParams({ method: v as LineSmartMethod }),
-        ),
-        numRow(
-          'ls-classes',
-          '分级数',
-          params.classes ?? 5,
-          { min: 2, max: 7, step: 1, unit: '级', title: '颜色分级数量（2-7 级）' },
-          v => patchParams({ classes: v }),
-        ),
-        baseWidthRow,
-        transparencyRow,
+        fallbackControlsFor(item, true, !styleable),
       ]
     } else if (activeTemplate === 'size') {
       optionControls = [
-        numRow(
-          'ls-min-width',
-          '最小线宽',
-          params.minWidth ?? 1,
-          { min: 0.5, max: 15, step: 0.5, unit: '像素', title: '大小范围下限（最小线宽）' },
-          v => patchParams({ minWidth: v, maxWidth: Math.max(v, params.maxWidth ?? 10) }),
-        ),
-        numRow(
-          'ls-max-width',
-          '最大线宽',
-          params.maxWidth ?? 10,
-          { min: 1, max: 40, step: 0.5, unit: '像素', title: '大小范围上限（最大线宽）' },
-          v => patchParams({ maxWidth: Math.max(params.minWidth ?? 1, v) }),
-        ),
-        selectRow(
-          'ls-size-theme',
-          '主题',
-          params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low',
-          [
-            { value: 'high-to-low', label: '细到粗（低值细 → 高值粗）' },
-            { value: 'low-to-high', label: '粗到细（低值粗 → 高值细）' },
-          ],
-          v => patchParams({ theme: v as LineSmartParams['theme'] }),
-        ),
-        selectRow(
-          'ls-method',
-          '分级方法',
-          params.method ?? 'natural-breaks',
-          [
-            { value: 'natural-breaks', label: '自然间断点' },
-            { value: 'equal-interval', label: '等间隔' },
-            { value: 'quantile', label: '分位数' },
-          ],
-          v => patchParams({ method: v as LineSmartMethod }),
-        ),
-        numRow(
-          'ls-classes',
-          '分级数',
-          params.classes ?? 5,
-          { min: 2, max: 7, step: 1, unit: '级', title: '线宽分级数量（2-7 级）' },
-          v => patchParams({ classes: v }),
-        ),
-        colorRow('ls-size-color', '颜色', params.color ?? '#0f766e', v => patchParams({ color: v })),
+        numRow('ls-min-width', '最小线宽', params.minWidth ?? 1, { min: 0.5, max: 15, step: 0.5, unit: '像素', title: '大小范围下限（最小线宽）' }, v => patchParams({ minWidth: v, maxWidth: Math.max(v, params.maxWidth ?? 10) })),
+        numRow('ls-max-width', '最大线宽', params.maxWidth ?? 10, { min: 1, max: 40, step: 0.5, unit: '像素', title: '大小范围上限（最大线宽）' }, v => patchParams({ maxWidth: Math.max(params.minWidth ?? 1, v) })),
+        selectRow('ls-size-theme', '主题', params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low', [
+          { value: 'high-to-low', label: '细到粗（低值细 → 高值粗）' },
+          { value: 'low-to-high', label: '粗到细（低值粗 → 高值细）' },
+        ], v => patchParams({ theme: v as LineSmartParams['theme'] })),
+        ...classificationCoreControls(item, params, patchParams, !styleable || Boolean(lineSmartLoading[item.id]), rawSampleVals, '线宽'),
+        ...breakSwatchListControls(item, 'ls-size-color'),
         transparencyRow,
+        fallbackControlsFor(item, true, !styleable),
       ]
+    } else if (activeTemplate === 'dot-density') {
+      optionControls = dotDensityOptionControls(fieldOptions, params, patchParams, colorRow, numRow, selectRow, 'ls')
     } else {
-      // 类型(唯一值符号)
-      const currentValues =
-        item.renderer?.type === 'unique-value' && item.renderer.field === params.field ? item.renderer.values ?? [] : []
-      const sampleKey = params.field ? `${item.id}:${params.field}` : ''
-      const sampleVals = sampleKey ? lineSmartSamplesRef.current.get(sampleKey) ?? [] : []
-      const countOf = (value: string | number): number => {
-        const target = String(value)
-        return sampleVals.reduce<number>(
-          (sum, v) => (v !== null && v !== undefined && String(v) === target ? sum + 1 : sum),
-          0,
-        )
-      }
-      const totalDistinct = new Set(
-        sampleVals.filter(v => v !== null && v !== undefined && v !== '').map(v => String(v)),
-      ).size
       optionControls = [
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-ramp-group', key: 'ls-palettes' },
-          ...LINE_UNIQUE_PALETTES.map(palette => {
-            const step = 100 / palette.colors.length
-            const stops = palette.colors.map((c, i) => `${c} ${(i * step).toFixed(1)}% ${((i + 1) * step).toFixed(1)}%`).join(',')
-            return createElement(
-              'div',
-              { className: 'dsh-geo-ls-ramp-row', key: palette.id },
-              createElement('button', {
-                type: 'button',
-                className: `dsh-geo-ls-ramp-btn${params.paletteId === palette.id ? ' is-active' : ''}`,
-                style: { background: `linear-gradient(90deg, ${stops})` },
-                title: `分类色板：${palette.label}`,
-                'aria-label': `色板 ${palette.label}`,
-                disabled: !styleable || Boolean(lineSmartLoading[item.id]),
-                onClick: () => patchParams({ paletteId: palette.id, valueColors: undefined }),
-              }),
-              createElement('span', { className: 'dsh-geo-ls-ramp-label' }, palette.label),
-            )
-          }),
-        ),
-        selectRow(
-          'ls-unique-limit',
-          '分类数量',
-          String(params.uniqueLimit ?? 0),
-          [
-            { value: '0', label: '全部（最多 500 类）' },
-            { value: '8', label: '前 8 类' },
-            { value: '16', label: '前 16 类' },
-            { value: '30', label: '前 30 类' },
-            { value: '50', label: '前 50 类' },
-            { value: '100', label: '前 100 类' },
-          ],
-          v => patchParams({ uniqueLimit: Number(v) }),
-        ),
+        inlineColorRampGallery(params, 'palette', patchParams, 'ls-palette-gallery'),
+        selectRow('ls-unique-limit', '分类数量', String(params.uniqueLimit ?? 0), [
+          { value: '0', label: '全部（最多 500 类）' },
+          { value: '8', label: '前 8 类' },
+          { value: '16', label: '前 16 类' },
+          { value: '30', label: '前 30 类' },
+          { value: '50', label: '前 50 类' },
+          { value: '100', label: '前 100 类' },
+        ], v => patchParams({ uniqueLimit: Number(v) })),
+        ...(activeTemplate === 'unique-size' ? secondarySizeControls('line', params, fieldOptions, patchParams, !styleable, 'ls-us') : []),
         baseWidthRow,
         transparencyRow,
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field ls-uv-wrap', key: 'ls-uv-list-wrap', style: { alignItems: 'flex-start', flexDirection: 'column', gap: 4 } },
-          createElement(
-            'span',
-            { className: 'dsh-geo-cim-field-label', style: { width: 'auto' } },
-            `值列表（点击色块改色${totalDistinct > currentValues.length ? ` · 共 ${totalDistinct} 类，显示 ${currentValues.length} 类` : ''}）`,
-          ),
-          createElement(
-            'div',
-            { className: 'dsh-geo-ls-uv-list' },
-            ...(currentValues.length > 0
-              ? currentValues.map(v =>
-                  createElement(
-                    'div',
-                    { className: 'dsh-geo-ls-uv-row', key: String(v.value) },
-                    createElement('input', {
-                      type: 'color',
-                      className: 'dsh-geo-ls-uv-color',
-                      value: hexInputColor(v.color, '#0f766e'),
-                      title: `修改「${v.label ?? v.value}」颜色`,
-                      onChange: (event: { target: { value: string } }) => {
-                        const nextColor = event.target.value
-                        patchParams({
-                          valueColors: { ...(params.valueColors ?? {}), [String(v.value)]: nextColor },
-                        })
-                      },
-                    }),
-                    createElement('span', { className: 'dsh-geo-ls-uv-label', title: String(v.label ?? v.value) }, v.label ?? String(v.value)),
-                    countOf(v.value) > 0
-                      ? createElement('span', { className: 'dsh-geo-ls-uv-count' }, String(countOf(v.value)))
-                      : null,
-                  ),
-                )
-              : [createElement('span', { className: 'dsh-geo-style-empty', key: 'empty', style: { padding: 4 } }, '暂无分类值')]),
-          ),
-        ),
+        ...uniqueListAndFallback(item, params, true, 'line', rawSampleVals, patchParams, 'ls'),
       ]
     }
 
     return createElement(
       'div',
       { className: 'dsh-geo-ls-wrap', key: 'line-smart-mapping' },
-      createElement('div', { className: 'dsh-geo-ls-head' }, createElement('span', null, '智能制图'), lineSmartLoading[item.id] ? createElement('span', { className: 'dsh-geo-ls-loading' }, '正在计算样式…') : null),
-
-      // ① 选择属性
+      renderSmartMappingHeader('线', Boolean(lineSmartLoading[item.id]), false),
       createElement(
         'div',
         { className: 'dsh-geo-ls-step' },
+        createElement('div', { className: 'dsh-geo-ls-step-title' }, createElement('span', { className: 'dsh-geo-ls-step-num' }, '1'), createElement('span', null, '选择属性')),
         createElement(
-          'div',
-          { className: 'dsh-geo-ls-step-title' },
-          createElement('span', { className: 'dsh-geo-ls-step-num' }, '1'),
-          createElement('span', null, '选择属性'),
-        ),
-        createElement('p', { className: 'dsh-geo-ls-hint' }, '选择要映射的字段以获取更多线样式；不选字段时使用单一符号。'),
+            'select',
+            { className: 'dsh-geo-input dsh-geo-ls-field-select',
+              value: params.field ?? '',
+              disabled: !styleable || Boolean(lineSmartLoading[item.id]),
+              'aria-label': '选择智能制图字段',
+              onChange: (e: { target: { value: string } }) => handleFieldChange(e.target.value) },
+            createElement('option', { value: '', hidden: true, disabled: true }, '请选择字段'),
+            ...fieldOptions.map(f => createElement('option', { key: f.name, value: f.name }, `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''} · ${f.type || (f.kind === 'date' ? 'date' : f.numeric ? 'double' : 'string')}`))
+          )
+      ),
+      fieldSelected ? createElement(
+        'div',
+        { className: 'dsh-geo-ls-step' },
+        createElement('div', { className: 'dsh-geo-ls-step-title' }, createElement('span', { className: 'dsh-geo-ls-step-num' }, '2'), createElement('span', null, '选取样式')),
+        createElement('p', { className: 'dsh-geo-ls-hint' }, '从下拉框选择样式模板，选中后即时应用。'),
         createElement(
           'select',
           {
-            className: 'dsh-geo-input dsh-geo-ls-field-select',
-            value: params.field ?? '',
+            className: 'dsh-geo-input dsh-geo-ls-field-select dsh-geo-ls-template-select',
+            'aria-label': '选取样式',
+            'data-smart-template': activeTemplate,
+            value: activeTemplate,
             disabled: !styleable || Boolean(lineSmartLoading[item.id]),
-            'aria-label': '选择智能制图字段',
-            onChange: (event: { target: { value: string } }) => handleFieldChange(event.target.value),
+            onChange: (e: { target: { value: string } }) => {
+              const id = e.target.value as LineSmartTemplate
+              if (id === activeTemplate) return
+              const extra: Partial<LineSmartParams> = {}
+              if ((id === 'color-size' || id === 'unique-size') && !params.secondaryField) {
+                const candidate = fieldOptions.find(f => f.numeric && f.name !== params.field)
+                extra.secondaryField = candidate?.name
+              }
+              if (id === 'dot-density' && !params.field) {
+                const candidate = fieldOptions.find(f => f.numeric)
+                if (!candidate?.name) {
+                  setNotice('点密度模板需要可用的数值字段，当前图层未找到可用数值字段，已保持当前样式')
+                  return
+                }
+                extra.field = candidate.name
+                extra.valueExpression = undefined
+                extra.valueExpressionTitle = undefined
+              }
+              runLineSmart(item, { ...params, ...extra, template: id })
+            },
           },
-          createElement('option', { value: '' }, '不映射字段（位置 / 单一符号）'),
-          ...fieldOptions.map(f =>
-            createElement('option', { key: f.name, value: f.name }, `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''} · ${f.numeric ? '数值' : '分类'}`),
-          ),
+          ...templates.map(t => createElement('option', { key: t.id, value: t.id, 'data-smart-template': t.id }, t.title)),
         ),
-      ),
-
-      // ② 选取样式
-      createElement(
-        'div',
-        { className: 'dsh-geo-ls-step' },
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-step-title' },
-          createElement('span', { className: 'dsh-geo-ls-step-num' }, '2'),
-          createElement('span', null, '选取样式'),
-        ),
-        createElement(
-          'p',
-          { className: 'dsh-geo-ls-hint' },
-          fieldSelected ? '这些样式非常适合当前的字段选择，点击卡片即时应用。' : '选择以上属性以获得更多样式。',
-        ),
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-cards' },
-          ...templates.map(t => {
-            const active = activeTemplate === t.id
-            return createElement(
-              'button',
-              {
-                key: t.id,
-                type: 'button',
-                className: `dsh-geo-ls-card${active ? ' is-active' : ''}`,
-                'aria-pressed': active,
-                'data-smart-template': t.id,
-                title: `应用样式模板：${t.title}`,
-                disabled: !styleable || Boolean(lineSmartLoading[item.id]),
-                onClick: () => {
-                  if (t.id === activeTemplate) return
-                  const nextParams: LineSmartParams =
-                    t.id === 'location'
-                      ? { ...params, template: 'location', lineStyle: params.lineStyle ?? 'solid' }
-                      : {
-                          ...params,
-                          template: t.id,
-                          theme: t.id === 'size' ? (params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low') : (params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low'),
-                        }
-                  runLineSmart(item, nextParams)
-                },
-              },
-              active ? createElement('span', { className: 'dsh-geo-ls-card-check', 'aria-hidden': true }, '✓') : null,
-              createElement('div', { className: 'dsh-geo-ls-card-preview' }, lineCardPreview(t.id, params)),
-              createElement('span', { className: 'dsh-geo-ls-card-name' }, t.title),
-            )
-          }),
-        ),
-      ),
-
-      // ③ 样式选项（当前模板参数）
-      createElement(
+      ) : null,
+      fieldSelected ? createElement(
         'div',
         { className: `dsh-geo-cim-block dsh-geo-ls-opts${lineSmartOptsOpen ? '' : ' is-collapsed'}`, key: 'ls-opts-block' },
         createElement(
           'button',
-          {
-            type: 'button',
-            className: 'dsh-geo-cim-block-head',
-            'aria-expanded': lineSmartOptsOpen,
-            onClick: () => setLineSmartOptsOpen(open => !open),
-          },
+          { type: 'button', className: 'dsh-geo-cim-block-head', 'aria-expanded': lineSmartOptsOpen, onClick: () => setLineSmartOptsOpen(open => !open) },
           createElement('span', { className: 'dsh-geo-ls-opts-badge', 'aria-hidden': true }, '▤'),
           createElement('span', { className: 'dsh-geo-cim-block-title' }, `样式选项 · ${activeTitle}`),
           createElement('span', { className: 'dsh-geo-cim-block-chev', 'aria-hidden': true }, '▾'),
         ),
-        lineSmartOptsOpen ? createElement('div', { className: 'dsh-geo-cim-block-body' }, ...optionControls) : null,
-      ),
+        lineSmartOptsOpen ? createElement('div', { className: 'dsh-geo-cim-block-body' }, ...optionControls, ...legendControlsFor(item)) : null,
+      ) : null,
     )
   }
 
-  /** 点/面智能制图：面板缓存参数与当前 renderer 一致性校验。 */
-  const featureParamsFor = (item: GeoLayerDescriptor, geometry: FeatureSmartGeometry): FeatureSmartParams => {
-    const cached = featureSmartState[item.id]
-    const inferred = inferFeatureSmartParams(geometry, item.renderer)
-    if (!cached) return inferred
-    const rt = item.renderer?.type
-    // location（单一符号）参数直接以当前 simple renderer 为准，避免选完 CIM 符号后仍回显旧缓存颜色/大小。
-    if (cached.template === 'location' && (rt === 'simple' || rt === undefined)) return inferred
-    if (cached.template === 'unique' && rt !== 'unique-value') return inferred
-    if ((cached.template === 'color' || cached.template === 'size') && rt !== 'class-breaks') return inferred
-    if (geometry === 'polygon' && cached.template === 'size') return inferred
-    if (
-      cached.field &&
-      (item.renderer?.type === 'unique-value' || item.renderer?.type === 'class-breaks') &&
-      item.renderer.field !== cached.field
-    ) {
-      return inferred
-    }
-    return cached
-  }
-
-  /** 应用点/面智能制图参数：采样值命中缓存时同步重算，否则查询一次字段样本。 */
-  const runFeatureSmart = (item: GeoLayerDescriptor, geometry: FeatureSmartGeometry, next: FeatureSmartParams) => {
-    setFeatureSmartState(previous => ({ ...previous, [item.id]: next }))
-    if (next.template === 'location' || !next.field || (geometry === 'polygon' && next.template === 'size')) {
-      applyLineRendererSpec(item.id, buildFeatureSmartRenderer(geometry, next, [], item.renderer))
-      return
-    }
-    const layer = layersRef.current.get(item.id)?.layer
-    const sampleKey = `${item.id}:${next.field}`
-    const cachedValues = lineSmartSamplesRef.current.get(sampleKey)
-    if (cachedValues) {
-      applyLineRendererSpec(item.id, buildFeatureSmartRenderer(geometry, next, cachedValues, item.renderer))
-      return
-    }
-    if (!layer) {
-      setError('图层尚未加载完成，暂时无法生成智能制图样式')
-      return
-    }
-    const seq = (lineSmartSeqRef.current[item.id] ?? 0) + 1
-    lineSmartSeqRef.current[item.id] = seq
-    setLineSmartLoading(previous => ({ ...previous, [item.id]: true }))
-    queryLineFieldValues(layer, next.field)
-      .then(values => {
-        lineSmartSamplesRef.current.set(sampleKey, values)
-        if (lineSmartSeqRef.current[item.id] !== seq) return
-        applyLineRendererSpec(item.id, buildFeatureSmartRenderer(geometry, next, values, item.renderer))
-      })
-      .catch(err => {
-        if (lineSmartSeqRef.current[item.id] !== seq) return
-        setError(`智能制图读取字段「${next.field}」失败：${err instanceof Error ? err.message : String(err)}`)
-      })
-      .finally(() => {
-        if (lineSmartSeqRef.current[item.id] !== seq) return
-        setLineSmartLoading(previous => ({ ...previous, [item.id]: false }))
-      })
-  }
-
-  const markerShapeSvg = (shape: string | undefined, cx: number, cy: number, r: number, fill: string, stroke: string, key: number | string) => {
-    const common = { key, fill, stroke, 'stroke-width': 1.2, opacity: 0.95 }
-    if (shape === 'square') {
-      return createElement('rect', { ...common, x: cx - r * 0.9, y: cy - r * 0.9, width: r * 1.8, height: r * 1.8, rx: 1 })
-    }
-    if (shape === 'diamond') {
-      return createElement('path', { ...common, d: `M${cx} ${cy - r * 1.15} L${cx + r * 1.1} ${cy} L${cx} ${cy + r * 1.15} L${cx - r * 1.1} ${cy} Z` })
-    }
-    if (shape === 'triangle') {
-      return createElement('path', { ...common, d: `M${cx} ${cy - r * 1.15} L${cx + r} ${cy + r * 0.85} L${cx - r} ${cy + r * 0.85} Z` })
-    }
-    if (shape === 'cross') {
-      const s = r * 0.42
-      return createElement('path', {
-        ...common,
-        d: `M${cx - s} ${cy - r} H${cx + s} V${cy - s} H${cx + r} V${cy + s} H${cx + s} V${cy + r} H${cx - s} V${cy + s} H${cx - r} V${cy - s} H${cx - s} Z`,
-      })
-    }
-    return createElement('circle', { ...common, cx, cy, r })
-  }
-
-  const polyPatchSvg = (x: number, y: number, fill: string, stroke: string, key: number) =>
-    createElement('path', {
-      key,
-      d: `M${x + 2} ${y + 3} L${x + 20} ${y + 1} L${x + 26} ${y + 14} L${x + 22} ${y + 31} L${x + 3} ${y + 32} L${x} ${y + 16} Z`,
-      fill,
-      'fill-opacity': 0.8,
-      stroke,
-      'stroke-width': 1.2,
-    })
-
-  /** 点/面模板卡片缩略预览（SVG，参照 MapViewer 选取样式卡片）。 */
-  const featureCardPreview = (geometry: FeatureSmartGeometry, template: FeatureSmartTemplate, params: FeatureSmartParams) => {
-    const children: any[] = []
-    const color = params.color ?? '#0f766e'
-    const outline = params.outlineColor ?? '#ffffff'
-    if (geometry === 'point') {
-      const shape = params.marker ?? 'circle'
-      if (template === 'location') {
-        children.push(markerShapeSvg(shape, 60, 23, 11, color, outline, 0))
-      } else if (template === 'color') {
-        let anchors = (LINE_COLOR_RAMPS.find(r => r.id === params.rampId) ?? LINE_COLOR_RAMPS[0]!).colors
-        if (params.theme === 'low-to-high') anchors = [...anchors].reverse()
-        const colors =
-          params.theme === 'diverging' ? sampleColorRamp(DIVERGING_RAMP_COLORS, 4) : sampleColorRamp(anchors, 4)
-        colors.forEach((c, i) => children.push(markerShapeSvg(shape, 22 + i * 25, 23, 9.5, c, outline, i)))
-      } else if (template === 'size') {
-        const smallToLarge = (params.theme ?? 'high-to-low') === 'high-to-low'
-        const radii = [4.5, 7.5, 11.5, 16]
-        if (!smallToLarge) radii.reverse()
-        radii.forEach((r, i) => children.push(markerShapeSvg(shape, 20 + i * 27, 23, r, color, outline, i)))
-      } else {
-        const palette = (LINE_UNIQUE_PALETTES.find(p => p.id === params.paletteId) ?? LINE_UNIQUE_PALETTES[0]!).colors
-        for (let i = 0; i < 4; i++) children.push(markerShapeSvg(shape, 22 + i * 25, 23, 10, palette[i]!, outline, i))
-      }
-    } else {
-      const stroke = params.outlineColor ?? defaultOutlineFor('polygon')
-      if (template === 'location') {
-        children.push(polyPatchSvg(47, 6, color, stroke, 0))
-      } else if (template === 'color') {
-        let anchors = (LINE_COLOR_RAMPS.find(r => r.id === params.rampId) ?? LINE_COLOR_RAMPS[0]!).colors
-        if (params.theme === 'low-to-high') anchors = [...anchors].reverse()
-        const colors =
-          params.theme === 'diverging' ? sampleColorRamp(DIVERGING_RAMP_COLORS, 4) : sampleColorRamp(anchors, 4)
-        colors.forEach((c, i) => children.push(polyPatchSvg(8 + i * 27, 7, c, stroke, i)))
-      } else {
-        const palette = (LINE_UNIQUE_PALETTES.find(p => p.id === params.paletteId) ?? LINE_UNIQUE_PALETTES[0]!).colors
-        for (let i = 0; i < 4; i++) children.push(polyPatchSvg(8 + i * 27, 7, palette[i]!, stroke, i))
-      }
-    }
-    return createElement('svg', { viewBox: '0 0 120 46', width: '100%', height: 46, 'aria-hidden': true }, ...children)
-  }
-
-  /** 点/面图层智能制图面板：选择属性 → 选取样式模板卡片 → 当前模板样式选项（实时生效）。 */
+  /** 点/面图层智能制图面板。 */
   const renderFeatureSmartMapping = (item: GeoLayerDescriptor, geometry: FeatureSmartGeometry) => {
     const styleable = STYLEABLE_COLOR.has(item.sourceType)
     const layer = layersRef.current.get(item.id)?.layer
     const params = featureParamsFor(item, geometry)
     const fieldOptions = layer
       ? listLineMappingFields(layer)
-      : (layerFields[item.id] ?? []).map(f => ({ name: f.name, alias: f.alias, numeric: false }))
-    const currentFieldOpt = fieldOptions.find(f => f.name === params.field)
-    const isNumericField = params.field
-      ? (currentFieldOpt ? currentFieldOpt.numeric : layer ? fieldKindOf(layer, params.field) === 'numeric' : false)
-      : false
-    const fieldSelected = Boolean(params.field)
+      : (layerFields[item.id] ?? []).map(f => ({ name: f.name, alias: f.alias, numeric: false, kind: undefined as string | undefined, type: f.type ?? '' }))
+    const fieldSelected = Boolean(params.field || params.valueExpression)
     const geoWord = geometry === 'point' ? '点' : '面'
+    const attrKinds = attributeKindsForParams(layer, params)
 
-    const templates: Array<{ id: FeatureSmartTemplate; title: string }> = [
-      { id: 'location', title: '位置(单一符号)' },
-    ]
-    if (fieldSelected && isNumericField) {
-      templates.push({ id: 'color', title: '计数和数量(颜色)' })
-      if (geometry === 'point') templates.push({ id: 'size', title: '计数和数量(大小)' })
-    } else if (fieldSelected && !isNumericField) {
-      templates.push({ id: 'unique', title: '类型(唯一值符号)' })
+    const templates: Array<{ id: FeatureSmartTemplate; title: string }> = recommendTemplates(geometry, attrKinds)
+      .filter(t => t.id !== 'heatmap')
+      .map(t => ({ id: t.id as FeatureSmartTemplate, title: t.title }))
+    if (geometry === 'point' && (!fieldSelected || item.renderer?.type === 'heatmap' || params.template === 'heatmap') && !templates.some(t => t.id === 'heatmap')) templates.splice(1, 0, { id: 'heatmap' as const, title: '热点图' })
+    if (!templates.some(t => t.id === params.template)) {
+      templates.push({ id: params.template, title: SMART_TEMPLATE_TITLES[params.template] })
     }
-    const activeTemplate: FeatureSmartTemplate = templates.some(t => t.id === params.template)
-      ? params.template
-      : 'location'
+    const activeTemplate: FeatureSmartTemplate = params.template === 'heatmap' && item.renderer?.type === 'heatmap' ? 'heatmap' : templates.some(t => t.id === params.template) ? params.template : 'location'
     const activeTitle = templates.find(t => t.id === activeTemplate)?.title ?? '位置(单一符号)'
 
     const handleFieldChange = (fieldName: string) => {
       if (!fieldName) {
-        runFeatureSmart(item, geometry, { ...params, field: undefined, template: 'location' })
+        runFeatureSmart(item, geometry, { ...params, field: undefined, valueExpression: undefined, valueExpressionTitle: undefined, secondaryField: undefined, normalizationField: undefined, template: 'location' })
         return
       }
       const opt = fieldOptions.find(f => f.name === fieldName)
       const numeric = opt ? opt.numeric : layer ? fieldKindOf(layer, fieldName) === 'numeric' : false
-      const nextTemplate: FeatureSmartTemplate = numeric ? 'color' : 'unique'
-      const next: FeatureSmartParams =
-        params.field === fieldName && params.template !== 'location'
-          ? { ...params, field: fieldName }
-          : {
-              ...params,
-              field: fieldName,
-              template: nextTemplate,
-              valueColors: undefined,
-              theme: params.theme === 'diverging' ? 'high-to-low' : params.theme,
-            }
-      runFeatureSmart(item, geometry, next)
+      const nextTemplate: FeatureSmartTemplate = params.field === fieldName && !params.valueExpression && params.template !== 'location'
+        ? params.template
+        : numeric ? 'color' : 'unique'
+      runFeatureSmart(item, geometry, {
+        ...params,
+        field: fieldName,
+        valueExpression: undefined,
+        valueExpressionTitle: undefined,
+        template: nextTemplate,
+        valueColors: undefined,
+        valueOrder: undefined,
+        valueLabels: undefined,
+        normalizationField: undefined,
+      })
     }
 
     const patchParams = (patch: Partial<FeatureSmartParams>) => {
-      // 单一符号且当前为 CIM 符号：仅把本次改动的参数同步到 CIM 细调参数，不重建/覆盖其它 CIM 属性。
       if (activeTemplate === 'location' && item.renderer?.type === 'simple' && item.renderer.symbol?.cimRef) {
         const nextRenderer = patchCimLocationRenderer(item.renderer, patch, geometry)
         if (nextRenderer) {
@@ -4162,92 +5065,11 @@ export function MapPanel(props: MapPanelProps) {
     }
 
     const disabledCtl = !styleable || Boolean(lineSmartLoading[item.id])
-
-    const numRow = (
-      key: string,
-      label: string,
-      value: number,
-      opts: { min: number; max: number; step: number; unit?: string; title?: string },
-      onChange: (v: number) => void,
-    ) =>
-      createElement(
-        'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field-ctl' },
-          createElement('input', {
-            type: 'range',
-            className: 'dsh-geo-cim-range',
-            value: String(value),
-            min: opts.min,
-            max: opts.max,
-            step: opts.step,
-            disabled: disabledCtl,
-            title: opts.title ?? label,
-            onChange: (event: { target: { value: string } }) => onChange(Number(event.target.value)),
-          }),
-          createElement(CimNumberField, {
-            value,
-            min: opts.min,
-            max: opts.max,
-            step: opts.step,
-            unit: opts.unit,
-            title: opts.title ?? label,
-            disabled: !styleable,
-            onChange,
-          }),
-        ),
-      )
-
-    const selectRow = (
-      key: string,
-      label: string,
-      value: string,
-      options: Array<{ value: string; label: string }>,
-      onChange: (v: string) => void,
-    ) =>
-      createElement(
-        'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field-ctl' },
-          createElement(
-            'select',
-            {
-              className: 'dsh-geo-input dsh-geo-cim-select',
-              value,
-              disabled: !styleable,
-              title: label,
-              onChange: (event: { target: { value: string } }) => onChange(event.target.value),
-            },
-            ...options.map(opt => createElement('option', { key: opt.value, value: opt.value }, opt.label)),
-          ),
-        ),
-      )
-
+    const numRow = smartNumRowBound(disabledCtl, styleable)
+    const selectRow = (key: string, label: string, value: string, options: Array<{ value: string; label: string }>, onChange: (v: string) => void) =>
+      smartSelectRow(key, label, value, options, onChange, !styleable)
     const colorRow = (key: string, label: string, value: string, onPick: (v: string) => void) =>
-      createElement(
-        'div',
-        { className: 'dsh-geo-cim-field', key },
-        createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field-ctl dsh-geo-ls-color-ctl' },
-          createElement('span', { className: 'dsh-geo-cim-hex' }, value.toUpperCase()),
-          createElement('input', {
-            type: 'color',
-            className: 'dsh-geo-color',
-            value: hexInputColor(value, '#0f766e'),
-            disabled: !styleable,
-            title: label,
-            onChange: (event: { target: { value: string } }) => onPick(event.target.value),
-          }),
-        ),
-      )
+      smartColorRow(key, label, value, onPick, !styleable)
 
     const transparencyRow = numRow(
       'fs-transparency',
@@ -4256,364 +5078,244 @@ export function MapPanel(props: MapPanelProps) {
       { min: 0, max: 100, step: 1, unit: '%', title: '图层符号透明度（0% 为不透明，100% 为完全透明）' },
       v => patchParams({ opacity: Number(Math.max(0.05, 1 - v / 100).toFixed(2)) }),
     )
-    const outlineColorRow = colorRow(
-      'fs-outline-color',
-      '轮廓颜色',
-      params.outlineColor ?? defaultOutlineFor(geometry),
-      v => patchParams({ outlineColor: v }),
-    )
-    const outlineWidthRow = numRow(
-      'fs-outline-width',
-      '轮廓宽度',
-      params.outlineWidth ?? 1,
-      { min: 0, max: 6, step: 0.5, unit: '像素', title: geometry === 'polygon' ? '多边形轮廓宽度（0 为无轮廓）' : '点符号描边宽度（0 为无描边）' },
-      v => patchParams({ outlineWidth: v }),
-    )
-    const shapeRow = selectRow(
-      'fs-marker',
-      '形状',
-      params.marker ?? 'circle',
-      [
-        { value: 'circle', label: '圆形' },
-        { value: 'square', label: '方形' },
-        { value: 'triangle', label: '三角形' },
-        { value: 'diamond', label: '菱形' },
-        { value: 'cross', label: '十字' },
-      ],
-      v => patchParams({ marker: v as FeatureSmartParams['marker'] }),
-    )
-    const fillPatternRow = selectRow(
-      'fs-fill-pattern',
-      '填充样式',
-      params.fill ?? 'solid',
-      [
-        { value: 'solid', label: '实心填充' },
-        { value: 'diagonal', label: '斜线填充' },
-        { value: 'cross', label: '十字网格' },
-        { value: 'horizontal', label: '水平线填充' },
-      ],
-      v => patchParams({ fill: v as FeatureSmartParams['fill'] }),
-    )
-    const methodRow = selectRow(
-      'fs-method',
-      '分级方法',
-      params.method ?? 'natural-breaks',
-      [
-        { value: 'natural-breaks', label: '自然间断点' },
-        { value: 'equal-interval', label: '等间隔' },
-        { value: 'quantile', label: '分位数' },
-      ],
-      v => patchParams({ method: v as FeatureSmartParams['method'] }),
-    )
-    const classesRow = (title: string) =>
-      numRow(
-        'fs-classes',
-        '分级数',
-        params.classes ?? 5,
-        { min: 2, max: 7, step: 1, unit: '级', title },
-        v => patchParams({ classes: v }),
-      )
+    const outlineColorRow = colorRow('fs-outline-color', '轮廓颜色', params.outlineColor ?? defaultOutlineFor(geometry), v => patchParams({ outlineColor: v }))
+    const outlineWidthRow = numRow('fs-outline-width', '轮廓宽度', params.outlineWidth ?? 1, { min: 0, max: 6, step: 0.5, unit: '像素', title: geometry === 'polygon' ? '多边形轮廓宽度（0 为无轮廓）' : '点符号描边宽度（0 为无描边）' }, v => patchParams({ outlineWidth: v }))
+    const shapeRow = selectRow('fs-marker', '形状', params.marker ?? 'circle', [
+      { value: 'circle', label: '圆形' }, { value: 'square', label: '方形' }, { value: 'triangle', label: '三角形' }, { value: 'diamond', label: '菱形' }, { value: 'cross', label: '十字' },
+    ], v => patchParams({ marker: v as FeatureSmartParams['marker'] }))
+    const fillPatternRow = selectRow('fs-fill-pattern', '填充样式', params.fill ?? 'solid', [
+      { value: 'solid', label: '实心填充' }, { value: 'diagonal', label: '斜线填充' }, { value: 'cross', label: '十字网格' }, { value: 'horizontal', label: '水平线填充' },
+    ], v => patchParams({ fill: v as FeatureSmartParams['fill'] }))
+
+    const effNorm = effectiveNormalizationField(params.template, params.normalizationField)
+    const sampleKey = params.field || params.valueExpression
+      ? smartSampleCacheKey(item.id, params.field ?? '', params.valueExpression ? undefined : effNorm, params.valueExpression)
+      : ''
+    const rawSampleVals = sampleKey ? lineSmartSamplesRef.current.get(sampleKey) ?? [] : []
+    const sampleNumbers = rawSampleVals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
 
     let optionControls: any[] = []
     if (activeTemplate === 'location') {
       optionControls = [
         colorRow('fs-color', geometry === 'polygon' ? '填充颜色' : '颜色', params.color ?? '#0f766e', v => patchParams({ color: v })),
         ...(geometry === 'point' ? [shapeRow] : [fillPatternRow]),
-        ...(geometry === 'point'
-          ? [numRow('fs-base-size', '大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v }))]
-          : []),
+        ...(geometry === 'point' ? [numRow('fs-base-size', '大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v }))] : []),
         outlineColorRow,
         outlineWidthRow,
         transparencyRow,
       ]
-    } else if (activeTemplate === 'color') {
-      const rampBar = (id: string, label: string, colors: string[]) => {
-        const isDivergingBtn = id === '__diverging'
-        const active = isDivergingBtn ? params.theme === 'diverging' : params.rampId === id && params.theme !== 'diverging'
-        return createElement(
-          'div',
-          { className: 'dsh-geo-ls-ramp-row', key: id },
-          createElement('button', {
-            type: 'button',
-            className: `dsh-geo-ls-ramp-btn${active ? ' is-active' : ''}`,
-            style: { background: `linear-gradient(90deg, ${colors.join(',')})` },
-            title: `色带：${label}`,
-            'aria-label': `色带 ${label}`,
-            disabled: disabledCtl,
-            onClick: () => {
-              if (isDivergingBtn) patchParams({ theme: 'diverging' })
-              else patchParams({ rampId: id, theme: params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low' })
-            },
-          }),
-          createElement('span', { className: 'dsh-geo-ls-ramp-label' }, label),
-        )
-      }
+    } else if (activeTemplate === 'color' || activeTemplate === 'color-size') {
       optionControls = [
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-ramp-group', key: 'fs-ramps' },
-          ...LINE_COLOR_RAMPS.map(r => rampBar(r.id, r.label, r.colors)),
-          rampBar('__diverging', '冷暖', DIVERGING_RAMP_COLORS),
-        ),
-        selectRow(
-          'fs-theme',
-          '主题',
-          params.theme === 'diverging' ? '__div' : params.theme ?? 'high-to-low',
-          [
-            { value: 'high-to-low', label: '高到低（值越高颜色越深）' },
-            { value: 'low-to-high', label: '低到高（值越低颜色越深）' },
-            { value: '__div', label: '冷暖发散（蓝-白-红）' },
-          ],
-          v => {
-            if (v === '__div') patchParams({ theme: 'diverging' })
-            else patchParams({ theme: v as FeatureSmartParams['theme'] })
-          },
-        ),
-        methodRow,
-        classesRow('颜色分级数量（2-7 级）'),
+        inlineColorRampGallery(params, 'color', patchParams, 'fs-color-ramp-gallery'),
+        rampToolbarRow(item, params, patchParams, disabledCtl, 'fs-ramp-toolbar'),
+        smartThemeSelectRow(item, params, patchParams, !styleable, 'fs-theme'),
+        ...themeAnchorControls(params, sampleNumbers, patchParams, !styleable),
+        ...classificationCoreControls(item, params, patchParams, disabledCtl, rawSampleVals, '颜色'),
+        ...breakSwatchListControls(item, 'fs-color'),
+        histogramControl(item, params, false, geometry, rawSampleVals, patchParams, 'fs-histogram'),
+        ...(activeTemplate === 'color-size' ? secondarySizeControls(geometry, params, fieldOptions, patchParams, disabledCtl, 'fs-cs') : []),
         ...(geometry === 'point'
-          ? [
-              shapeRow,
-              numRow('fs-color-size', '符号大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v })),
-            ]
+          ? [shapeRow, numRow('fs-color-size', '符号大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v }))]
           : [fillPatternRow]),
         outlineColorRow,
         outlineWidthRow,
         transparencyRow,
+        fallbackControlsFor(item, true, !styleable),
       ]
     } else if (activeTemplate === 'size') {
       optionControls = [
-        numRow(
-          'fs-min-size',
-          '最小大小',
-          params.minSize ?? 6,
-          { min: 2, max: 40, step: 1, unit: '像素', title: '大小范围下限（最小点符号尺寸）' },
-          v => patchParams({ minSize: v, maxSize: Math.max(v, params.maxSize ?? 28) }),
-        ),
-        numRow(
-          'fs-max-size',
-          '最大大小',
-          params.maxSize ?? 28,
-          { min: 4, max: 60, step: 1, unit: '像素', title: '大小范围上限（最大点符号尺寸）' },
-          v => patchParams({ maxSize: Math.max(params.minSize ?? 6, v) }),
-        ),
-        selectRow(
-          'fs-size-theme',
-          '主题',
-          params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low',
-          [
-            { value: 'high-to-low', label: '小到大（值越大符号越大）' },
-            { value: 'low-to-high', label: '大到小（值越大符号越小）' },
-          ],
-          v => patchParams({ theme: v as FeatureSmartParams['theme'] }),
-        ),
-        methodRow,
-        classesRow('大小分级数量（2-7 级）'),
+        numRow('fs-min-size', '最小大小', params.minSize ?? 6, { min: 2, max: 40, step: 1, unit: '像素', title: '大小范围下限（最小点符号尺寸）' }, v => patchParams({ minSize: v, maxSize: Math.max(v, params.maxSize ?? 28) })),
+        numRow('fs-max-size', '最大大小', params.maxSize ?? 28, { min: 4, max: 60, step: 1, unit: '像素', title: '大小范围上限（最大点符号尺寸）' }, v => patchParams({ maxSize: Math.max(params.minSize ?? 6, v) })),
+        selectRow('fs-size-theme', '主题', params.theme === 'low-to-high' ? 'low-to-high' : 'high-to-low', [
+          { value: 'high-to-low', label: '小到大（值越大符号越大）' },
+          { value: 'low-to-high', label: '大到小（值越大符号越小）' },
+        ], v => patchParams({ theme: v as FeatureSmartParams['theme'] })),
+        ...classificationCoreControls(item, params, patchParams, disabledCtl, rawSampleVals, '大小'),
         shapeRow,
-        colorRow('fs-size-color', '颜色', params.color ?? '#0f766e', v => patchParams({ color: v })),
+        ...breakSwatchListControls(item, 'fs-size-color'),
         outlineColorRow,
         outlineWidthRow,
         transparencyRow,
+        fallbackControlsFor(item, true, !styleable),
       ]
-    } else {
-      // 类型(唯一值符号)
-      const currentValues =
-        item.renderer?.type === 'unique-value' && item.renderer.field === params.field ? item.renderer.values ?? [] : []
-      const sampleKey = params.field ? `${item.id}:${params.field}` : ''
-      const sampleVals = sampleKey ? lineSmartSamplesRef.current.get(sampleKey) ?? [] : []
-      const countOf = (value: string | number): number => {
-        const target = String(value)
-        return sampleVals.reduce<number>(
-          (sum, v) => (v !== null && v !== undefined && String(v) === target ? sum + 1 : sum),
-          0,
+    } else if (activeTemplate === 'heatmap' && item.renderer?.type === 'heatmap') {
+      const hm = item.renderer
+      const patchHeatmap = (patch: Partial<HeatmapSpecParams>) => {
+        const nextRadius = patch.radius ?? (patch.blurRadius !== undefined ? Number((patch.blurRadius * HEATMAP_RADIUS_PER_BLUR).toFixed(2)) : hm.radius)
+        const nextBlur = patch.blurRadius ?? (patch.radius !== undefined ? Number((patch.radius / HEATMAP_RADIUS_PER_BLUR).toFixed(2)) : hm.blurRadius)
+        applyLineRendererSpec(
+          item.id,
+          buildHeatmapSpec({
+            ...patch,
+            field: hm.field,
+            rampId: patch.rampId ?? hm.rampId,
+            radius: nextRadius,
+            blurRadius: nextBlur,
+            minDensity: hm.minDensity,
+            maxDensity: hm.maxDensity,
+            referenceScale: hm.referenceScale,
+            opacity: patch.opacity ?? hm.opacity,
+            legendOptions: patch.legendOptions ?? hm.legendOptions,
+            colorStops: undefined,
+          }),
         )
       }
-      const totalDistinct = new Set(
-        sampleVals.filter(v => v !== null && v !== undefined && v !== '').map(v => String(v)),
-      ).size
+      const hmTextRow = (key: string, label: string, value: string, placeholder: string, onChange: (v: string) => void) =>
+        createElement(
+          'div',
+          { className: 'dsh-geo-cim-field', key },
+          createElement('span', { className: 'dsh-geo-cim-field-label' }, label),
+          createElement('div', { className: 'dsh-geo-cim-field-ctl' },
+            createElement('input', {
+              type: 'text',
+              className: 'dsh-geo-input dsh-geo-cim-select',
+              value,
+              placeholder,
+              disabled: disabledCtl,
+              title: label,
+              'aria-label': label,
+              onChange: (e: { target: { value: string } }) => onChange(e.target.value),
+            }),
+          ),
+        )
       optionControls = [
         createElement(
           'div',
-          { className: 'dsh-geo-ls-ramp-group', key: 'fs-palettes' },
-          ...LINE_UNIQUE_PALETTES.map(palette => {
-            const step = 100 / palette.colors.length
-            const stops = palette.colors.map((c, i) => `${c} ${(i * step).toFixed(1)}% ${((i + 1) * step).toFixed(1)}%`).join(',')
-            return createElement(
-              'div',
-              { className: 'dsh-geo-ls-ramp-row', key: palette.id },
-              createElement('button', {
-                type: 'button',
-                className: `dsh-geo-ls-ramp-btn${params.paletteId === palette.id ? ' is-active' : ''}`,
-                style: { background: `linear-gradient(90deg, ${stops})` },
-                title: `分类色板：${palette.label}`,
-                'aria-label': `色板 ${palette.label}`,
-                disabled: disabledCtl,
-                onClick: () => patchParams({ paletteId: palette.id, valueColors: undefined }),
-              }),
-              createElement('span', { className: 'dsh-geo-ls-ramp-label' }, palette.label),
-            )
-          }),
+          { className: 'dsh-geo-ls-ramp-group', key: 'hm-ramps' },
+          ...HEATMAP_COLOR_RAMPS.map(r => createElement(
+            'div',
+            { className: 'dsh-geo-ls-ramp-row', key: r.id },
+            createElement('button', {
+              type: 'button',
+              className: `dsh-geo-ls-ramp-btn${(hm.rampId ?? 'heat') === r.id ? ' is-active' : ''}`,
+              style: { background: `linear-gradient(90deg, ${r.colors.join(',')})` },
+              title: `热力色带：${r.label}`,
+              'aria-label': `热力色带 ${r.label}`,
+              disabled: disabledCtl,
+              onClick: () => patchHeatmap({ rampId: r.id }),
+            }),
+            createElement('span', { className: 'dsh-geo-ls-ramp-label' }, r.label),
+          )),
         ),
-        ...(geometry === 'point'
-          ? [
-              shapeRow,
-              numRow('fs-unique-size', '大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v })),
-            ]
-          : [fillPatternRow]),
+        hmTextRow('hm-min-label', '低标签', hm.legendOptions?.minLabel ?? '', '低（默认）', v => patchHeatmap({ legendOptions: { ...hm.legendOptions, minLabel: v } })),
+        hmTextRow('hm-max-label', '高标签', hm.legendOptions?.maxLabel ?? '', '高（默认）', v => patchHeatmap({ legendOptions: { ...hm.legendOptions, maxLabel: v } })),
+        numRow('hm-radius', '影响区域', hm.radius ?? 18, { min: 4, max: 40, step: 1, unit: '像素', title: '影响区域半径（4–40），对应 HeatmapRenderer.radius' }, v => patchHeatmap({ radius: v })),
+        numRow('hm-blur', '柔化边缘', hm.blurRadius ?? 10, { min: 2.5, max: 60, step: 0.5, unit: '像素', title: '高斯模糊柔化半径（2.5–60 像素，步长 0.5），对应 HeatmapRenderer.blurRadius' }, v => patchHeatmap({ blurRadius: v })),
+        numRow('hm-opacity', '色带不透明度', Math.round((hm.opacity ?? 1) * 100), { min: 0, max: 100, step: 1, unit: '%', title: '热力色带不透明度（写入 colorStops alpha；0% 全透明，100% 不透明）' }, v => patchHeatmap({ opacity: Number((v / 100).toFixed(2)) })),
+        createElement('p', { className: 'dsh-geo-style-empty', key: 'hm-opacity-note' }, '热力色带不透明度只控制密度色带本身；如需调整个图层（含叠加显示）的整体不透明度，请使用图层卡片上的「不透明度」滑块。'),
+      ]
+    } else if (activeTemplate === 'dot-density') {
+      optionControls = dotDensityOptionControls(fieldOptions, params, patchParams, colorRow, numRow, selectRow, 'fs')
+    } else {
+      optionControls = [
+        inlineColorRampGallery(params, 'palette', patchParams, 'fs-palette-gallery'),
+        ...(activeTemplate === 'unique-size' ? secondarySizeControls(geometry, params, fieldOptions, patchParams, disabledCtl, 'fs-us') : []),
+        ...(geometry === 'point' ? [shapeRow, numRow('fs-unique-size', '大小', params.baseSize ?? 10, { min: 4, max: 48, step: 1, unit: '像素', title: '点符号大小（像素）' }, v => patchParams({ baseSize: v }))] : [fillPatternRow]),
         outlineColorRow,
         outlineWidthRow,
-        selectRow(
-          'fs-unique-limit',
-          '分类数量',
-          String(params.uniqueLimit ?? 0),
-          [
-            { value: '0', label: '全部（最多 500 类）' },
-            { value: '8', label: '前 8 类' },
-            { value: '16', label: '前 16 类' },
-            { value: '30', label: '前 30 类' },
-            { value: '50', label: '前 50 类' },
-            { value: '100', label: '前 100 类' },
-          ],
-          v => patchParams({ uniqueLimit: Number(v) }),
-        ),
+        selectRow('fs-unique-limit', '分类数量', String(params.uniqueLimit ?? 0), [
+          { value: '0', label: '全部（最多 500 类）' },
+          { value: '8', label: '前 8 类' },
+          { value: '16', label: '前 16 类' },
+          { value: '30', label: '前 30 类' },
+          { value: '50', label: '前 50 类' },
+          { value: '100', label: '前 100 类' },
+        ], v => patchParams({ uniqueLimit: Number(v) })),
         transparencyRow,
-        createElement(
-          'div',
-          { className: 'dsh-geo-cim-field ls-uv-wrap', key: 'fs-uv-list-wrap', style: { alignItems: 'flex-start', flexDirection: 'column', gap: 4 } },
-          createElement(
-            'span',
-            { className: 'dsh-geo-cim-field-label', style: { width: 'auto' } },
-            `值列表（点击色块改色${totalDistinct > currentValues.length ? ` · 共 ${totalDistinct} 类，显示 ${currentValues.length} 类` : ''}）`,
-          ),
-          createElement(
-            'div',
-            { className: 'dsh-geo-ls-uv-list' },
-            ...(currentValues.length > 0
-              ? currentValues.map(v =>
-                  createElement(
-                    'div',
-                    { className: 'dsh-geo-ls-uv-row', key: String(v.value) },
-                    createElement('input', {
-                      type: 'color',
-                      className: 'dsh-geo-ls-uv-color',
-                      value: hexInputColor(v.color, '#0f766e'),
-                      title: `修改「${v.label ?? v.value}」颜色`,
-                      onChange: (event: { target: { value: string } }) => {
-                        patchParams({
-                          valueColors: { ...(params.valueColors ?? {}), [String(v.value)]: event.target.value },
-                        })
-                      },
-                    }),
-                    createElement('span', { className: 'dsh-geo-ls-uv-label', title: String(v.label ?? v.value) }, v.label ?? String(v.value)),
-                    countOf(v.value) > 0
-                      ? createElement('span', { className: 'dsh-geo-ls-uv-count' }, String(countOf(v.value)))
-                      : null,
-                  ),
-                )
-              : [createElement('span', { className: 'dsh-geo-style-empty', key: 'empty', style: { padding: 4 } }, '暂无分类值')]),
-          ),
-        ),
+        ...uniqueListAndFallback(item, params, false, geometry, rawSampleVals, patchParams, 'fs'),
       ]
     }
 
     return createElement(
       'div',
       { className: 'dsh-geo-ls-wrap', key: `${geometry}-smart-mapping` },
-      createElement('div', { className: 'dsh-geo-ls-head' }, createElement('span', null, '智能制图'), lineSmartLoading[item.id] ? createElement('span', { className: 'dsh-geo-ls-loading' }, '正在计算样式…') : null),
-
-      // ① 选择属性
+      renderSmartMappingHeader(geoWord, Boolean(lineSmartLoading[item.id]), geometry === 'point'),
       createElement(
         'div',
         { className: 'dsh-geo-ls-step' },
+        createElement('div', { className: 'dsh-geo-ls-step-title' }, createElement('span', { className: 'dsh-geo-ls-step-num' }, '1'), createElement('span', null, '选择属性')),
         createElement(
-          'div',
-          { className: 'dsh-geo-ls-step-title' },
-          createElement('span', { className: 'dsh-geo-ls-step-num' }, '1'),
-          createElement('span', null, '选择属性'),
-        ),
-        createElement('p', { className: 'dsh-geo-ls-hint' }, `选择要映射的字段以获取更多${geoWord}样式；不选字段时使用单一符号。`),
+            'select',
+            { className: 'dsh-geo-input dsh-geo-ls-field-select',
+              value: params.field ?? '',
+              disabled: disabledCtl,
+              'aria-label': '选择智能制图字段',
+              onChange: (e: { target: { value: string } }) => handleFieldChange(e.target.value) },
+            createElement('option', { value: '', hidden: true, disabled: true }, '请选择字段'),
+            ...fieldOptions.map(f => createElement('option', { key: f.name, value: f.name }, `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''} · ${f.type || (f.kind === 'date' ? 'date' : f.numeric ? 'double' : 'string')}`))
+          )
+      ),
+      fieldSelected ? createElement(
+        'div',
+        { className: 'dsh-geo-ls-step' },
+        createElement('div', { className: 'dsh-geo-ls-step-title' }, createElement('span', { className: 'dsh-geo-ls-step-num' }, '2'), createElement('span', null, '选取样式')),
+        createElement('p', { className: 'dsh-geo-ls-hint' }, geometry === 'point' ? '从下拉框选择样式模板（含热点图、大小分级等），选中后即时应用。' : '从下拉框选择样式模板，选中后即时应用。'),
         createElement(
           'select',
           {
-            className: 'dsh-geo-input dsh-geo-ls-field-select',
-            value: params.field ?? '',
+            className: 'dsh-geo-input dsh-geo-ls-field-select dsh-geo-ls-template-select',
+            'aria-label': '选取样式',
+            'data-smart-template': activeTemplate,
+            value: activeTemplate,
             disabled: disabledCtl,
-            'aria-label': '选择智能制图字段',
-            onChange: (event: { target: { value: string } }) => handleFieldChange(event.target.value),
+            onChange: (e: { target: { value: string } }) => {
+              const id = e.target.value as FeatureSmartTemplate
+              if (id === activeTemplate) return
+              const extra: Partial<FeatureSmartParams> = {}
+              if ((id === 'color-size' || id === 'unique-size') && !params.secondaryField) {
+                const candidate = fieldOptions.find(f => f.numeric && f.name !== params.field)
+                extra.secondaryField = candidate?.name
+              }
+              if (id === 'dot-density' && !params.field) {
+                const candidate = fieldOptions.find(f => f.numeric)
+                if (!candidate?.name) {
+                  setNotice('点密度模板需要可用的数值字段，当前图层未找到可用数值字段，已保持当前样式')
+                  return
+                }
+                extra.field = candidate.name
+                extra.valueExpression = undefined
+                extra.valueExpressionTitle = undefined
+              }
+              runFeatureSmart(item, geometry, { ...params, ...extra, template: id })
+            },
           },
-          createElement('option', { value: '' }, '不映射字段（位置 / 单一符号）'),
-          ...fieldOptions.map(f =>
-            createElement('option', { key: f.name, value: f.name }, `${f.alias}${f.alias !== f.name ? ` (${f.name})` : ''} · ${f.numeric ? '数值' : '分类'}`),
-          ),
+          ...templates.map(t => createElement('option', { key: t.id, value: t.id, 'data-smart-template': t.id }, t.title)),
         ),
-      ),
-
-      // ② 选取样式
-      createElement(
-        'div',
-        { className: 'dsh-geo-ls-step' },
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-step-title' },
-          createElement('span', { className: 'dsh-geo-ls-step-num' }, '2'),
-          createElement('span', null, '选取样式'),
-        ),
-        createElement(
-          'p',
-          { className: 'dsh-geo-ls-hint' },
-          fieldSelected ? '这些样式非常适合当前的字段选择，点击卡片即时应用。' : '选择以上属性以获得更多样式。',
-        ),
-        createElement(
-          'div',
-          { className: 'dsh-geo-ls-cards' },
-          ...templates.map(t => {
-            const active = activeTemplate === t.id
-            return createElement(
-              'button',
-              {
-                key: t.id,
-                type: 'button',
-                className: `dsh-geo-ls-card${active ? ' is-active' : ''}`,
-                'aria-pressed': active,
-                'data-smart-template': t.id,
-                title: `应用样式模板：${t.title}`,
-                disabled: disabledCtl,
-                onClick: () => {
-                  if (t.id === activeTemplate) return
-                  runFeatureSmart(item, geometry, { ...params, template: t.id })
-                },
-              },
-              active ? createElement('span', { className: 'dsh-geo-ls-card-check', 'aria-hidden': true }, '✓') : null,
-              createElement('div', { className: 'dsh-geo-ls-card-preview' }, featureCardPreview(geometry, t.id, params)),
-              createElement('span', { className: 'dsh-geo-ls-card-name' }, t.title),
-            )
-          }),
-        ),
-      ),
-
-      // ③ 样式选项（当前模板参数）
-      createElement(
+      ) : null,
+      fieldSelected ? createElement(
         'div',
         { className: `dsh-geo-cim-block dsh-geo-ls-opts${lineSmartOptsOpen ? '' : ' is-collapsed'}`, key: 'fs-opts-block' },
         createElement(
           'button',
-          {
-            type: 'button',
-            className: 'dsh-geo-cim-block-head',
-            'aria-expanded': lineSmartOptsOpen,
-            onClick: () => setLineSmartOptsOpen(open => !open),
-          },
+          { type: 'button', className: 'dsh-geo-cim-block-head', 'aria-expanded': lineSmartOptsOpen, onClick: () => setLineSmartOptsOpen(open => !open) },
           createElement('span', { className: 'dsh-geo-ls-opts-badge', 'aria-hidden': true }, '▤'),
           createElement('span', { className: 'dsh-geo-cim-block-title' }, `样式选项 · ${activeTitle}`),
           createElement('span', { className: 'dsh-geo-cim-block-chev', 'aria-hidden': true }, '▾'),
         ),
-        lineSmartOptsOpen ? createElement('div', { className: 'dsh-geo-cim-block-body' }, ...optionControls) : null,
-      ),
+        lineSmartOptsOpen ? createElement('div', { className: 'dsh-geo-cim-block-body' }, ...optionControls, ...legendControlsFor(item)) : null,
+      ) : null,
     )
   }
 
-  const renderStyleEditor = (item: GeoLayerDescriptor) => {
+  const renderStyleEditor = (
+    item: GeoLayerDescriptor,
+    inline?: { color: string; onPickColor: (color: string) => void; title: string; onClose: () => void },
+  ) => {
     const renderer = item.renderer
+    if (renderer?.type === 'heatmap') {
+      return createElement(
+        'p',
+        { className: 'dsh-geo-style-empty', key: 'heatmap-style-note' },
+        '当前为热力图样式：色带、高低标签、影响区域与柔化边缘请在上方「样式选项」调整；图层整体不透明度请使用图层卡片上的「不透明度」滑块。',
+      )
+    }
+    if (renderer?.type === 'dot-density') {
+      return createElement(
+        'p',
+        { className: 'dsh-geo-style-empty', key: 'dot-density-style-note' },
+        '当前为点密度（DotDensity）样式：请在上方「样式选项」调整点颜色、每个点代表的数值与点大小；图层整体不透明度请使用图层卡片上的「不透明度」滑块。',
+      )
+    }
     const simpleColor = !renderer || renderer.type === 'simple'
     // 分类/分级渲染：颜色由字段取值决定，但仍可更换各类共用的基础符号（形状/大小等）。
     const classRenderer = renderer?.type === 'unique-value' || renderer?.type === 'class-breaks'
@@ -4676,14 +5378,7 @@ export function MapPanel(props: MapPanelProps) {
           'span',
           { className: 'dsh-geo-cim-color-ctl' },
           createElement('span', { className: 'dsh-geo-cim-hex' }, value.toUpperCase()),
-          createElement('input', {
-            type: 'color',
-            className: 'dsh-geo-color',
-            value,
-            disabled: colorDisabled,
-            title,
-            onChange: (event: { target: { value: string } }) => onPick(event.target.value),
-          }),
+          createElement(ColorPickerField, { color: hexInputColor(value, '#0f766e'), disabled: colorDisabled, title, onChange: onPick }),
         ),
       )
     const cimNumberRow = (
@@ -4756,32 +5451,6 @@ export function MapPanel(props: MapPanelProps) {
         })
       }
     }
-    const symbolPicker =
-      !cimRef && symbolConfig && STYLEABLE_COLOR.has(item.sourceType)
-        ? [
-            createElement('span', { className: 'dsh-geo-style-label', key: 'label' }, '符号'),
-            createElement(
-              'button',
-              {
-                key: 'btn',
-                className: 'dsh-geo-symbol-btn',
-                disabled: !symbolEnabled,
-                title: !symbolEnabled
-                  ? '该图层暂不支持更换符号'
-                  : `打开${SYMBOL_GEOMETRY_LABEL[geometry as SymbolGeometry] ?? '符号'}库${classRenderer ? '（保留分类/分级配色）' : ''}`,
-                onClick: openSymbolMenu,
-              },
-              currentCimThumb
-                ? createElement('span', {
-                    className: 'dsh-geo-symbol-cim',
-                    dangerouslySetInnerHTML: { __html: currentCimThumb },
-                  })
-                : symbolSwatch(geometry as 'point' | 'line' | 'polygon', String(currentSymbol), color),
-              createElement('span', { className: 'dsh-geo-symbol-caret', 'aria-hidden': true }, '▾'),
-            ),
-          ]
-        : []
-
     // —— 已选 CIM 符号：在线样式面板式详细配置 ——
     const cimStrokeWidthValue =
       typeof cimStyle?.strokeWidth === 'number' ? cimStyle.strokeWidth : cimEntry?.outlineWidth ?? 1
@@ -4812,45 +5481,6 @@ export function MapPanel(props: MapPanelProps) {
     }
     const cimDetail = cimRef
       ? [
-          createElement(
-            'div',
-            { className: 'dsh-geo-cim-current', key: 'cim-current' },
-            createElement('span', { className: 'dsh-geo-style-label' }, '当前符号'),
-            createElement(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-geo-cim-current-card',
-                disabled: !symbolEnabled,
-                title: !symbolEnabled
-                  ? '该图层暂不支持更换符号'
-                  : classRenderer
-                    ? '打开符号库更换符号（保留分类/分级配色）'
-                    : '打开符号库更换符号',
-                onClick: openSymbolMenu,
-              },
-              createElement(
-                'span',
-                { className: 'dsh-geo-cim-current-thumb' },
-                currentCimThumb
-                  ? createElement('span', {
-                      className: 'dsh-geo-symbol-cim',
-                      dangerouslySetInnerHTML: { __html: currentCimThumb },
-                    })
-                  : symbolSwatch(
-                      geometry as 'point' | 'line' | 'polygon',
-                      String(currentSymbol),
-                      color,
-                    ),
-              ),
-              createElement(
-                'span',
-                { className: 'dsh-geo-cim-current-name' },
-                cimEntry?.title ?? cimRef.title ?? '符号',
-              ),
-              createElement('span', { className: 'dsh-geo-cim-current-arrow', 'aria-hidden': true }, '›'),
-            ),
-          ),
           // 轮廓宽度：多边形外轮廓（与「实线笔划 - 宽度」同一参数）
           cimEntry && geometry === 'polygon' && typeof cimEntry.outlineWidth === 'number'
             ? cimNumberRow(
@@ -4940,13 +5570,10 @@ export function MapPanel(props: MapPanelProps) {
                               : `按「${classFieldLabel ?? classField ?? '字段'}」分类着色`,
                           ),
                           unifiedColor
-                            ? createElement('input', {
-                                type: 'color',
-                                className: 'dsh-geo-color',
-                                value: unifiedColor,
+                            ? createElement(ColorPickerField, {
+                                color: unifiedColor,
                                 title: '统一颜色',
-                                onChange: (event: { target: { value: string } }) =>
-                                  setUnifiedColor(item.id, event.target.value),
+                                onChange: (value: string) => setUnifiedColor(item.id, value),
                               })
                             : null,
                         ),
@@ -5078,29 +5705,253 @@ export function MapPanel(props: MapPanelProps) {
         ].filter(Boolean)
       : null
 
+    const nonCimStyleExtras: any[] = symbolRenderer && !cimRef
+      ? [
+          ...(geometry === 'line' || geometry === 'polygon'
+            ? [
+                createElement(
+                  'div',
+                  { className: 'dsh-geo-cim-field', key: 'outline-style-row', style: { gridColumn: '1 / -1' } },
+                  createElement('span', { className: 'dsh-geo-cim-field-label' }, geometry === 'line' ? '线型样式' : '轮廓线型'),
+                  createElement('div', { className: 'dsh-geo-cim-field-ctl' },
+                    createElement(
+                      'select',
+                      {
+                        className: 'dsh-geo-input dsh-geo-cim-select',
+                        value: symbolSpec?.outlineStyle ?? (geometry === 'line' ? symbolSpec?.line ?? 'solid' : 'solid'),
+                        disabled: !STYLEABLE_COLOR.has(item.sourceType),
+                        'aria-label': '轮廓线型',
+                        onChange: (e: { target: { value: string } }) => {
+                          const v = e.target.value
+                          updateLayerStyle(item.id, {
+                            symbol: {
+                              ...(symbolSpec ?? {}),
+                              outlineStyle: v,
+                              ...(geometry === 'line' ? { line: v as GeoSymbolSpec['line'] } : {}),
+                            },
+                          })
+                        },
+                      },
+                      ...[
+                        ['solid', '实线 (solid)'], ['dash', '虚线 (dash)'], ['dot', '点线 (dot)'], ['dash-dot', '点划线 (dash-dot)'],
+                        ['long-dash', '长虚线 (long-dash)'], ['long-dash-dot', '长点划线 (long-dash-dot)'],
+                        ['short-dash', '短虚线 (short-dash)'], ['short-dot', '短点线 (short-dot)'],
+                      ].map(([v, label]) => createElement('option', { key: v, value: v }, label)),
+                    ),
+                  ),
+                ),
+              ]
+            : []),
+          ...(symbolSpec?.url
+            ? [
+                createElement(
+                  'div',
+                  { key: 'symbol-url-note', style: { gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4 } },
+                  createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                    createElement('img', { src: symbolSpec.url, alt: '当前图片符号', style: { width: 28, height: 28, objectFit: 'contain' } }),
+                    createElement('button', {
+                      type: 'button',
+                      className: 'dsh-geo-mini',
+                      disabled: !STYLEABLE_COLOR.has(item.sourceType),
+                      onClick: () => {
+                        const nextSym: GeoSymbolSpec = { ...(symbolSpec ?? {}) }
+                        delete nextSym.url
+                        updateLayerStyle(item.id, { symbol: nextSym })
+                      },
+                    }, '清除图片符号（恢复内置矢量符号）'),
+                  ),
+                  createElement('span', { className: 'dsh-geo-style-empty', style: { margin: 0 } }, '图片符号放大时不如矢量符号清晰。'),
+                ),
+              ]
+            : []),
+        ]
+      : []
+
+    const nonCimSymbolLabel = symbolConfig
+      ? symbolConfig.options.find(o => o.value === currentSymbol)?.label ?? '内置符号'
+      : '内置符号'
+    const nonCimSymbolName = symbolSpec?.url ? '自定义图片符号' : nonCimSymbolLabel
+    const nonCimThumbNode = symbolSpec?.url
+      ? createElement('img', { src: symbolSpec.url, alt: '当前图片符号', style: { width: 28, height: 28, objectFit: 'contain' } })
+      : currentCimThumb
+        ? createElement('span', { className: 'dsh-geo-symbol-cim', dangerouslySetInnerHTML: { __html: currentCimThumb } })
+        : geometry
+          ? symbolSwatch(geometry as 'point' | 'line' | 'polygon', String(currentSymbol), color)
+          : null
+
+    const nonCimParams: any[] = !cimRef && symbolRenderer && symbolConfig
+      ? [
+          cimColorRow(
+            'nc-color',
+            geometry === 'polygon' ? '填充颜色' : '颜色',
+            color,
+            simpleColor ? '符号颜色' : '分类/分级配色请在上方样式选项调整，或开启统一颜色',
+            value => {
+              if (simpleColor) updateLayerStyle(item.id, { color: value })
+              else if (classRenderer) setUnifiedColor(item.id, value)
+            },
+          ),
+          ...(geometry === 'point'
+            ? [
+                createElement(
+                  'div',
+                  { className: 'dsh-geo-cim-field', key: 'nc-marker-shape' },
+                  createElement('span', { className: 'dsh-geo-cim-field-label' }, '形状'),
+                  createElement('div', { className: 'dsh-geo-cim-field-ctl' },
+                    createElement('select', {
+                      className: 'dsh-geo-input dsh-geo-cim-select',
+                      value: String(currentSymbol),
+                      disabled: !symbolEnabled,
+                      'aria-label': '符号形状',
+                      onChange: (e: { target: { value: string } }) => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), marker: e.target.value as GeoSymbolSpec['marker'] } }),
+                    }, ...symbolConfig.options.map(o => createElement('option', { key: o.value, value: o.value }, o.label))),
+                  ),
+                ),
+                cimNumberRow('nc-marker-size', '大小', symbolSpec?.size ?? 10, { min: 2, max: 64, step: 1, unit: '像素', title: '点符号大小' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), size: value } })),
+                cimColorRow('nc-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '点符号轮廓颜色', value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineColor: value } })),
+                cimNumberRow('nc-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 10, step: 0.5, unit: '像素', title: '点符号轮廓宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineWidth: value } })),
+              ]
+            : []),
+          ...(geometry === 'line'
+            ? [cimNumberRow('nc-line-width', '线宽', symbolSpec?.width ?? 2, { min: 0.5, max: 24, step: 0.5, unit: '像素', title: '线条宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), width: value } }))]
+            : []),
+          ...(geometry === 'polygon'
+            ? [
+                createElement(
+                  'div',
+                  { className: 'dsh-geo-cim-field', key: 'nc-fill-style' },
+                  createElement('span', { className: 'dsh-geo-cim-field-label' }, '填充样式'),
+                  createElement('div', { className: 'dsh-geo-cim-field-ctl' },
+                    createElement('select', {
+                      className: 'dsh-geo-input dsh-geo-cim-select',
+                      value: symbolSpec?.fill ?? 'solid',
+                      disabled: !symbolEnabled,
+                      'aria-label': '填充样式',
+                      onChange: (e: { target: { value: string } }) => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), fill: e.target.value as GeoSymbolSpec['fill'] } }),
+                    },
+                    createElement('option', { value: 'solid' }, '实心填充'),
+                    createElement('option', { value: 'diagonal' }, '斜线填充'),
+                    createElement('option', { value: 'cross' }, '十字网格'),
+                    createElement('option', { value: 'horizontal' }, '水平线填充')),
+                  ),
+                ),
+                cimColorRow('nc-poly-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '面符号轮廓颜色', value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineColor: value } })),
+                cimNumberRow('nc-poly-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 12, step: 0.5, unit: '像素', title: '面符号轮廓宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineWidth: value } })),
+              ]
+            : []),
+          ...nonCimStyleExtras,
+          simpleColor
+            ? cimNumberRow('nc-opacity', '不透明度', Math.round(((renderer?.type === 'simple' ? renderer.opacity : undefined) ?? 1) * 100), { min: 5, max: 100, step: 1, unit: '%', title: '渲染器不透明度' }, value => updateRendererFields(item.id, { opacity: Number((value / 100).toFixed(2)) }))
+            : null,
+        ].filter(Boolean)
+      : []
+
+    const symbolParamsOpen = Boolean(symbolStyleParamsOpen[item.id])
+    const cardDisabled = !symbolEnabled
+
+    if (inline) {
+      const presets = ['#0f766e', '#2563eb', '#06b6d4', '#22c55e', '#84cc16', '#eab308', '#f97316', '#ef4444', '#ec4899', '#a855f7', '#6366f1', '#78350f', '#64748b', '#1e293b', '#ffffff', '#94a3b8', '#fb7185', '#14b8a6']
+      const symbolNodes = cimRef ? (cimDetail ?? []) : (classRenderer ? nonCimParams.filter(n => n?.key !== 'nc-color') : nonCimParams)
+      return createElement(
+        'div',
+        { className: 'dsh-geo-inline-style-editor', key: `inline-style-editor-${item.id}` },
+        createElement(
+          'div',
+          { className: 'dsh-geo-ise-head' },
+          createElement('span', null, '修改样式'),
+          createElement('span', { className: 'dsh-geo-ise-title', title: inline.title }, inline.title),
+          createElement('button', {
+            type: 'button',
+            className: 'dsh-geo-mini',
+            disabled: !symbolConfig,
+            onClick: openSymbolMenu,
+          }, '更换符号'),
+          createElement('button', {
+            type: 'button',
+            className: 'dsh-geo-mini',
+            onClick: inline.onClose,
+          }, '收起'),
+        ),
+        createElement(
+          'div',
+          { className: 'dsh-geo-ise-color-section' },
+          createElement('div', { className: 'dsh-geo-style-label', style: { marginBottom: 4 } }, '颜色'),
+          createElement(
+            'div',
+            { className: 'dsh-geo-ise-color-row' },
+            createElement(
+              'div',
+              { className: 'dsh-geo-ise-preset-grid' },
+              ...presets.map(c => createElement('button', {
+                key: c,
+                type: 'button',
+                className: 'dsh-geo-ise-preset',
+                style: { background: c },
+                title: `应用颜色 ${c}`,
+                'aria-label': `快捷颜色 ${c}`,
+                onClick: () => inline.onPickColor(c),
+              })),
+            ),
+            createElement(ColorPickerField, {
+              color: inline.color,
+              title: '自定义颜色',
+              onChange: inline.onPickColor,
+            }),
+          ),
+        ),
+        createElement(
+          'div',
+          { className: 'dsh-geo-style-params-wrap' },
+          ...symbolNodes,
+        ),
+      )
+    }
+
+    // 非单一符号（分类/分级）不显示独立「当前符号」卡片，由上方色块在下方展开修改样式面板。
+    if (classRenderer) return null
+
     return createElement(
       'div',
       { className: `dsh-geo-style${cimRef ? ' is-cim-detail' : ''}` },
-      ...(cimRef
-        ? cimDetail ?? []
-        : [
-            ...symbolPicker,
-            createElement('span', { className: 'dsh-geo-style-label', key: 'color-label' }, '颜色'),
-            createElement('input', {
-              key: 'color-input',
-              type: 'color',
-              className: 'dsh-geo-color',
-              value: color,
-              disabled: !STYLEABLE_COLOR.has(item.sourceType) || !simpleColor,
-              title: !STYLEABLE_COLOR.has(item.sourceType)
-                ? '该数据源不支持改颜色'
-                : !simpleColor
-                  ? '当前使用分类/分级渲染'
-                  : '图层颜色',
-              onChange: (event: { target: { value: string } }) =>
-                updateLayerStyle(item.id, { color: event.target.value }),
-            }),
-          ]),
+      createElement(CurrentSymbolCard, {
+        key: 'current-symbol-card',
+        preview: nonCimThumbNode,
+        name: cimRef ? (cimEntry?.title ?? cimRef.title ?? 'CIM 符号') : nonCimSymbolName,
+        subtitle: cimRef ? 'CIM' : classRenderer ? '分类/分级共用' : '内置符号',
+        disabled: cardDisabled,
+        editExpanded: symbolParamsOpen,
+        onChangeSymbol: openSymbolMenu,
+        onEditStyle: () => openAndScrollSymbolStyleParams(item.id),
+      }),
+      createElement(
+        'div',
+        {
+          key: 'symbol-style-params-anchor',
+          ref: (el: HTMLDivElement | null): void => {
+            if (el) styleParamsRefs.current.set(item.id, el)
+            else styleParamsRefs.current.delete(item.id)
+          },
+          className: 'dsh-geo-style-params-anchor',
+          style: { scrollMarginTop: 8 },
+        },
+        symbolParamsOpen
+          ? createElement(
+              'div',
+              { className: 'dsh-geo-style-params-wrap' },
+              createElement(
+                'div',
+                { className: 'dsh-geo-style-params-head' },
+                createElement('span', null, '符号样式参数'),
+                createElement('button', {
+                  type: 'button',
+                  className: 'dsh-geo-mini',
+                  onClick: () => setSymbolStyleParamsOpen(prev => ({ ...prev, [item.id]: false })),
+                }, '收起'),
+              ),
+              ...(cimRef ? (cimDetail ?? []) : nonCimParams),
+            )
+          : null,
+      ),
       ...(item.sourceType === 'geotiff' || item.sourceType === 'imageserver'
         ? [
             createElement('span', { className: 'dsh-geo-style-label', key: 'raster-role-label' }, '数据用途'),
@@ -5498,24 +6349,42 @@ export function MapPanel(props: MapPanelProps) {
       !renderer || renderer.type === 'simple' || renderer.type === 'unique-value' || renderer.type === 'class-breaks'
         ? renderer
         : undefined
-    // 支持更换符号的渲染器：单值 / 分类（唯一值）/ 分级；其他渲染器（热力图等）仅可查看。
+    // 支持更换符号的渲染器：单值 / 分类（唯一值）/ 分级；其他渲染器（热力图、点密度等）仅可查看。
     const symbolSelectable = !renderer || renderer.type === 'simple' || renderer.type === 'unique-value' || renderer.type === 'class-breaks'
-    const currentCimId = symbolRenderer && 'symbol' in symbolRenderer ? symbolRenderer.symbol?.cimRef?.id : undefined
-    const currentCimSrc = symbolRenderer && 'symbol' in symbolRenderer ? symbolRenderer.symbol?.cimRef?.src : undefined
+    const currentSymbolSpec = symbolRenderer && 'symbol' in symbolRenderer ? symbolRenderer.symbol : undefined
+    const currentCimId = currentSymbolSpec?.cimRef?.id
+    const currentCimSrc = currentSymbolSpec?.cimRef?.src
     const manifest = symbolManifest
-    // GeoScene Online 逻辑：符号类别按当前编辑的几何类型取来源——点只列点、线只列线、面只列面。
     const groups = groupsForGeometry(manifest, geometry)
-    // 类别下拉按 family（经典符号 / 矢量符号）分组显示。
+    // 类别下拉按 family（经典符号 / 矢量符号）分组显示；第一项「全部」与「已上传的符号」置顶。
     const families: Array<{ name: string; items: typeof groups }> = []
     for (const group of groups) {
       const family = families.find(entry => entry.name === group.family)
       if (family) family.items.push(group)
       else families.push({ name: group.family, items: [group] })
     }
-    const activeGroup = groups.some(group => group.id === symbolGroup) ? symbolGroup : groups[0]?.id ?? ''
-    const visibleSymbols = symbolsForGroup(manifest, geometry, activeGroup)
-    const groupTitle = groups.find(g => g.id === activeGroup)?.title ?? geometryTitleOf(manifest, geometry)
+    const isSpecialGroup = symbolGroup === ALL_SYMBOLS_GROUP_ID || symbolGroup === CUSTOM_SYMBOLS_GROUP_ID
+    const activeGroup = isSpecialGroup || groups.some(group => group.id === symbolGroup)
+      ? symbolGroup
+      : ALL_SYMBOLS_GROUP_ID
+    const query = symbolSearch.trim().toLowerCase()
+    const visibleSymbols = activeGroup === CUSTOM_SYMBOLS_GROUP_ID
+      ? []
+      : filterSymbolsForGallery(manifest, geometry, activeGroup, symbolSearch)
+    const visibleCustom = geometry === 'point'
+      ? customSymbols.filter(rec => {
+          if (query) return rec.title.toLowerCase().includes(query) || rec.id.toLowerCase().includes(query)
+          if (activeGroup === CUSTOM_SYMBOLS_GROUP_ID || activeGroup === ALL_SYMBOLS_GROUP_ID) return true
+          return false
+        })
+      : []
+    const groupTitle = activeGroup === ALL_SYMBOLS_GROUP_ID
+      ? '全部符号'
+      : activeGroup === CUSTOM_SYMBOLS_GROUP_ID
+        ? '已上传的符号'
+        : groups.find(g => g.id === activeGroup)?.title ?? geometryTitleOf(manifest, geometry)
     const geometryTitle = geometryTitleOf(manifest, geometry)
+    const canUploadCustom = geometry === 'point' && symbolSelectable
 
     const chooseSymbol = (entry: SymbolManifestEntry) => {
       // 防御：点/线/面样式严格隔离，任何跨几何类型的符号都不会被写入图层。
@@ -5523,11 +6392,120 @@ export function MapPanel(props: MapPanelProps) {
       // 使尚未返回的智能制图字段采样请求失效，避免选完符号后被异步回包覆盖回分类/分级样式。
       lineSmartSeqRef.current[item.id] = (lineSmartSeqRef.current[item.id] ?? 0) + 1
       if (lineSmartLoading[item.id]) setLineSmartLoading(previous => ({ ...previous, [item.id]: false }))
-      // 单一符号直接生效所选 CIM 原生样式；分类/分级仅替换基础符号并保留分类配色（不改 unifiedColor）。
+      // 单一符号直接生效所选 CIM 原生样式（同时清除 url）；分类/分级仅替换基础符号并保留分类配色。
       const nextRenderer = buildRendererWithCimSelection(entry, renderer, geometry)
       applyLineRendererSpec(item.id, nextRenderer)
       setSymbolMenu(null)
     }
+
+    const applyCustomSymbol = (rec: CustomSymbolRecord) => {
+      if (geometry !== 'point' || !symbolSelectable) return
+      const nextSymbol: GeoSymbolSpec = { ...(currentSymbolSpec ?? {}), url: rec.url, size: currentSymbolSpec?.size ?? 24 }
+      // 图片符号与 CIM / 内置参数互不污染：清除 cimRef、cimColors，选回内置/CIM 时由画廊路径清 url。
+      delete nextSymbol.cimRef
+      delete nextSymbol.cimColors
+      if (renderer && (renderer.type === 'unique-value' || renderer.type === 'class-breaks')) {
+        applyLineRendererSpec(item.id, { ...renderer, symbol: nextSymbol })
+      } else {
+        applyLineRendererSpec(item.id, {
+          type: 'simple',
+          ...(renderer?.type === 'simple' ? renderer : {}),
+          symbol: nextSymbol,
+        })
+      }
+    }
+
+    const handleUploadChange = (event: { target: HTMLInputElement }) => {
+      const file = event.target.files?.[0]
+      event.target.value = ''
+      if (!file || !canUploadCustom) return
+      const lower = file.name.toLowerCase()
+      if (!lower.endsWith('.svg') && !lower.endsWith('.png')) {
+        setSymbolUploadError('仅支持 .svg 或 .png 图片文件')
+        return
+      }
+      void (async () => {
+        try {
+          const dataUrl = await rasterizeSymbolFileToDataUrl(file, 128)
+          const rec: CustomSymbolRecord = {
+            id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            title: file.name.replace(/\.(svg|png)$/i, '') || '上传符号',
+            url: dataUrl,
+            geometry: 'point',
+            createdAt: Date.now(),
+          }
+          const nextList = [rec, ...customSymbols]
+          const saved = saveCustomSymbols(nextList)
+          // 即使 localStorage 配额超限，本次会话内存中仍保留并应用该符号，同时明确提示用户。
+          setCustomSymbols(nextList)
+          setSymbolUploadError(saved ? '' : '本地存储空间不足，符号已在本次会话应用但未能持久保存，请删除部分已上传符号后重试')
+          applyCustomSymbol(rec)
+          setSymbolGroup(CUSTOM_SYMBOLS_GROUP_ID)
+        } catch (err) {
+          setSymbolUploadError(`符号上传失败：${err instanceof Error ? err.message : String(err)}`)
+        }
+      })()
+    }
+
+    const customTiles = visibleCustom.map(rec => {
+      const active = Boolean(currentSymbolSpec?.url && currentSymbolSpec.url === rec.url)
+      return createElement(
+        'div',
+        { key: rec.id, style: { position: 'relative', display: 'inline-flex' } },
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: `dsh-geo-sg-tile${active ? ' is-active' : ''}`,
+            title: `${rec.title}（已上传符号）`,
+            'aria-pressed': active,
+            disabled: !symbolSelectable,
+            onClick: () => applyCustomSymbol(rec),
+          },
+          createElement('span', { className: 'dsh-geo-sg-thumb', style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center' } },
+            createElement('img', { src: rec.url, alt: rec.title, style: { width: 28, height: 28, objectFit: 'contain' } }),
+          ),
+          createElement('span', { className: 'dsh-geo-sg-label' }, rec.title),
+        ),
+        createElement('button', {
+          type: 'button',
+          title: `删除已上传符号 ${rec.title}`,
+          'aria-label': `删除上传符号 ${rec.title}`,
+          style: { position: 'absolute', top: 2, right: 2, border: 0, borderRadius: 8, fontSize: 10, lineHeight: '14px', padding: '0 4px', cursor: 'pointer', background: 'rgba(15,23,42,0.55)', color: '#fff' },
+          onClick: (ev: { stopPropagation: () => void }) => {
+            ev.stopPropagation()
+            const nextList = customSymbols.filter(c => c.id !== rec.id)
+            const saved = saveCustomSymbols(nextList)
+            if (!saved) setSymbolUploadError('删除后保存到本地存储失败')
+            setCustomSymbols(nextList)
+          },
+        }, '×'),
+      )
+    })
+
+    const builtInTiles = visibleSymbols.map(entry => {
+      const active =
+        !currentSymbolSpec?.url &&
+        entry.geometry === geometry &&
+        (currentCimSrc ? currentCimSrc === entry.src : currentCimId === entry.id)
+      const thumb = symbolThumbs[entry.src]
+      return createElement(
+        'button',
+        {
+          key: entry.id,
+          ref: active ? activeSymbolTileRef : undefined,
+          className: `dsh-geo-sg-tile${active ? ' is-active' : ''}`,
+          title: entry.title,
+          disabled: !symbolSelectable,
+          onClick: () => chooseSymbol(entry),
+        },
+        createElement('span', {
+          className: `dsh-geo-sg-thumb${thumb ? '' : ' is-loading'}`,
+          dangerouslySetInnerHTML: { __html: thumb ?? '' },
+        }),
+        createElement('span', { className: 'dsh-geo-sg-label' }, entry.title),
+      )
+    })
 
     return createPortal(
       createElement(
@@ -5590,7 +6568,21 @@ export function MapPanel(props: MapPanelProps) {
             '×',
           ),
         ),
-        // 类别下拉：仅列出当前几何类型的类别，按 family 分组
+        // 搜索框：输入非空时忽略当前类别按 title/id 匹配当前几何类型的符号
+        createElement(
+          'div',
+          { className: 'dsh-geo-sg-cat', key: 'search-row' },
+          createElement('span', { className: 'dsh-geo-style-label' }, '搜索'),
+          createElement('input', {
+            type: 'text',
+            className: 'dsh-geo-input dsh-geo-sg-search',
+            placeholder: '搜索符号',
+            value: symbolSearch,
+            'aria-label': '搜索符号',
+            onChange: (event: { target: { value: string } }) => setSymbolSearch(event.target.value),
+          }),
+        ),
+        // 类别下拉：第一项「全部」、第二项「已上传的符号」，其余按 family 分组
         createElement(
           'div',
           { className: 'dsh-geo-sg-cat', key: 'cat' },
@@ -5600,71 +6592,89 @@ export function MapPanel(props: MapPanelProps) {
             {
               className: 'dsh-geo-input dsh-geo-sg-select',
               value: activeGroup,
-              disabled: !symbolSelectable || groups.length === 0,
+              disabled: !symbolSelectable,
               onChange: (event: { target: { value: string } }) => setSymbolGroup(event.target.value),
             },
-            ...(groups.length === 0
-              ? [createElement('option', { key: 'none', value: '' }, '暂无类别')]
-              : families.map(family =>
-                  createElement(
-                    'optgroup',
-                    { key: family.name, label: family.name },
-                    ...family.items.map(group =>
-                      createElement('option', { key: group.id, value: group.id }, group.title),
-                    ),
-                  ),
-                )),
+            createElement('option', { key: 'all-symbols', value: ALL_SYMBOLS_GROUP_ID }, '全部'),
+            ...(geometry === 'point'
+              ? [createElement('option', { key: 'custom-symbols', value: CUSTOM_SYMBOLS_GROUP_ID }, `已上传的符号（${customSymbols.length}）`)]
+              : []),
+            ...families.map(family =>
+              createElement(
+                'optgroup',
+                { key: family.name, label: family.name },
+                ...family.items.map(group =>
+                  createElement('option', { key: group.id, value: group.id }, group.title),
+                ),
+              ),
+            ),
           ),
         ),
-        // 缩略图墙
+        createElement(
+          'div',
+          { className: 'dsh-geo-sg-cat', key: 'upload-row', style: { flexDirection: 'column', alignItems: 'stretch', gap: 4 } },
+          createElement(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            createElement('button', {
+              type: 'button',
+              className: 'dsh-geo-mini dsh-geo-sg-upload',
+              disabled: !canUploadCustom,
+              title: canUploadCustom ? '上传 .svg / .png 图片符号（自动缩放至最长边 ≤128px）' : '上传符号仅对点几何开放，线/面几何不支持图片符号',
+              onClick: () => symbolFileInputRef.current?.click(),
+            }, '+ 上传符号'),
+            geometry !== 'point'
+              ? createElement('span', { style: { fontSize: 10.5, color: 'var(--geo-desc)' } }, '仅点符号支持上传图片')
+              : createElement('span', { style: { fontSize: 10.5, color: 'var(--geo-desc)' } }, '支持 .svg / .png，最长边 ≤128px'),
+          ),
+          createElement('input', {
+            ref: symbolFileInputRef,
+            type: 'file',
+            accept: '.svg,.png',
+            style: { display: 'none' },
+            onChange: handleUploadChange,
+          }),
+          symbolUploadError
+            ? createElement('span', { role: 'alert', style: { fontSize: 10.5, color: '#dc2626' } }, symbolUploadError)
+            : null,
+        ),
+        // 提示
         !symbolSelectable
           ? createElement(
               'p',
-              { className: 'dsh-geo-style-empty' },
-              '当前为热力图等不支持 CIM 符号的渲染方式；请先在上方「智能制图」选择「不映射字段（位置 / 单一符号）」后再更换符号。',
+              { className: 'dsh-geo-style-empty', key: 'not-selectable' },
+              '当前为热力图或点密度样式，不使用基础符号；如需更换符号，请点击上方「位置(单一符号)」卡片切换。',
             )
-          : null,
+          : createElement('p', { className: 'dsh-geo-style-empty', key: 'img-hint', style: { margin: '0 8px 4px', fontSize: 10 } }, '图片符号放大时不如矢量符号清晰。'),
+        // 缩略图墙（已上传符号 + 内置/CIM 符号合并展示）
         createElement(
           'div',
           {
             className: `dsh-geo-sg-body${symbolGridView ? ' is-grid' : ' is-list'}`,
             key: 'body',
           },
-          visibleSymbols.length === 0
-            ? createElement(
-                'p',
-                { className: 'dsh-geo-style-empty' },
-                !manifest ? '符号库加载中或不可用…' : groups.length === 0 ? '当前几何类型暂无可用符号' : '该类别暂无符号',
-              )
-            : visibleSymbols.map(entry => {
-                const active =
-                  entry.geometry === geometry &&
-                  (currentCimSrc ? currentCimSrc === entry.src : currentCimId === entry.id)
-                const thumb = symbolThumbs[entry.src]
-                return createElement(
-                  'button',
-                  {
-                    key: entry.id,
-                    ref: active ? activeSymbolTileRef : undefined,
-                    className: `dsh-geo-sg-tile${active ? ' is-active' : ''}`,
-                    title: entry.title,
-                    disabled: !symbolSelectable,
-                    onClick: () => chooseSymbol(entry),
-                  },
-                  createElement('span', {
-                    className: `dsh-geo-sg-thumb${thumb ? '' : ' is-loading'}`,
-                    dangerouslySetInnerHTML: { __html: thumb ?? '' },
-                  }),
-                  createElement('span', { className: 'dsh-geo-sg-label' }, entry.title),
-                )
-              }),
+          ...(customTiles.length + builtInTiles.length > 0
+            ? [...customTiles, ...builtInTiles]
+            : [
+                createElement(
+                  'p',
+                  { className: 'dsh-geo-style-empty', key: 'empty' },
+                  query
+                    ? '没有匹配的符号'
+                    : activeGroup === CUSTOM_SYMBOLS_GROUP_ID
+                      ? '尚未上传自定义符号，点击上方「+ 上传符号」添加'
+                      : !manifest
+                        ? '符号库加载中或不可用…'
+                        : '该类别暂无符号',
+                ),
+              ]),
         ),
         // 底部说明
         createElement(
           'div',
           { className: 'dsh-geo-sg-footer', key: 'footer' },
           createElement('span', null, groupTitle),
-          createElement('span', { className: 'dsh-geo-sg-count' }, `${visibleSymbols.length} 个符号`),
+          createElement('span', { className: 'dsh-geo-sg-count' }, `${customTiles.length + builtInTiles.length} 个符号`),
         ),
       ),
       document.body,
@@ -5887,7 +6897,8 @@ export function MapPanel(props: MapPanelProps) {
         { className: 'dsh-geo-side-body' },
         item
           ? [
-              createElement(
+              STYLEABLE_COLOR.has(item.sourceType)
+                ? createElement(
                 'div',
                 { className: `dsh-geo-style-section${styleSectionOpen ? '' : ' is-collapsed'}`, key: 'section' },
                 createElement(
@@ -5922,21 +6933,14 @@ export function MapPanel(props: MapPanelProps) {
                         : geometry === 'point' || geometry === 'polygon'
                           ? renderFeatureSmartMapping(item, geometry)
                           : null,
-                      createElement(
-                        'p',
-                        { className: 'dsh-geo-style-empty' },
-                        geometry === 'line'
-                          ? '上方「智能制图」按字段生成单色、颜色分级、线宽分级或唯一值样式并即时生效；下方「符号」按钮可打开线符号库更换 CIM 线符号并细调笔划参数。'
-                          : geometry === 'point'
-                            ? '上方「智能制图」按字段生成单色、颜色分级、大小分级或唯一值点样式并即时生效；下方「当前符号」可打开点符号库更换 CIM 符号并细调旋转、锚点等参数。'
-                            : geometry === 'polygon'
-                              ? '上方「智能制图」按字段生成单色填充、颜色分级或唯一值面样式并即时生效；下方「当前符号」可打开面符号库更换图案填充符号并细调参数。'
-                              : '点击「当前符号」打开符号库调整符号样式，修改即时生效。',
-                      ),
+                      item.renderer && (item.renderer.type === 'unique-value' || item.renderer.type === 'class-breaks')
+                        ? createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 11 }, key: 'class-swatch-hint' }, '点击上方分级色块或值列表中的色块，即可在下方展开修改样式面板。')
+                        : createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 11 }, key: 'single-symbol-hint' }, '下方「当前符号」可更换符号并点击「修改样式」调整参数。'),
                       renderStyleEditor(item),
                     )
                   : null,
-              ),
+              )
+                : null,
               labelable
                 ? createElement(
                     'div',
@@ -6099,15 +7103,19 @@ export function MapPanel(props: MapPanelProps) {
     if (dialog === 'none') return null
 
     if (layerPick) {
-      const allPicked = pickedLayers.length === layerPick.layers.length
+      const isEmptyLayer = (name: string) => (layerPick.layerCounts?.[name] ?? -1) === 0
+      const selectableLayers = layerPick.layers.filter(name => !isEmptyLayer(name))
+      const allPicked = selectableLayers.length > 0 && selectableLayers.every(name => pickedLayers.includes(name))
       const toggleLayer = (name: string) => {
+        if (isEmptyLayer(name)) return
         setPickedLayers(previous =>
           previous.includes(name) ? previous.filter(item => item !== name) : [...previous, name],
         )
       }
       const toggleAll = () => {
-        setPickedLayers(allPicked ? [] : [...layerPick.layers])
+        setPickedLayers(allPicked ? [] : [...selectableLayers])
       }
+      const isFileImportPick = layerPick.kind === 'filegdb' && dialog === 'file'
       return mask(
         dialogHead('选择图层'),
         createElement(
@@ -6128,23 +7136,35 @@ export function MapPanel(props: MapPanelProps) {
             style: { maxHeight: 240, overflowY: 'auto', border: '1px solid var(--dsh-border, #ddd)', borderRadius: 4, padding: '4px 8px' },
           },
           layerPick.layers.map(name => {
+            const empty = isEmptyLayer(name)
             const fsEntries =
               layerPick.kind === 'featureserver'
                 ? ((layerPick.descriptor.metadata?.arcgisLayers ?? []) as { id: number; name: string }[])
                 : []
             const fsId = fsEntries.find(item => item.name === name)?.id
+            const labelText = empty
+              ? `${name}（空图层）`
+              : fsId === undefined ? name : `${name} (id: ${fsId})`
             return createElement(
               'label',
               {
                 key: name,
-                style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 0', cursor: 'pointer' },
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '3px 0',
+                  cursor: empty ? 'not-allowed' : 'pointer',
+                  ...(empty ? { opacity: 0.55 } : {}),
+                },
               },
               createElement('input', {
                 type: 'checkbox',
-                checked: pickedLayers.includes(name),
+                disabled: empty,
+                checked: !empty && pickedLayers.includes(name),
                 onChange: () => toggleLayer(name),
               }),
-              createElement('span', null, fsId === undefined ? name : `${name} (id: ${fsId})`),
+              createElement('span', null, labelText),
             )
           }),
         ),
@@ -6155,11 +7175,11 @@ export function MapPanel(props: MapPanelProps) {
           createElement('button', {
             className: 'dsh-geo-btn',
             onClick: () => {
-              // 返回工作区浏览，不关闭整个弹框
               setLayerPick(null)
               setPickedLayers([])
+              if (isFileImportPick) setDialog('none')
             },
-          }, '返回工作区'),
+          }, isFileImportPick ? '取消' : '返回工作区'),
           createElement(
             'button',
             {
@@ -6261,18 +7281,18 @@ export function MapPanel(props: MapPanelProps) {
               setDragOver(true)
             },
             onDragLeave: () => setDragOver(false),
-            onDrop: (event: { preventDefault(): void; dataTransfer: { files: FileList } }) => {
+            onDrop: (event: { preventDefault(): void; dataTransfer: DataTransfer }) => {
               event.preventDefault()
               setDragOver(false)
-              void handleFiles(event.dataTransfer.files)
+              void handleDropzoneDrop(event.dataTransfer)
             },
           },
           icon(ICON_UPLOAD, 26),
-          createElement('strong', null, '点击选择文件，或拖拽到此处'),
+          createElement('strong', null, '点击选择文件，或拖拽文件 / .gdb 文件夹到此处'),
           createElement(
             'span',
             { className: 'dsh-geo-hint' },
-            '支持 FileGDB(zip) / Shapefile(zip) / GeoTIFF / GeoJSON / CSV，可多选',
+            '支持 FileGDB（拖入 .gdb 文件夹或上传 .gdb.zip）/ Shapefile(zip) / GeoTIFF / GeoJSON / CSV，可多选',
           ),
         ),
         busy ? createElement('p', { className: 'dsh-geo-hint' }, '正在解析文件…') : null,
@@ -6751,6 +7771,10 @@ export function MapPanel(props: MapPanelProps) {
         'div',
         { className: 'dsh-geo-map-wrap' },
         createElement('div', { ref: containerRef, className: 'dsh-geo-map' }),
+        createElement(LegendCard, {
+          layers: descriptors,
+          onHideLayer: (id: string) => updateDescriptorFields(id, { legendVisible: false }),
+        }),
         styleApplying
           ? createElement(
               'div',

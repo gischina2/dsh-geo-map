@@ -42,8 +42,8 @@ try {
       assert.ok(breaks[i - 1].max < breaks[i].max, `${method} strictly increasing`)
     }
   }
-  assert.equal(clampClasses(0), 2)
-  assert.equal(clampClasses(99), 7)
+  assert.equal(clampClasses(0), 1)
+  assert.equal(clampClasses(99), 10)
   assert.equal(computeLineBreaks([], 5, 'natural-breaks').length, 0)
   assert.equal(computeLineBreaks([5, 5, 5], 4, 'equal-interval').length, 1)
 
@@ -137,7 +137,9 @@ try {
       { name: 'created', type: 'date' },
     ],
   }
-  assert.deepEqual(listLineMappingFields(fakeLayer).map(f => f.name), ['shape_len', 'fclass'])
+  assert.deepEqual(listLineMappingFields(fakeLayer).map(f => f.name), ['shape_len', 'fclass', 'created'])
+  assert.equal(listLineMappingFields(fakeLayer)[2].kind, 'date')
+  assert.deepEqual(listLineMappingFields(fakeLayer).map(f => f.type), ['double', 'string', 'date'])
   assert.equal(fieldKindOf(fakeLayer, 'shape_len'), 'numeric')
   assert.equal(fieldKindOf(fakeLayer, 'fclass'), 'categorical')
 

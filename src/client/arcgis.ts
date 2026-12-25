@@ -62,6 +62,13 @@ export interface ArcgisModule {
   SimpleRenderer: any
   UniqueValueRenderer: any
   ClassBreaksRenderer: any
+  HeatmapRenderer: any
+  DotDensityRenderer: any
+  PictureMarkerSymbol: any
+  arcade: {
+    createArcadeProfile(profile?: string): any
+    createArcadeExecutor(script: string, profile?: any): Promise<any>
+  }
   Zoom: any
   Home: any
   LayerList: any

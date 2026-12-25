@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { GeoError, GeoLayerDescriptor } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
+import { MIN_CLASSES, MAX_CLASSES, DEFAULT_CLASSES } from '@shared/smartStyleLimits'
 import { ConfigStore, defaultConfig } from './config'
 import { LayerStore } from './layers'
 import { PendingQueue } from './pending'
@@ -227,6 +228,20 @@ function summarizeLayer(descriptor: GeoLayerDescriptor) {
           renderer: {
             type: renderer.type,
             ...('field' in renderer && renderer.field ? { field: renderer.field } : {}),
+            ...('valueExpression' in renderer && renderer.valueExpression ? { valueExpression: renderer.valueExpression } : {}),
+            ...(renderer.type === 'class-breaks' && renderer.normalizationField ? { normalizationField: renderer.normalizationField } : {}),
+            ...(renderer.type === 'unique-value' || renderer.type === 'class-breaks'
+              ? {
+                  ...(renderer.secondaryField ? { secondaryField: renderer.secondaryField } : {}),
+                }
+              : {}),
+            ...(renderer.type === 'dot-density'
+              ? {
+                  dotValue: renderer.dotValue ?? 1,
+                  dotSize: renderer.dotSize ?? 2,
+                  fields: renderer.fields ? renderer.fields.map(f => f.field) : renderer.field ? [renderer.field] : [],
+                }
+              : {}),
             ...(renderer.type === 'class-breaks'
               ? { classes: renderer.classBreakInfos?.length ?? renderer.colors?.length ?? 0 }
               : {}),
@@ -588,6 +603,10 @@ export function apply(ctx: any): void {
         description: [
           '修改地图面板中已存在图层的属性（title、opacity、visible、renderer、viewType 等），不需要重新探测数据。',
           'patch 会浅合并到原 descriptor；返回 ok、state 与回执。图层不存在时 state=skipped。',
+          '样式与常用属性（opacity、visible、title、renderer、labeling、popup 等）原地生效不重建图层。',
+          '示例 1（分级+归一化）：{"renderer":{"type":"class-breaks","field":"pop","normalizationField":"area","classBreakInfos":[{"min":0,"max":10,"color":"#dbeafe"},{"min":10,"max":100,"color":"#2563eb"}]},"opacity":0.85}。',
+          '示例 2（Arcade 表达式分级）：{"renderer":{"type":"class-breaks","valueExpression":"$feature.pop / $feature.area","classBreakInfos":[{"min":0,"max":1,"color":"#fee2e2"},{"min":1,"max":5,"color":"#dc2626"}]}}（field 与 valueExpression 互斥）。',
+          '示例 3（点密度/图片符号）：{"renderer":{"type":"dot-density","field":"pop","color":"#2563eb","dotValue":1000,"dotSize":2}} 或 {"renderer":{"type":"simple","symbol":{"url":"https://example/icon.png","size":24}}}。',
         ].join(' '),
         parameters: {
           type: 'object',
@@ -598,12 +617,18 @@ export function apply(ctx: any): void {
           required: ['id', 'patch'],
         },
         output: { schema: { type: 'string' }, render: (_a: unknown, value: string) => [{ type: 'text', text: value }] },
-        execute: async (args: { id?: string; patch?: Partial<GeoLayerDescriptor> }, exec: any) => {
+        execute: async (
+          args: {
+            id?: string
+            patch?: Partial<GeoLayerDescriptor>
+          },
+          exec: any,
+        ) => {
           if (!args.id || !args.patch) {
             return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'geo_update 需要 id 与 patch') })
           }
           const sessionId: string | undefined = exec?.agent?.session?.id
-          const { ts, attempt } = pending.pushAction('update', args.id, sessionId, args.patch)
+          const { ts, attempt } = pending.pushAction('update', args.id, sessionId, args.patch as Partial<GeoLayerDescriptor>)
           const receipt = await pending.waitForStatus(args.id, 12000, 'layer', attempt)
           return JSON.stringify({
             ok: receipt?.state === 'loaded',
@@ -651,50 +676,203 @@ export function apply(ctx: any): void {
         name: 'geo_smart_style',
         timeoutMs: 25000,
         description: [
-          '字段驱动智能制图：让地图面板读取指定图层某个字段的取值分布，自动生成样式并原地应用。',
-          '与面板「样式 → 智能制图」按钮共用同一套算法：method=auto 时数值字段生成等间距分级（class-breaks，默认 5 级，classes 可调 2..9），类别字段生成唯一值（unique-value，按频次取前 8 类）。',
-          '返回 ok、state(applied/failed/pending)、renderer（实际应用的样式）与 stats（抽样数、有效值数、数值极值/均值或不同取值数/高频取值）。',
+          '智能制图：让地图面板按指定字段取值分布生成样式并原地应用，与面板「样式 → 智能制图」共用同一算法（自然间断点/等间隔/分位数/标准差/手动 5 种方法、30+ 色带、点线面参数构建器、抽样上限 10000）。',
+          '兼容旧参数：method=auto 按字段类型选模板（数值→颜色分级 color，类别→唯一值 unique），method=unique 对应唯一值，method=class-breaks 对应颜色分级；也可直接传 template=location/color/size/unique/heatmap（点图层 template=heatmap 时 field 可省略，field 不传且无字段模板默认单色）。',
+          '分级默认方法为自然间断点（natural-breaks），也可用 method=natural-breaks/equal-interval/quantile/std-dev/manual 指定分级方法；分级数 classes 范围 1..10、默认 5（与面板一致，超出范围返回校验错误）；method=manual 建议同时传 manualBreaks（严格递增有限数值数组）。唯一值默认全部类别（最多 500，可用 uniqueLimit 调整），点图层不再强制统一颜色。',
+          '可选样式参数：theme 支持 high-to-low/above-below/above/below/center/extreme（并兼容旧 low-to-high/diverging），themeAnchor/themeBandWidth 控制主题参考值与半宽；reverseRamp 翻转色带；roundClasses 中间断点取整步长（默认 0 不取整）；normalizationField 指定划分依据数值字段（按 v/norm 比值抽样与分级）。',
+          'P2 新增：template 扩展支持 dot-density（点密度，需 field，可配 dotValue>0、dotSize 1..10、color）、color-size（颜色和大小，field 为主字段，secondaryField 为大小字段）与 unique-size（类型和大小）；支持 valueExpression（Arcade 源码，与 field 互斥）替代 field 做数值分级或唯一值，支持日期字段做 unique。手动断点 manual 同样按样本极值校验。',
+          '返回 ok、state(applied/failed/pending)、renderer（实际应用的样式）与 stats（抽样数、有效值数、数值极值/均值、断点数 breakCount、模板名 template 或不同取值数/高频取值）。',
           '图层 id 来自 geo_render 的返回或 geo_layers；面板未打开或 15 秒内未执行时返回 state=pending。',
         ].join(' '),
         parameters: {
           type: 'object',
           properties: {
             id: { type: 'string', description: '目标图层 descriptor id' },
-            field: { type: 'string', description: '用于制图的字段名（源字段名，不是别名）' },
+            field: { type: 'string', description: '用于制图的字段名（源字段名，不是别名）；template 为 location/heatmap 时可省略' },
+            template: {
+              type: 'string',
+              enum: ['location', 'color', 'size', 'unique', 'heatmap', 'dot-density', 'color-size', 'unique-size'],
+              description: '可选，面板智能制图模板：location 单一符号、color 颜色分级、size 大小分级、unique 唯一值、heatmap 热点图（仅点图层）、dot-density 点密度、color-size 颜色和大小、unique-size 类型和大小；显式传入时优先于旧 method 映射',
+            },
+            valueExpression: { type: 'string', description: '可选，Arcade 表达式源码（如 $feature.A / $feature.B），与 field 互斥，二选一非空' },
+            valueExpressionTitle: { type: 'string', description: '可选，表达式显示名称' },
+            secondaryField: { type: 'string', description: '可选，第二数值字段名（color-size / unique-size 模板中映射大小）' },
+            dotValue: { type: 'number', description: '可选，点密度模板每个点代表的数值（>0，默认 1）' },
+            dotSize: { type: 'number', description: '可选，点密度模板点大小（1..10 px，默认 2）' },
+            sizeRange: { type: 'array', items: { type: 'number' }, description: '可选，双变量大小范围 [minPx, maxPx]（min < max）' },
+            sizeMinValue: { type: 'number', description: '可选，第二属性 SizeVariable 数据下限 minDataValue（默认取采样最小值）' },
+            sizeMaxValue: { type: 'number', description: '可选，第二属性 SizeVariable 数据上限 maxDataValue（默认取采样最大值）' },
+            color: { type: 'string', description: '可选，点密度/大小模板的基础颜色（#rrggbb）' },
             method: {
               type: 'string',
-              enum: ['auto', 'unique', 'class-breaks'],
-              description: '可选，生成方式；默认 auto（数值分级、类别唯一值）',
+              enum: ['auto', 'unique', 'class-breaks', 'natural-breaks', 'equal-interval', 'quantile', 'std-dev', 'manual'],
+              description: '可选，旧值 auto/unique/class-breaks 分别映射到推荐模板/唯一值/颜色分级；natural-breaks/equal-interval/quantile/std-dev/manual 指定分级方法（默认 natural-breaks）',
             },
-            classes: { type: 'number', description: '可选，分级数 2..9；仅 class-breaks 或数值字段 auto 生效，默认 5' },
+            classes: { type: 'number', description: '可选，分级数 1..10，默认 5（与面板一致）；超出 1..10 返回 INVALID_REF 校验错误' },
+            manualBreaks: { type: 'array', items: { type: 'number' }, description: '可选，method=manual 时的手动内部断点数组（有限数值、严格递增）' },
+            stdDevMultiplier: { type: 'number', enum: [0.5, 1, 2], description: '可选，method=std-dev 时的标准差倍数（0.5 / 1 / 2，默认 1）' },
+            rampId: { type: 'string', description: '可选，颜色模板色带 id（如 blue、teal、green、yor、orange、purple、grays 或色带图库 id）' },
+            paletteId: { type: 'string', description: '可选，唯一值色板 id（如 smart、classic、soft、earth）' },
+            theme: {
+              type: 'string',
+              enum: ['high-to-low', 'low-to-high', 'diverging', 'above-below', 'above', 'below', 'center', 'extreme'],
+              description: '可选，主题：high-to-low（默认）/above-below/above/below/center/extreme，并兼容旧 low-to-high/diverging',
+            },
+            reverseRamp: { type: 'boolean', description: '可选，翻转色带颜色（默认 false）' },
+            themeAnchor: { type: 'number', description: '可选，主题参考值（默认样本均值）' },
+            themeBandWidth: { type: 'number', description: '可选，center 主题半宽（默认 0.5*stdDev）' },
+            roundClasses: { type: 'number', description: '可选，中间断点取整步长（非负数，默认 0 表示不取整）' },
+            normalizationField: { type: 'string', description: '可选，划分依据数值字段名（按 v/norm 比值分级，分母为 0 或无效值不参与断点计算）' },
+            uniqueLimit: { type: 'number', description: '可选，唯一值类别数上限（1..500；0 表示全部、最多 500）' },
           },
-          required: ['id', 'field'],
+          required: ['id'],
         },
         output: { schema: { type: 'string' }, render: (_a: unknown, value: string) => [{ type: 'text', text: value }] },
         execute: async (
-          args: { id?: string; field?: string; method?: 'auto' | 'unique' | 'class-breaks'; classes?: number },
+          args: {
+            id?: string
+            field?: string
+            valueExpression?: string
+            valueExpressionTitle?: string
+            secondaryField?: string
+            dotValue?: number
+            dotSize?: number
+            sizeRange?: number[]
+            sizeMinValue?: number
+            sizeMaxValue?: number
+            color?: string
+            template?: 'location' | 'color' | 'size' | 'unique' | 'heatmap' | 'dot-density' | 'color-size' | 'unique-size'
+            method?: 'auto' | 'unique' | 'class-breaks' | 'natural-breaks' | 'equal-interval' | 'quantile' | 'std-dev' | 'manual'
+            classes?: number
+            manualBreaks?: number[]
+            stdDevMultiplier?: number
+            rampId?: string
+            paletteId?: string
+            theme?: 'high-to-low' | 'low-to-high' | 'diverging' | 'above-below' | 'above' | 'below' | 'center' | 'extreme'
+            reverseRamp?: boolean
+            themeAnchor?: number
+            themeBandWidth?: number
+            roundClasses?: number
+            normalizationField?: string
+            uniqueLimit?: number
+          },
           exec: any,
         ) => {
-          if (!args.id || !args.field) {
-            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'geo_smart_style 需要 id 与 field') })
+          if (!args.id) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'geo_smart_style 需要 id') })
           }
-          if (args.method !== undefined && !['auto', 'unique', 'class-breaks'].includes(args.method)) {
+          const SMART_TEMPLATE_VALUES = ['location', 'color', 'size', 'unique', 'heatmap', 'dot-density', 'color-size', 'unique-size']
+          if (args.template !== undefined && (typeof args.template !== 'string' || !SMART_TEMPLATE_VALUES.includes(args.template))) {
             return JSON.stringify({
               ok: false,
-              error: geoError('INVALID_REF', 'method 只能是 auto / unique / class-breaks'),
+              error: geoError('INVALID_REF', 'template 只能是 location / color / size / unique / heatmap / dot-density / color-size / unique-size'),
             })
           }
-          if (args.classes !== undefined && (!Number.isFinite(Number(args.classes)) || Number(args.classes) < 2 || Number(args.classes) > 9)) {
-            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'classes 必须是 2..9 的数字') })
+          if (args.valueExpression !== undefined && (typeof args.valueExpression !== 'string' || !args.valueExpression.trim())) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'valueExpression 必须是非空 Arcade 表达式字符串') })
+          }
+          if (args.field !== undefined && (typeof args.field !== 'string' || !args.field.trim())) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'field 必须是非空字段名字符串') })
+          }
+          if (args.field && args.valueExpression) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'field 与 valueExpression 互斥，请只传其中一个') })
+          }
+          if (args.secondaryField !== undefined && (typeof args.secondaryField !== 'string' || !args.secondaryField.trim())) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'secondaryField 必须是非空字段名字符串') })
+          }
+          if (args.valueExpressionTitle !== undefined && typeof args.valueExpressionTitle !== 'string') {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'valueExpressionTitle 必须是字符串') })
+          }
+          if (args.dotValue !== undefined && (typeof args.dotValue !== 'number' || !Number.isFinite(args.dotValue) || args.dotValue <= 0)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'dotValue 必须是大于 0 的有限数值') })
+          }
+          if (args.dotSize !== undefined && (typeof args.dotSize !== 'number' || !Number.isFinite(args.dotSize) || args.dotSize < 1 || args.dotSize > 10)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'dotSize 必须是 1..10 的数值') })
+          }
+          if (args.sizeRange !== undefined && (!Array.isArray(args.sizeRange) || args.sizeRange.length !== 2 || !args.sizeRange.every(v => typeof v === 'number' && Number.isFinite(v)) || Number(args.sizeRange[0]) >= Number(args.sizeRange[1]))) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'sizeRange 必须是 [minPx, maxPx] 两个有限数值且 minPx < maxPx') })
+          }
+          if (args.color !== undefined && (typeof args.color !== 'string' || !args.color.trim())) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'color 必须是非空颜色字符串') })
+          }
+          if (args.method !== undefined && !['auto', 'unique', 'class-breaks', 'natural-breaks', 'equal-interval', 'quantile', 'std-dev', 'manual'].includes(args.method)) {
+            return JSON.stringify({
+              ok: false,
+              error: geoError('INVALID_REF', 'method 只能是 auto / unique / class-breaks / natural-breaks / equal-interval / quantile / std-dev / manual'),
+            })
+          }
+          if (
+            args.theme !== undefined &&
+            !['high-to-low', 'low-to-high', 'diverging', 'above-below', 'above', 'below', 'center', 'extreme'].includes(args.theme)
+          ) {
+            return JSON.stringify({
+              ok: false,
+              error: geoError('INVALID_REF', 'theme 只能是 high-to-low / low-to-high / diverging / above-below / above / below / center / extreme'),
+            })
+          }
+          if (args.classes !== undefined && (!Number.isFinite(Number(args.classes)) || Number(args.classes) < MIN_CLASSES || Number(args.classes) > MAX_CLASSES)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', `classes 必须是 ${MIN_CLASSES}..${MAX_CLASSES} 的数字（与面板分级范围一致，默认 ${DEFAULT_CLASSES}）`) })
+          }
+          if (args.manualBreaks !== undefined) {
+            const list: unknown = args.manualBreaks
+            const validList = Array.isArray(list) && list.length > 0 && list.every((v, i, arr) => typeof v === 'number' && Number.isFinite(v) && (i === 0 || v > (arr[i - 1] as number)))
+            if (!validList) {
+              return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'manualBreaks 必须是非空有限数值数组且严格递增') })
+            }
+          }
+          if (args.stdDevMultiplier !== undefined && ![0.5, 1, 2].includes(Number(args.stdDevMultiplier))) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'stdDevMultiplier 只能是 0.5 / 1 / 2') })
+          }
+          if (args.roundClasses !== undefined && (!Number.isFinite(Number(args.roundClasses)) || Number(args.roundClasses) < 0)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'roundClasses 必须是非负有限数值（0 表示不取整）') })
+          }
+          if (args.themeAnchor !== undefined && !Number.isFinite(Number(args.themeAnchor))) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'themeAnchor 必须是有限数值') })
+          }
+          if (args.themeBandWidth !== undefined && (!Number.isFinite(Number(args.themeBandWidth)) || Number(args.themeBandWidth) < 0)) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'themeBandWidth 必须是非负有限数值') })
+          }
+          if (args.normalizationField !== undefined && (typeof args.normalizationField !== 'string' || !args.normalizationField.trim())) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'normalizationField 必须是非空字段名字符串') })
+          }
+          if (!args.field && !args.valueExpression && args.template !== 'location' && args.template !== 'heatmap') {
+            return JSON.stringify({
+              ok: false,
+              error: geoError('INVALID_REF', 'geo_smart_style 除 template=location/heatmap 外需要 field 或 valueExpression'),
+            })
+          }
+          if (args.template === 'dot-density' && !args.field) {
+            return JSON.stringify({ ok: false, error: geoError('INVALID_REF', 'template=dot-density 需要 field 字段') })
           }
           const sessionId: string | undefined = exec?.agent?.session?.id
           const { ts, attempt } = pending.pushCommand(
             {
               kind: 'smart-style',
               layerId: args.id,
-              field: args.field,
+              ...(args.field ? { field: args.field.trim() } : {}),
+              ...(args.valueExpression ? { valueExpression: args.valueExpression.trim() } : {}),
+              ...(args.valueExpressionTitle ? { valueExpressionTitle: args.valueExpressionTitle } : {}),
+              ...(args.secondaryField ? { secondaryField: args.secondaryField.trim() } : {}),
+              ...(args.template ? { template: args.template } : {}),
+              ...(args.dotValue !== undefined ? { dotValue: args.dotValue } : {}),
+              ...(args.dotSize !== undefined ? { dotSize: args.dotSize } : {}),
+              ...(args.sizeRange ? { sizeRange: [args.sizeRange[0], args.sizeRange[1]] as [number, number] } : {}),
+              ...(args.sizeMinValue !== undefined && Number.isFinite(Number(args.sizeMinValue)) ? { sizeMinValue: Number(args.sizeMinValue) } : {}),
+              ...(args.sizeMaxValue !== undefined && Number.isFinite(Number(args.sizeMaxValue)) ? { sizeMaxValue: Number(args.sizeMaxValue) } : {}),
+              ...(args.color ? { color: args.color.trim() } : {}),
               ...(args.method ? { method: args.method } : {}),
               ...(args.classes !== undefined ? { classes: Math.round(Number(args.classes)) } : {}),
+              ...(args.rampId ? { rampId: args.rampId } : {}),
+              ...(args.paletteId ? { paletteId: args.paletteId } : {}),
+              ...(args.theme ? { theme: args.theme } : {}),
+              ...(args.reverseRamp !== undefined ? { reverseRamp: args.reverseRamp } : {}),
+              ...(args.stdDevMultiplier !== undefined ? { stdDevMultiplier: Number(args.stdDevMultiplier) } : {}),
+              ...(args.manualBreaks !== undefined ? { manualBreaks: args.manualBreaks } : {}),
+              ...(args.themeAnchor !== undefined ? { themeAnchor: Number(args.themeAnchor) } : {}),
+              ...(args.themeBandWidth !== undefined ? { themeBandWidth: Number(args.themeBandWidth) } : {}),
+              ...(args.roundClasses !== undefined ? { roundClasses: Number(args.roundClasses) } : {}),
+              ...(args.normalizationField ? { normalizationField: args.normalizationField.trim() } : {}),
+              ...(args.uniqueLimit !== undefined ? { uniqueLimit: args.uniqueLimit } : {}),
             },
             sessionId,
           )

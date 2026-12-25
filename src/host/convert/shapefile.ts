@@ -1,23 +1,19 @@
-import shp from 'shpjs'
 import type { FeatureCollection } from 'geojson'
 import { geoError } from '@shared/errors'
+import { parseShapefileZipFeatures } from '@shared/shapefileZip'
 
 /**
- * shpjs reads a zipped shapefile (.shp/.shx/.dbf/.prj) and reprojects to WGS84
- * when a .prj is present. DBF code pages are handled by shpjs' text decoding;
- * GBK DBFs should be converted to UTF-8 by the caller if labels look garbled.
+ * 解压并解析 Shapefile zip（自动探测 DBF 字符集，处理 GBK 无 .cpg 的中文编码），
+ * 有 .prj 时通过 shpjs 重投影到 WGS84。供宿主转换与属性查询共用。
  */
 export async function convertShapefileZip(buffer: Uint8Array, maxFeatures: number): Promise<FeatureCollection> {
-  let parsed: unknown
+  let collection: FeatureCollection
   try {
-    parsed = await (shp as unknown as (input: Buffer | ArrayBuffer) => Promise<unknown>)(Buffer.from(buffer))
+    collection = await parseShapefileZipFeatures(buffer, maxFeatures)
   } catch (error) {
     throw geoError('CONVERT_FAILED', `Shapefile 解析失败: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  const collections = (Array.isArray(parsed) ? parsed : [parsed]) as FeatureCollection[]
-  const features = collections.flatMap(collection => collection.features ?? []).slice(0, maxFeatures)
-
-  if (features.length === 0) throw geoError('CONVERT_FAILED', 'Shapefile 没有要素')
-  return { type: 'FeatureCollection', features }
+  if (collection.features.length === 0) throw geoError('CONVERT_FAILED', 'Shapefile 没有要素')
+  return collection
 }

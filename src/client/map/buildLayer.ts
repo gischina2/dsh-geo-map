@@ -16,6 +16,8 @@ export interface BuildLayerOptions {
   viewType?: '2d' | '3d'
   /** Asset root used to resolve self-authored CIM symbols under `/symbols/`. */
   assetsBase?: string
+  /** Called when demo GeoTIFF tile rendering fails (otherwise failures become blank tiles). */
+  onRasterError?: (message: string) => void
 }
 
 export function refUrl(ref: GeoRef): string {
@@ -231,11 +233,12 @@ function tmsLayer(arcgis: ArcgisModule, props: Record<string, unknown>): any {
  * bridge (geotiff.js, see `src/client/demo/geotiff.ts`) and pulled from the
  * `demoRaster` registry instead of a host `/dsh-geo/tiles/...` URL.
  */
-function buildDemoRasterLayer(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor, rasterId: string): any {
+function buildDemoRasterLayer(arcgis: ArcgisModule, descriptor: GeoLayerDescriptor, rasterId: string, onRasterError?: (message: string) => void): any {
   const Base = arcgis.BaseTileLayer
   if (!Base?.createSubclass) {
     throw geoError('OFFLINE_ASSET_MISSING', '当前离线包缺少自定义瓦片图层支持', '请重新执行 npm run build:arcgis')
   }
+  let lastErrorReportAt = 0
   const DemoRasterLayer = Base.createSubclass({
     properties: { rasterId: {} },
     fetchTile(level: number, row: number, col: number) {
@@ -244,7 +247,16 @@ function buildDemoRasterLayer(arcgis: ArcgisModule, descriptor: GeoLayerDescript
       return source
         .renderTile(level, row, col, 256)
         .then(canvas => canvas ?? blankTileCanvas(256))
-        .catch(() => blankTileCanvas(256))
+        .catch(cause => {
+          const now = Date.now()
+          if (now - lastErrorReportAt > 5000) {
+            lastErrorReportAt = now
+            const detail = cause && typeof cause === 'object' && 'message' in cause ? String(cause.message) : String(cause)
+            console.error('[dsh-geo-map] GeoTIFF 瓦片渲染失败', cause)
+            onRasterError?.(`GeoTIFF 瓦片渲染失败：${detail}。建议检查波段数或压缩格式，或转换为 EPSG:3857 的 COG 后重试`)
+          }
+          return blankTileCanvas(256)
+        })
     },
   })
   const fullExtent = descriptor.bbox
@@ -520,7 +532,7 @@ async function buildVector(
  *   - everything else can live in either view, but is created for MapView by default.
  */
 export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: BuildLayerOptions): Promise<any> {
-  const { arcgis, bridge, signal, assetsBase } = options
+  const { arcgis, bridge, signal, assetsBase, onRasterError } = options
   let d = descriptor
 
   if (options.viewType === '2d' && (d.sourceType === 'sceneserver' || d.sourceType === 'tiles3d')) {
@@ -584,7 +596,7 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
 
       case 'geotiff': {
         if (typeof d.metadata?.demoRasterId === 'string') {
-          return buildDemoRasterLayer(arcgis, d, d.metadata.demoRasterId)
+          return buildDemoRasterLayer(arcgis, d, d.metadata.demoRasterId, onRasterError)
         }
         const rawTemplate = (d.metadata?.tileTemplate as string | undefined) ?? url
         // ArcGIS WebTileLayer urlTemplate 要求完整 URL，相对路径基于当前页面 origin 解析。
@@ -839,3 +851,4 @@ export async function buildArcGisLayer(descriptor: GeoLayerDescriptor, options: 
     throw toGeoError(error)
   }
 }
+

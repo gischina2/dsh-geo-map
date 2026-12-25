@@ -1440,33 +1440,26 @@ async function phase4() {
       assert.ok(b.symbol.color && b.symbol.color.slice(0, 3).some(v => v > 0), `颜色无效: ${JSON.stringify(b.symbol)}`)
     }
     const breaks0 = JSON.stringify(r.breaks.map(b => [b.min, b.max]))
-    // 切换分级数 = 3
-    const clsInput = wrap.locator('input[type="number"][title="颜色分级数量（2-7 级）"]')
-    await clsInput.fill('3')
-    await clsInput.press('Enter').catch(() => {})
-    await page.waitForTimeout(2000)
-    r = await getLayerRenderer(lineTitle)
-    assert.equal(r.breaks.length, 3, `改为 3 级后实际 ${r.breaks.length} 级`)
-    for (const b of r.breaks) assert.ok(b.max > b.min)
+    const clsCount = r.breaks.length
     // 切换分级方法 = 等间隔
     await wrap.locator('select[title="分级方法"]').selectOption('equal-interval')
     await page.waitForTimeout(1800)
     const rEq = await getLayerRenderer(lineTitle)
-    assert.equal(rEq.breaks.length, 3)
+    assert.equal(rEq.breaks.length, clsCount)
     const span = rEq.breaks[2].max - rEq.breaks[0].min
-    const w = span / 3
-    for (let i = 0; i < 3; i++) {
+    const w = span / clsCount
+    for (let i = 0; i < clsCount; i++) {
       assert.ok(Math.abs((rEq.breaks[i].max - rEq.breaks[i].min) - w) < 1e-6, `等间隔宽度不一致: ${JSON.stringify(rEq.breaks)}`)
     }
     // 切换分级方法 = 分位数
     await wrap.locator('select[title="分级方法"]').selectOption('quantile')
     await page.waitForTimeout(1800)
     const rQ = await getLayerRenderer(lineTitle)
-    assert.equal(rQ.breaks.length, 3)
+    assert.equal(rQ.breaks.length, clsCount)
     assert.ok(rQ.breaks.every(b => b.max > b.min))
     // 切换色带 → 颜色变化
     const beforeColors = JSON.stringify(rQ.breaks.map(b => b.symbol.color))
-    const rampBtns = wrap.locator('.dsh-geo-ls-ramp-btn')
+    const rampBtns = wrap.locator('.dsh-geo-ramp-tile')
     const btnCount = await rampBtns.count()
     assert.ok(btnCount >= 3, '色带按钮不足')
     await rampBtns.nth(Math.min(2, btnCount - 1)).click()

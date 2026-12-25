@@ -51,8 +51,8 @@ export function displayColorForEntry(
  *   不带旧的 cimColors / 轮廓 / 内置大小覆盖，让地图直接呈现所选 CIM 符号的原生外观，
  *   与「当前符号」缩略图预览（只按 cimColors 渲染）保持一致。
  *   symbol.size / symbol.width 仅写入符号自身默认尺寸用于样式选项回显，applyRenderer 不会用它们覆盖 CIM。
- * - 分类/分级（unique-value / class-breaks）：仅替换共用基础符号的 CIM 引用并清掉旧 cimColors，
- *   保留字段、类别配色与 unifiedColor 开关（不强行把全部分类改成图标单色）。
+ * - 分类/分级（unique-value / class-breaks）：替换共用基础符号为干净的 CIM 引用（不带旧内置 size/outlineWidth 等残留），
+ *   并清掉旧 cimColors，保留字段、类别配色与 unifiedColor 开关。
  */
 export function buildRendererWithCimSelection(
   entry: Pick<SymbolManifestEntry, 'src' | 'id' | 'title' | 'geometry' | 'fillColor' | 'strokeColor' | 'markerSize' | 'outlineWidth'>,
@@ -66,13 +66,9 @@ export function buildRendererWithCimSelection(
     geometry: entry.geometry,
   }
   if (existing && (existing.type === 'unique-value' || existing.type === 'class-breaks')) {
-    const { cimColors: _oldColors, ...baseSymbol } = existing.symbol ?? {}
     return {
       ...existing,
-      symbol: {
-        ...baseSymbol,
-        cimRef,
-      },
+      symbol: { cimRef },
     }
   }
 
@@ -148,6 +144,7 @@ export function patchCimLocationRenderer(
 
   const cimColors: GeoCimStyleOverrides = { ...(prevSymbol.cimColors ?? {}) }
   const symbol: GeoSymbolSpec = { ...prevSymbol, cimRef }
+  delete symbol.url
   let color = patch.color ?? renderer.color
 
   if (patch.color !== undefined) {

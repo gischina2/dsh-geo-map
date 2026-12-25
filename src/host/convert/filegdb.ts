@@ -129,9 +129,21 @@ function collectFeatures(layer: any, maxFeatures: number): Feature[] {
   return features
 }
 
+async function openGdbOrThrow(gdal: any, gdbPath: string): Promise<any> {
+  try {
+    return await gdal.openAsync(gdbPath)
+  } catch {
+    throw geoError(
+      'CONVERT_FAILED',
+      '无法打开 FileGDB 数据库（.gdb 文件可能已损坏或不是有效的 FileGDB 格式）',
+      '请确认上传的是完整的 .gdb 目录（打包 zip 时不要只压缩了部分内部文件）',
+    )
+  }
+}
+
 export async function listFileGdbLayers(gdbPath: string): Promise<string[]> {
   const gdal = await loadGdal()
-  const dataset = await gdal.openAsync(gdbPath)
+  const dataset = await openGdbOrThrow(gdal, gdbPath)
   try {
     const count = dataset.layers.count()
     const names: string[] = []
@@ -149,13 +161,47 @@ export async function listFileGdbLayers(gdbPath: string): Promise<string[]> {
   }
 }
 
+export interface FileGdbLayerDetail {
+  name: string
+  /** Feature count of the layer; -1 means unknown (count() failed). */
+  featureCount: number
+}
+
+/** Lists FileGDB layers together with their feature counts (used to flag/skip empty layers in UI). */
+export async function listFileGdbLayerDetails(gdbPath: string): Promise<FileGdbLayerDetail[]> {
+  const gdal = await loadGdal()
+  const dataset = await openGdbOrThrow(gdal, gdbPath)
+  try {
+    const count = dataset.layers.count()
+    const details: FileGdbLayerDetail[] = []
+    for (let index = 0; index < count; index += 1) {
+      try {
+        const layer = dataset.layers.get(index)
+        if (!layer?.name) continue
+        let featureCount = -1
+        try {
+          featureCount = Number(layer.features?.count?.() ?? -1)
+        } catch {
+          featureCount = -1
+        }
+        details.push({ name: String(layer.name), featureCount })
+      } catch {
+        // Skip unreadable layers.
+      }
+    }
+    return details
+  } finally {
+    dataset.close?.()
+  }
+}
+
 export async function convertFileGdb(
   gdbPath: string,
   layerName: string | undefined,
   maxFeatures: number,
 ): Promise<FeatureCollection> {
   const gdal = await loadGdal()
-  const dataset = await gdal.openAsync(gdbPath)
+  const dataset = await openGdbOrThrow(gdal, gdbPath)
 
   try {
     const layerCount = dataset.layers.count()
@@ -190,7 +236,9 @@ export async function convertFileGdb(
     layer ??= dataset.layers.get(0)
 
     const features = collectFeatures(layer, maxFeatures)
-    if (features.length === 0) throw geoError('CONVERT_FAILED', 'FileGDB 图层没有要素')
+    if (features.length === 0) {
+      throw geoError('CONVERT_FAILED', 'FileGDB 图层没有要素', '该图层为空（要素数为 0），请改选库内其他非空图层')
+    }
     return { type: 'FeatureCollection', features }
   } finally {
     dataset.close?.()

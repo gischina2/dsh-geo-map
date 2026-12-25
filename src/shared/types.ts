@@ -255,6 +255,25 @@ export type GeoSymbolSpec = {
   cimRef?: GeoCimSymbolRef
   /** 自建 CIM 符号的详细样式覆盖（颜色 / 透明度 / 宽度 / 标记参数）。 */
   cimColors?: GeoCimStyleOverrides
+  /** 非 CIM 内置点符号固定旋转角（度，0..360）。 */
+  angle?: number
+  /** 面/线轮廓线型（SimpleLineSymbol.style 合法值，如 solid/dash/dot/dash-dot 等）。 */
+  outlineStyle?: string
+  /** 自定义图片符号 URL 或 dataURL（PictureMarkerSymbol，仅点几何；选回内置/CIM 时清除）。 */
+  url?: string
+}
+
+/** 大小视觉变量配置。 */
+export interface GeoVisualVariableOptions {
+  size?: {
+    enabled?: boolean
+    field?: string
+    valueExpression?: string
+    minSize?: number
+    maxSize?: number
+    minValue?: number
+    maxValue?: number
+  }
 }
 
 export type GeoRendererSpec =
@@ -265,21 +284,51 @@ export type GeoRendererSpec =
       outlineColor?: string
       opacity?: number
       symbol?: GeoSymbolSpec
+      visualVariables?: GeoVisualVariableOptions
+      legendTitle?: string
     }
   | {
       type: 'unique-value'
-      field: string
-      values?: Array<{ value: string | number; color: string; label?: string }>
+      /** 与 valueExpression 互斥，二选一非空。 */
+      field?: string
+      valueExpression?: string
+      valueExpressionTitle?: string
+      /** 第二属性字段（类型和大小等双变量模板）。 */
+      secondaryField?: string
+      sizeRange?: [number, number]
+      sizeMinValue?: number
+      sizeMaxValue?: number
+      visualVariables?: GeoVisualVariableOptions
+      legendTitle?: string
+      values?: Array<{ value: string | number; color: string; label?: string; hiddenInLegend?: boolean }>
       /** 分类共用的基础符号（形状/大小等）；各类颜色仍由 color 决定。 */
       symbol?: GeoSymbolSpec
       /** 统一颜色：存在时所有分类改用此颜色，关闭后恢复各类 color。 */
       unifiedColor?: string
       /** 不透明度 0..1（省略时按 1 处理）。 */
       opacity?: number
+      /** 未匹配值/被隐藏值兜底符号开关；未设置时保持默认灰色兜底行为。 */
+      showDefault?: boolean
+      defaultColor?: string
+      defaultLabel?: string
+      defaultOpacity?: number
+      includeDefaultInLegend?: boolean
+      /** 隐藏值映射，key 为 uniqueValueKey(value)（JSON.stringify(value)），值为 true 表示隐藏。 */
+      hiddenValues?: Record<string, boolean>
     }
   | {
       type: 'class-breaks'
-      field: string
+      /** 与 valueExpression 互斥，二选一非空。 */
+      field?: string
+      valueExpression?: string
+      valueExpressionTitle?: string
+      /** 第二属性字段（颜色和大小等双变量模板）。 */
+      secondaryField?: string
+      sizeRange?: [number, number]
+      sizeMinValue?: number
+      sizeMaxValue?: number
+      visualVariables?: GeoVisualVariableOptions
+      legendTitle?: string
       colors?: string[]
       /** width 可选：指定该级线宽（px），用于线大小分级（MapViewer 大小模板）。 */
       /** size 可选：指定该级点符号大小（px），用于点大小分级。 */
@@ -290,11 +339,48 @@ export type GeoRendererSpec =
       unifiedColor?: string
       /** 不透明度 0..1（省略时按 1 处理）。 */
       opacity?: number
+      /** 划分依据字段（值除以该字段数值后再分级），仅用于数值分级。 */
+      normalizationField?: string
+      /** 未匹配值/null/NaN/超出分级范围要素的兜底符号配置。 */
+      showDefault?: boolean
+      defaultColor?: string
+      defaultLabel?: string
+      defaultOpacity?: number
+      includeDefaultInLegend?: boolean
     }
   | {
       type: 'heatmap'
       field?: string
       colorStops?: Array<{ ratio: number; color: string }>
+      /** 热力色带预设 id（样式选项回显用） */
+      rampId?: string
+      /** 影响区域半径（pt），SDK 默认 18 */
+      radius?: number
+      /** 高斯模糊半径（px），SDK 运行时属性，默认约 10 */
+      blurRadius?: number
+      minDensity?: number
+      maxDensity?: number
+      referenceScale?: number
+      legendOptions?: { title?: string; minLabel?: string; maxLabel?: string }
+      /** 热力色带不透明度 0..1：写入 colorStops 颜色 alpha（区别于 descriptor.opacity 图层整体不透明度）。 */
+      opacity?: number
+    }
+  | {
+      type: 'dot-density'
+      /** 单字段模式：与 fields 二选一。 */
+      field?: string
+      color?: string
+      /** 多字段模式：与 field 二选一。 */
+      fields?: Array<{ field: string; color: string }>
+      /** 每个点代表的数值（>0）。 */
+      dotValue?: number
+      /** 点大小（px，1..10）。 */
+      dotSize?: number
+      referenceScale?: number
+      backgroundColor?: string
+      opacity?: number
+      legendTitle?: string
+      legendOptions?: { title?: string; unit?: string }
     }
 
 /**
@@ -320,14 +406,14 @@ export interface GeoLayerDescriptor {
   crs?: string
   bbox?: BBox
   renderer?: GeoRendererSpec
+  /** 自绘图例标题（空值回退图层 title / 「图例」）。 */
+  legendTitle?: string
+  /** 是否在地图上悬浮显示该图层自绘图例，默认 false。 */
+  legendVisible?: boolean
+  /** showInLegend 为 legendVisible 的兼容别名。 */
+  showInLegend?: boolean
   /** 标注要素配置（标注类 / 标注样式）；点、线、面向量图层复用同一实现。 */
   labeling?: GeoLabelingSpec
-  /**
-   * Serialized ArcGIS renderer JSON snapshot for session restore.
-   * When present, buildLayer applies this verbatim instead of re-deriving the
-   * renderer from `renderer`, so CIM/smart-mapping symbols survive reloads.
-   */
-  rendererJSON?: unknown
   viewType?: ViewType
   /** 栅格用途：普通影像或高程数据；不能仅凭单波段自动判定。 */
   rasterRole?: 'imagery' | 'elevation'
