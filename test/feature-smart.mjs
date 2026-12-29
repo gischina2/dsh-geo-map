@@ -8,7 +8,7 @@ import { build } from 'esbuild'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const outFile = path.join(os.tmpdir(), `dsh-feature-smart-${Date.now()}.mjs`)
 const entryFile = path.join(os.tmpdir(), `dsh-feature-smart-entry-${Date.now()}.ts`)
-fs.writeFileSync(entryFile, `export * from '${path.join(root, 'src/client/map/featureSmartStyle').replace(/\\/g, '/')}'\nexport { applyRenderer } from '${path.join(root, 'src/client/map/renderers').replace(/\\/g, '/')}'\n`)
+fs.writeFileSync(entryFile, `export * from '${path.join(root, 'src/client/map/featureSmartStyle').replace(/\\/g, '/')}'\nexport * as cr from '${path.join(root, 'src/client/map/colorRamps').replace(/\\/g, '/')}'\nexport { applyRenderer } from '${path.join(root, 'src/client/map/renderers').replace(/\\/g, '/')}'\n`)
 await build({
   entryPoints: [entryFile],
   outfile: outFile,
@@ -154,6 +154,46 @@ try {
   assert.equal(polyLayer.renderer.type, 'unique-value')
   assert.equal(polyLayer.renderer.uniqueValueInfos.length, 3)
   assert.ok(polyLayer.renderer.uniqueValueInfos.every(i => i.symbol.type === 'simple-fill'))
+
+  // 唯一值配色方案：离散（固定色块循环复用）vs 连续（按类别数等距插值）
+  const { uniqueValuePaletteColors } = mod.cr
+  const anchors = ['#000000', '#ffffff']
+  assert.deepEqual(
+    uniqueValuePaletteColors(anchors, 5, 'discrete'),
+    ['#000000', '#ffffff', '#000000', '#ffffff', '#000000'],
+    '离散方案类别多于色块时从头循环复用',
+  )
+  const cont = uniqueValuePaletteColors(anchors, 5, 'continuous')
+  assert.equal(cont.length, 5)
+  assert.equal(cont[0], '#000000')
+  assert.equal(cont[4], '#ffffff')
+  assert.equal(new Set(cont).size, 5, '连续方案按类别数插值生成不同颜色')
+  assert.equal(cont[2], '#808080')
+  assert.deepEqual(uniqueValuePaletteColors(anchors, 3, 'continuous', true), ['#ffffff', '#808080', '#000000'], '连续方案支持翻转')
+
+  const manyCats = Array.from({ length: 11 }, (_, i) => `cat-${i}`)
+  const discreteRenderer = buildFeatureSmartRenderer(
+    'polygon',
+    { template: 'unique', field: 'kind', paletteId: 'smart', paletteMode: 'discrete' },
+    manyCats,
+  )
+  assert.equal(discreteRenderer.type, 'unique-value')
+  assert.equal(new Set(discreteRenderer.values.map(v => v.color)).size, 8, '离散方案 11 类配 8 色块时产生复用')
+  const continuousRenderer = buildFeatureSmartRenderer(
+    'polygon',
+    { template: 'unique', field: 'kind', paletteId: 'blue', paletteMode: 'continuous' },
+    manyCats,
+  )
+  assert.equal(continuousRenderer.type, 'unique-value')
+  assert.equal(new Set(continuousRenderer.values.map(v => v.color)).size, 11, '连续方案 11 类生成 11 个不同颜色')
+  assert.equal(continuousRenderer.values[0].color, '#eff6ff')
+  assert.equal(continuousRenderer.values[10].color, '#1e3a8a')
+  const continuousFallback = buildFeatureSmartRenderer(
+    'polygon',
+    { template: 'unique', field: 'kind', paletteMode: 'continuous' },
+    manyCats,
+  )
+  assert.equal(continuousFallback.values[0].color, '#eff6ff', '连续模式无 paletteColors 时回退默认顺序色带')
 
   console.log('FEATURE SMART STYLE UNIT TEST PASSED')
 } finally {

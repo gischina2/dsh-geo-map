@@ -159,8 +159,10 @@ export type ClientCommand =
       classes?: number
       /** 颜色模板色带 id（如 blue/teal/green/yor/orange/purple/grays 或色带图库 id）。 */
       rampId?: string
-      /** 唯一值色板 id（如 smart/classic/soft/earth）。 */
+      /** 唯一值色板 id（如 smart/classic/soft/earth，或连续色带 id）。 */
       paletteId?: string
+      /** 唯一值配色方案类型：discrete（固定色块循环复用，默认）/ continuous（连续色带等距插值）。 */
+      paletteMode?: 'continuous' | 'discrete'
       theme?: 'high-to-low' | 'low-to-high' | 'diverging' | 'above-below' | 'above' | 'below' | 'center' | 'extreme'
       /** 翻转色带颜色，与主题解耦。 */
       reverseRamp?: boolean

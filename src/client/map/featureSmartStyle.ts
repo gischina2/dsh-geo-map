@@ -1,7 +1,7 @@
 import type { GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
 import { DEFAULT_CLASSES } from '@shared/smartStyleLimits'
 import { buildHeatmapSpec, DEFAULT_HEATMAP_RAMP_ID } from './heatmapSpec'
-import { COLOR_RAMPS } from './colorRamps'
+import { COLOR_RAMPS, type UniqueValueSchemeMode } from './colorRamps'
 import {
   clampClasses,
   clampNumber,
@@ -64,6 +64,7 @@ export interface FeatureSmartParams extends ClassifyBreakOptions {
   reverseRamp?: boolean
   normalizationField?: string
   paletteColors?: string[]
+  paletteMode?: UniqueValueSchemeMode
   valueOrder?: Array<string | number>
   valueLabels?: Record<string, string>
   showDefault?: boolean

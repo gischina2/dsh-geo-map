@@ -21,6 +21,7 @@ import {
   LabelGridIndex,
   POLYGON_MAX_COMPANION_POINTS,
   POLYGON_MAX_SAMPLE_FEATURES,
+  POLYGON_SAMPLE_GRID,
   computeTileExtents,
   createCoalescedScheduler,
 } from './labelPerf'
@@ -628,14 +629,15 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
       const extentKey = `${roundCoord(extentSnapshot.xmin)},${roundCoord(extentSnapshot.ymin)},${roundCoord(extentSnapshot.xmax)},${roundCoord(extentSnapshot.ymax)}`
 
       let features: any[] = []
-      if (entry.lastFeatures.length > 0 && entry.lastExtentKey === extentKey) {
+      if (entry.lastExtentKey !== '' && entry.lastExtentKey === extentKey) {
         features = entry.lastFeatures
       } else {
-        // 分 3×3 个子范围并发小批量查询：避免单次 num 查询只取到某个 OID 密集条带（如底部一行），
-        // 保证采样要素均匀覆盖整个视野；同时用 maxAllowableOffset 按像素精度抽稀顶点，减少传输与几何计算。
+        // 分 2×2 个子范围并发小批量查询：避免单次 num 查询只取到某个 OID 密集条带（如底部一行），
+        // 同时把远程 HTTP 查询从 9 次降到 4 次（低于浏览器单源 6 连接上限），减少与底图/其他图层争抢连接；
+        // maxAllowableOffset 按像素精度抽稀顶点，减少传输与几何计算。
         const viewW = Number(view?.width) > 0 ? Number(view.width) : 1280
         const mapUnitsPerPixel = (extentSnapshot.xmax - extentSnapshot.xmin) / viewW
-        const tiles = computeTileExtents(extentSnapshot, 3)
+        const tiles = computeTileExtents(extentSnapshot, POLYGON_SAMPLE_GRID)
         const perTileNum = Math.ceil(POLYGON_MAX_SAMPLE_FEATURES / Math.max(1, tiles.length))
         const queryOne = (geometry: any, num: number) =>
           source.queryFeatures({
@@ -844,17 +846,11 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
     }
   }
 
-  const allScheduler = createCoalescedScheduler(
-    () => {
-      if (destroyed) return
-      for (const entry of entries.values()) scheduleEntry(entry, 0)
-    },
-    REFRESH_DELAY_MS,
-  )
-
+  // extent 与 stationary 直接合并到各 entry 自身的 scheduler（单一防抖定时器），
+  // 不再经过额外的 allScheduler 二级调度（减少延迟与重复触发）。
   const scheduleAll = (delay: number) => {
     if (destroyed || entries.size === 0) return
-    allScheduler.schedule(delay)
+    for (const entry of entries.values()) scheduleEntry(entry, delay)
   }
 
   try {
@@ -864,7 +860,7 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
   }
   try {
     stationaryWatch = view.watch?.('stationary', (value: any) => {
-      if (value === true) scheduleAll(REFRESH_DELAY_MS)
+      if (value === true) scheduleAll(60)
     }) ?? null
   } catch {
     stationaryWatch = null
@@ -884,7 +880,6 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
     },
     destroy() {
       destroyed = true
-      allScheduler.cancel()
       try {
         extentWatch?.remove?.()
       } catch {

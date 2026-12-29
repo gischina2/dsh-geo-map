@@ -1,6 +1,6 @@
 import type { GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
 import { DEFAULT_CLASSES, MAX_CLASSES, MIN_CLASSES } from '@shared/smartStyleLimits'
-import { COLOR_RAMPS, interpolateColor, listColorRamps, sampleColorRamp as sampleAt } from './colorRamps'
+import { COLOR_RAMPS, interpolateColor, listColorRamps, sampleColorRamp as sampleAt, uniqueValuePaletteColors, type UniqueValueSchemeMode } from './colorRamps'
 import { buildDotDensitySpec, mergeSmartVisualVariables } from './templateCatalog'
 
 export { MIN_CLASSES, MAX_CLASSES, DEFAULT_CLASSES }
@@ -72,6 +72,8 @@ export interface LineSmartParams extends ClassifyBreakOptions {
   normalizationField?: string
   /** 自定义色板锚点（色带图库选择非内置色板时使用）。 */
   paletteColors?: string[]
+  /** 唯一值配色方案类型：discrete（固定色块循环复用，默认）/ continuous（按类别数等距插值）。 */
+  paletteMode?: UniqueValueSchemeMode
   /** 唯一值顺序缓存（字符串化 value 列表或原值列表）。 */
   valueOrder?: Array<string | number>
   /** 唯一值自定义标签缓存（key 为 String(value)）。 */
@@ -569,8 +571,16 @@ export function applyClassBreaksRange(
   return { ...spec, classBreakInfos: nextInfos }
 }
 
-function paletteColorsForParams(params: { paletteId?: string; paletteColors?: string[] }): string[] {
+function paletteColorsForParams(params: {
+  paletteId?: string
+  paletteColors?: string[]
+  paletteMode?: UniqueValueSchemeMode
+}): string[] {
   if (Array.isArray(params.paletteColors) && params.paletteColors.length > 0) return params.paletteColors
+  if (params.paletteMode === 'continuous') {
+    const ramp = COLOR_RAMPS.find(r => r.id === params.paletteId && r.type !== 'qualitative')
+    return (ramp ?? LINE_COLOR_RAMPS[0]!).colors
+  }
   return (LINE_UNIQUE_PALETTES.find(p => p.id === params.paletteId) ?? LINE_UNIQUE_PALETTES[0]!).colors
 }
 
@@ -615,7 +625,7 @@ export function fallbackFieldsFor(
 
 export type SmartValueColorParams = Pick<
   LineSmartParams,
-  'valueColors' | 'uniqueLimit' | 'paletteId' | 'paletteColors' | 'valueOrder' | 'valueLabels'
+  'valueColors' | 'uniqueLimit' | 'paletteId' | 'paletteColors' | 'paletteMode' | 'reverseRamp' | 'valueOrder' | 'valueLabels'
 >
 
 /** 唯一值条目生成（线/点/面共用）：支持自定义顺序、自定义标签、色板与 valueColors 覆盖。 */
@@ -649,13 +659,18 @@ export function uniqueValuesForParams(
     })
   }
   const limited = entries.slice(0, normalizeUniqueLimit(params.uniqueLimit))
-  const palette = paletteColorsForParams(params)
+  const palette = uniqueValuePaletteColors(
+    paletteColorsForParams(params),
+    limited.length,
+    params.paletteMode ?? 'discrete',
+    params.reverseRamp === true,
+  )
   const existingLabels = new Map(
     matchExisting ? (existing.values ?? []).map(v => [String(v.value), v.label] as const) : [],
   )
   return limited.map((entry, index) => ({
     value: rawByKey.get(entry.value) ?? entry.value,
-    color: params.valueColors?.[entry.value] ?? palette[index % palette.length]!,
+    color: params.valueColors?.[entry.value] ?? palette[index]!,
     label: params.valueLabels?.[entry.value] ?? existingLabels.get(entry.value) ?? entry.value,
   }))
 }

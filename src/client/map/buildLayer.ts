@@ -64,18 +64,78 @@ function arcgisQueryUrl(url: string, descriptor: GeoLayerDescriptor): string {
   return appendQuery(url, { ...params, ...(token ? { token } : {}) })
 }
 
-/** URL GeoJSON 也要识别 GeoJSON 2008 的旧版 crs；读取失败时交给 ArcGIS 返回原错误。 */
+interface GeoJsonFetchResult {
+  data: any
+}
+
+interface GeoJsonFetchCacheEntry {
+  promise: Promise<GeoJsonFetchResult>
+  expiresAt: number
+}
+
+/**
+ * URL GeoJSON 短时共享缓存（默认 60s、最多 4 份）。
+ * 同一次建层链路里 readRemoteGeoJsonCrs（检查 crs）与 buildVector（推断字段、构造 GeoJSONLayer）
+ * 会先后读取同一 URL；缓存 Promise 保证只发起 1 次 HTTP 下载、只做 1 次完整 JSON.parse，
+ * 并避免大文件同时常驻多份解析对象。失败与 abort 的 Promise 立即从缓存移除，不污染后续重试。
+ */
+const GEOJSON_FETCH_CACHE_TTL_MS = 60_000
+const GEOJSON_FETCH_CACHE_MAX_ENTRIES = 4
+const geoJsonFetchCache = new Map<string, GeoJsonFetchCacheEntry>()
+
+function geoJsonCacheKey(url: string, headers?: Record<string, string>): string {
+  const entries = headers ? Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)) : []
+  return JSON.stringify([url, entries])
+}
+
+function fetchGeoJsonOnce(
+  url: string,
+  headers?: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<GeoJsonFetchResult> {
+  const now = Date.now()
+  for (const [key, entry] of geoJsonFetchCache) {
+    if (entry.expiresAt <= now) geoJsonFetchCache.delete(key)
+  }
+  const key = geoJsonCacheKey(url, headers)
+  const hit = geoJsonFetchCache.get(key)
+  if (hit) return hit.promise
+
+  const promise = (async (): Promise<GeoJsonFetchResult> => {
+    const response = await fetch(url, { signal, credentials: 'same-origin', headers })
+    if (!response.ok) throw new Error(`GeoJSON fetch failed: HTTP ${response.status}`)
+    // 只保留解析结果，不常驻原始大字符串 text，避免 60s 缓存期内额外占用几十 MB 内存。
+    const data = JSON.parse(await response.text())
+    return { data }
+  })()
+  const entry: GeoJsonFetchCacheEntry = { promise, expiresAt: now + GEOJSON_FETCH_CACHE_TTL_MS }
+  geoJsonFetchCache.set(key, entry)
+  while (geoJsonFetchCache.size > GEOJSON_FETCH_CACHE_MAX_ENTRIES) {
+    const oldestKey = geoJsonFetchCache.keys().next().value as string | undefined
+    if (oldestKey === undefined) break
+    geoJsonFetchCache.delete(oldestKey)
+  }
+  void promise.catch(() => {
+    if (geoJsonFetchCache.get(key) === entry) geoJsonFetchCache.delete(key)
+  })
+  return promise
+}
+
+/** 从已解析 GeoJSON 读取 GeoJSON 2008 的 crs 名称（纯函数，便于单测）。 */
+export function geoJsonCrsOf(data: any): string | undefined {
+  const name = data?.crs?.properties?.name ?? (typeof data?.crs === 'string' ? data.crs : undefined)
+  return typeof name === 'string' && name.trim() ? name.trim() : undefined
+}
+
+/** URL GeoJSON 也要识别 GeoJSON 2008 的旧版 crs；复用共享下载，读取失败时交给 ArcGIS 返回原错误。 */
 async function readRemoteGeoJsonCrs(
   url: string,
   signal?: AbortSignal,
   headers?: Record<string, string>,
 ): Promise<string | undefined> {
   try {
-    const response = await fetch(url, { signal, credentials: 'same-origin', headers })
-    if (!response.ok) return undefined
-    const data = await response.json()
-    const name = data?.crs?.properties?.name ?? (typeof data?.crs === 'string' ? data.crs : undefined)
-    return typeof name === 'string' && name.trim() ? name.trim() : undefined
+    const data = (await fetchGeoJsonOnce(url, headers, signal)).data
+    return geoJsonCrsOf(data)
   } catch {
     return undefined
   }
@@ -296,40 +356,32 @@ interface SimpleField {
 
 /**
  * GeoJSONLayer only exposes properties in popups/hitTest when its fields are
- * declared up front, so sample the source to build a field list.
+ * declared up front, so sample the already-parsed source to build a field list.
+ * Pure function：复用同一份已解析 GeoJSON，不再为字段推断重复下载与 JSON.parse。
  */
-async function inferGeoJsonFields(
-  url: string,
-  headers?: Record<string, string>,
-): Promise<SimpleField[] | undefined> {
-  try {
-    const response = await fetch(url, { credentials: 'same-origin', headers })
-    if (!response.ok) return undefined
-    const data = await response.json()
-    const features: any[] = Array.isArray(data?.features) ? data.features.slice(0, 50) : []
-    const order: string[] = []
-    const states = new Map<string, { numeric: boolean; boolean: boolean }>()
-    for (const feature of features) {
-      for (const [key, value] of Object.entries(feature?.properties ?? {})) {
-        if (value === null || value === undefined) continue
-        if (!states.has(key)) order.push(key)
-        const state = states.get(key) ?? { numeric: true, boolean: true }
-        if (typeof value === 'number' && Number.isFinite(value)) state.boolean = false
-        else if (typeof value === 'boolean') state.numeric = false
-        else {
-          state.numeric = false
-          state.boolean = false
-        }
-        states.set(key, state)
+export function inferGeoJsonFieldsFromData(data: any): SimpleField[] | undefined {
+  if (!data || typeof data !== 'object') return undefined
+  const features: any[] = Array.isArray(data?.features) ? data.features.slice(0, 50) : []
+  const order: string[] = []
+  const states = new Map<string, { numeric: boolean; boolean: boolean }>()
+  for (const feature of features) {
+    for (const [key, value] of Object.entries(feature?.properties ?? {})) {
+      if (value === null || value === undefined) continue
+      if (!states.has(key)) order.push(key)
+      const state = states.get(key) ?? { numeric: true, boolean: true }
+      if (typeof value === 'number' && Number.isFinite(value)) state.boolean = false
+      else if (typeof value === 'boolean') state.numeric = false
+      else {
+        state.numeric = false
+        state.boolean = false
       }
+      states.set(key, state)
     }
-    return order.slice(0, 50).map(name => {
-      const state = states.get(name)!
-      return { name, alias: name, type: state.numeric ? 'double' : state.boolean ? 'boolean' : 'string' }
-    })
-  } catch {
-    return undefined
   }
+  return order.slice(0, 50).map(name => {
+    const state = states.get(name)!
+    return { name, alias: name, type: state.numeric ? 'double' : state.boolean ? 'boolean' : 'string' }
+  })
 }
 
 /** Enable click popups showing all fields for vector layers. */
@@ -454,7 +506,17 @@ async function buildVector(
   const visible = descriptor.visible
 
   if (kind === 'geojson') {
-    const fields = await inferGeoJsonFields(url, headers)
+    let fields: SimpleField[] | undefined
+    try {
+      // 短时共享缓存让 crs 检查与字段推断共用一次 HTTP 下载与一次主线程 JSON.parse。
+      // GeoJSONLayer 仍读取原 URL（其在独立 worker 内请求与解析；实测 blob/data URL 在
+      // 部分宿主 worker 配置下加载异常，且改传 layer 内 URL 会影响 layer.url 序列化）。
+      const fetched = await fetchGeoJsonOnce(url, headers)
+      fields = inferGeoJsonFieldsFromData(fetched.data)
+    } catch {
+      // 预取失败时回退由 GeoJSONLayer 自行请求并给出 SDK 原始错误。
+      fields = undefined
+    }
     const layer = new arcgis.GeoJSONLayer({
       url,
       title,

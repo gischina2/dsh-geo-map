@@ -4218,6 +4218,17 @@ export function MapPanel(props: MapPanelProps) {
       mode,
       selectedId: mode === 'color' ? params.rampId : params.paletteId,
       reverseRamp: Boolean(params.reverseRamp),
+      onSchemeChange: mode === 'palette'
+        ? (scheme: 'continuous' | 'discrete') => {
+            const current = params.paletteId ? getColorRamp(params.paletteId) : undefined
+            const matches = Boolean(current && (scheme === 'discrete' ? current.type === 'qualitative' : current.type !== 'qualitative'))
+            const next = matches ? current : getColorRamp(scheme === 'discrete' ? 'smart' : 'blue')
+            patchParams({
+              paletteMode: scheme,
+              ...(next && !matches ? { paletteId: next.id, paletteColors: next.colors, valueColors: undefined } : {}),
+            })
+          }
+        : undefined,
       onSelect: ramp => {
         if (mode === 'color') {
           const nextTheme = params.theme === 'diverging'
@@ -4225,7 +4236,8 @@ export function MapPanel(props: MapPanelProps) {
             : params.theme
           patchParams({ rampId: ramp.id, theme: nextTheme })
         } else {
-          patchParams({ paletteId: ramp.id, paletteColors: ramp.colors, valueColors: undefined })
+          const scheme = ramp.type === 'qualitative' ? 'discrete' : 'continuous'
+          patchParams({ paletteId: ramp.id, paletteColors: ramp.colors, paletteMode: scheme, valueColors: undefined })
         }
       },
       onFlipRamp: mode === 'color' ? () => patchParams({ reverseRamp: !params.reverseRamp }) : undefined,

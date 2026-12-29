@@ -426,23 +426,38 @@ try {
         for (const mode of ['color', 'palette']) {
           gal.__beginRender()
           const t0 = gal.ColorRampGallery({ mode, selectedId: 'blue', onSelect: () => {}, onClose: () => {} })
-          const select = walk(t0).find(n => n.type === 'select')
-          const optionValues = select.children.filter(c => c && c.type === 'option').map(o => o.props.value)
-          if (mode === 'color') assert.ok(!optionValues.includes('qualitative'), 'color 模式下拉不渲染 qualitative')
+          const select0 = walk(t0).find(n => n.type === 'select')
+          const optionNodes = select0.children.filter(c => c && c.type === 'option')
+          const optionValues = optionNodes.map(o => o.props.value)
+          if (mode === 'color') {
+            assert.ok(!optionValues.includes('qualitative'), 'color 模式下拉不渲染 qualitative')
+          } else {
+            assert.deepEqual(optionValues, ['discrete', 'continuous'], '唯一值颜色下拉仅「离散/连续配色方案」两项')
+            assert.deepEqual(optionNodes.map(o => o.children[0]), ['离散配色方案', '连续配色方案'])
+          }
+          let schemeChanges = 0
+          const galleryProps = {
+            mode,
+            selectedId: undefined,
+            onSelect: () => {},
+            onClose: () => {},
+            onSchemeChange: () => { schemeChanges++ },
+          }
           for (const cat of optionValues) {
             gal.__beginRender()
-            gal.ColorRampGallery({ mode, onSelect: () => {}, onClose: () => {} })
+            const t = gal.ColorRampGallery(galleryProps)
+            const select = walk(t).find(n => n.type === 'select')
             select.props.onChange({ target: { value: cat } })
             gal.__beginRender()
-            const tree = gal.ColorRampGallery({ mode, onSelect: () => {}, onClose: () => {} })
+            const tree = gal.ColorRampGallery(galleryProps)
             const cards = walk(tree).filter(n => n.props && n.props['data-ramp-id'])
             assert.ok(cards.length > 0, `${mode} 类别 ${cat} 网格非空`)
             const rampTypes = cards.map(c => core.cr.getColorRamp(c.props['data-ramp-id']).type)
             if (mode === 'color') assert.ok(rampTypes.every(t => t !== 'qualitative'), 'color 模式不混入定性')
-            if (mode === 'palette' && (cat === 'all' || cat === 'qualitative' || cat === 'colorblind' || cat === 'dark-bg')) {
-              assert.ok(rampTypes.every(t => t === 'qualitative'), `palette ${cat} 只返回定性色板`)
-            }
+            if (mode === 'palette' && cat === 'discrete') assert.ok(rampTypes.every(t => t === 'qualitative'), '离散配色方案只返回固定色板')
+            if (mode === 'palette' && cat === 'continuous') assert.ok(rampTypes.every(t => t !== 'qualitative'), '连续配色方案只返回连续色带')
           }
+          if (mode === 'palette') assert.equal(schemeChanges, 2, '两种配色方案切换均通知父级')
         }
         // MapPanel 挂载方式核对：色带改为内联平铺挂载，不再使用弹框与 setRampGallery
         const mp = fs.readFileSync(path.join(root, "src/client/panel/MapPanel.tsx"), "utf8")

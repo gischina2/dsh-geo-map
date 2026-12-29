@@ -15,6 +15,10 @@ export interface ArcgisModule {
     fontsUrl: string
     locale?: string
   }
+  has?: {
+    add: (name: string, value: unknown, invoke?: boolean, overwrite?: boolean) => void
+    cache: Record<string, unknown>
+  }
   Map: any
   MapView: any
   SceneView: any
@@ -165,4 +169,9 @@ export function configureArcgis(mod: ArcgisModule, options: ArcgisRuntimeOptions
   mod.esriConfig.assetsPath = options.assetsBase.replace(/\/+$/, '')
   mod.esriConfig.fontsUrl = options.fontsBase.replace(/\/+$/, '')
   if (options.locale) mod.esriConfig.locale = options.locale
+  // 2D 标注默认按 fontstack 请求 PBF 字形页（离线仅内置 Arial Unicode MS）。
+  // 开启复杂塑形路径后，GlyphWorker 改为从本地 `${fontsUrl}/woff2/<fontstack>.woff2`
+  // 加载字体并以 HarfBuzz 塑形 + 轮廓生成 SDF 字形，所选字体/粗体/斜体无需 PBF 即可离线渲染。
+  // 必须在 MapView / 标注 worker 创建前设置（workerFactory 会把该 flag 传入 worker）。
+  mod.has?.add?.('esri-2d-force-complex-shaping', true, false, true)
 }

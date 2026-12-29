@@ -74,8 +74,51 @@ export function resolveLabelPlacement(
   return undefined
 }
 
-/** 3D 场景离线可用的字体；其它字族回退内置 Arial Unicode MS，避免请求在线字体。 */
-const SCENE_OFFLINE_FONTS = new Set(['Arial Unicode MS', 'Noto Serif', 'Ubuntu Mono', 'Cabin Sketch', 'Redressed'])
+/**
+ * 本地 `public/fonts/woff2/` 已提供 woff2 字体的字族能力表（key 为小写字族名）。
+ * - 2D 在强制复杂塑形（`esri-2d-force-complex-shaping`）下按 `<family>-<weight>-<style>.woff2`
+ *   从本地加载并生成字形，不会请求 PBF；因此每个字族只开放已有对应 woff2 文件的字重/斜体组合，
+ *   缺失的字重/斜体组合收敛为常规字形（如宋体/黑体/楷体/仿宋无原生粗体，中文字体无斜体），
+ *   避免请求不存在的 woff2 引发 404 或空白标签。
+ * - Arial / Times New Roman / Courier New 提供 regular/bold/italic/bold-italic 四种真实轮廓
+ *   （已内嵌 GB2312 常用汉字回退轮廓）；微软雅黑/等线提供真实粗体；宋体仅常规（Windows 无原生
+ *   宋体粗体，`simsunb.ttf` 是 SimSun-ExtB 扩展生僻字库，会缺少常用汉字）。
+ * - 未列出的自定义字族（含原 3D 用的 Noto Serif / Ubuntu Mono / Cabin Sketch / Redressed 等
+ *   未合并中文字形的小字体）在 2D 回退内置 Arial Unicode MS（本地已有 regular/bold woff2，
+ *   覆盖全部中文），保证不裂字、不缺字；3D 则由浏览器直接使用系统字体渲染（缺失时回退本地
+ *   woff2 或 sans-serif）。
+ */
+export const OFFLINE_WOFF2_FONTS: Record<string, { family: string; bold: boolean; italic: boolean }> = {
+  'microsoft yahei': { family: 'Microsoft YaHei', bold: true, italic: false },
+  simsun: { family: 'SimSun', bold: false, italic: false },
+  simhei: { family: 'SimHei', bold: false, italic: false },
+  kaiti: { family: 'KaiTi', bold: false, italic: false },
+  fangsong: { family: 'FangSong', bold: false, italic: false },
+  dengxian: { family: 'DengXian', bold: true, italic: false },
+  arial: { family: 'Arial', bold: true, italic: true },
+  'times new roman': { family: 'Times New Roman', bold: true, italic: true },
+  'courier new': { family: 'Courier New', bold: true, italic: true },
+  'arial unicode ms': { family: 'Arial Unicode MS', bold: true, italic: false },
+}
+
+/** 解析二维离线 woff2 渲染实际使用的字族/字重/字形（保证对应本地 woff2 一定存在）。 */
+export function resolve2DLabelFont(
+  style: Pick<GeoLabelClassStyle, 'fontFamily' | 'fontWeight' | 'fontStyle'>,
+): { family: string; weight: 'normal' | 'bold'; style: 'normal' | 'italic' } {
+  const key = String(style?.fontFamily ?? '').trim().toLowerCase()
+  const entry = OFFLINE_WOFF2_FONTS[key]
+  const weight = style?.fontWeight === 'bold' ? 'bold' : 'normal'
+  const fontStyle = style?.fontStyle === 'italic' ? 'italic' : 'normal'
+  if (!entry) {
+    // 未知字族：回退本地全量中文字库 Arial Unicode MS（仅 regular/bold woff2，斜体不请求）。
+    return { family: 'Arial Unicode MS', weight, style: 'normal' }
+  }
+  return {
+    family: entry.family,
+    weight: entry.bold || weight === 'normal' ? weight : 'normal',
+    style: entry.italic ? fontStyle : 'normal',
+  }
+}
 
 export function createLabelStyle(): GeoLabelClassStyle {
   return { ...DEFAULT_LABEL_STYLE }
@@ -190,23 +233,19 @@ export function colorWithAlpha(hex: string, transparency = 0): [number, number, 
   return [r, g, b, Math.round(255 * (1 - t / 100))]
 }
 
-function buildLabelSymbol(arcgis: ArcgisModule, style: GeoLabelClassStyle, scene: boolean): any {
+export function buildLabelSymbol(arcgis: ArcgisModule, style: GeoLabelClassStyle, scene: boolean): any {
   const color = colorWithAlpha(style.color, style.transparency)
   const haloColor = colorWithAlpha(style.haloColor, style.haloTransparency)
   const backgroundColor = colorWithAlpha(style.backgroundColor, style.backgroundTransparency)
-  const font = {
-    family: style.fontFamily,
-    size: style.fontSize,
-    weight: style.fontWeight,
-    style: style.fontStyle,
-  }
 
   if (scene && typeof arcgis.LabelSymbol3D === 'function' && typeof arcgis.TextSymbol3DLayer === 'function') {
     const layerProps: Record<string, any> = {
       material: { color },
       size: style.fontSize,
       font: {
-        family: SCENE_OFFLINE_FONTS.has(style.fontFamily) ? style.fontFamily : 'Arial Unicode MS',
+        // 3D 文字由 Canvas FontFace 渲染：优先使用用户系统字体（本地 Windows 中文字体可直接使用），
+        // 系统缺失时 SDK 自动从本地 `${fontsUrl}/woff2/` 加载对应 woff2（已随包提供），再退 sans-serif。
+        family: style.fontFamily || DEFAULT_LABEL_STYLE.fontFamily,
         weight: style.fontWeight,
         style: style.fontStyle,
       },
@@ -216,16 +255,13 @@ function buildLabelSymbol(arcgis: ArcgisModule, style: GeoLabelClassStyle, scene
     return new arcgis.LabelSymbol3D({ symbolLayers: [new arcgis.TextSymbol3DLayer(layerProps)] })
   }
 
-  // 二维标注字形由 SDK 按 fontstack 请求本地 PBF 字库；离线字库里只有
-  // Arial Unicode MS（常规/粗体）覆盖中文字形，因此二维统一用该字族并保留
-  // 所选字重；三维标注（LabelSymbol3D）仍按用户选择的字族渲染。
+  // 二维标注开启复杂塑形后按本地 woff2 字体轮廓渲染（不走 PBF fontstack），
+  // 所选字族、粗体、斜体均按真实字体字形绘制；未知字族回退 Arial Unicode MS。
   return new arcgis.TextSymbol({
     color,
     font: {
-      family: 'Arial Unicode MS',
+      ...resolve2DLabelFont(style),
       size: style.fontSize,
-      weight: style.fontWeight,
-      style: 'normal',
     },
     haloColor: style.haloEnabled ? haloColor : null,
     haloSize: style.haloEnabled ? style.haloSize : 0,
@@ -258,6 +294,7 @@ export function applyLabeling(
   if (!arcgis || !layer || !('labelingInfo' in layer)) return
   const spec = normalizeLabeling(labeling)
   const scene = options.scene === true
+  if (!scene) arcgis.has?.add?.('esri-2d-force-complex-shaping', true, false, true)
   const geometryType = typeof layer.geometryType === 'string' && layer.geometryType ? layer.geometryType : undefined
   const classes: any[] = []
   const anchors: GeoLabelPlacement[] = []

@@ -712,7 +712,8 @@ export function apply(ctx: any): void {
             manualBreaks: { type: 'array', items: { type: 'number' }, description: '可选，method=manual 时的手动内部断点数组（有限数值、严格递增）' },
             stdDevMultiplier: { type: 'number', enum: [0.5, 1, 2], description: '可选，method=std-dev 时的标准差倍数（0.5 / 1 / 2，默认 1）' },
             rampId: { type: 'string', description: '可选，颜色模板色带 id（如 blue、teal、green、yor、orange、purple、grays 或色带图库 id）' },
-            paletteId: { type: 'string', description: '可选，唯一值色板 id（如 smart、classic、soft、earth）' },
+            paletteId: { type: 'string', description: '可选，唯一值色板 id（如 smart、classic、soft、earth，或连续色带 id）' },
+            paletteMode: { type: 'string', enum: ['continuous', 'discrete'], description: '可选，唯一值配色方案类型：discrete 固定色块循环复用（默认）/ continuous 连续色带等距插值' },
             theme: {
               type: 'string',
               enum: ['high-to-low', 'low-to-high', 'diverging', 'above-below', 'above', 'below', 'center', 'extreme'],
@@ -748,6 +749,7 @@ export function apply(ctx: any): void {
             stdDevMultiplier?: number
             rampId?: string
             paletteId?: string
+            paletteMode?: 'continuous' | 'discrete'
             theme?: 'high-to-low' | 'low-to-high' | 'diverging' | 'above-below' | 'above' | 'below' | 'center' | 'extreme'
             reverseRamp?: boolean
             themeAnchor?: number
@@ -864,6 +866,7 @@ export function apply(ctx: any): void {
               ...(args.classes !== undefined ? { classes: Math.round(Number(args.classes)) } : {}),
               ...(args.rampId ? { rampId: args.rampId } : {}),
               ...(args.paletteId ? { paletteId: args.paletteId } : {}),
+              ...(args.paletteMode ? { paletteMode: args.paletteMode } : {}),
               ...(args.theme ? { theme: args.theme } : {}),
               ...(args.reverseRamp !== undefined ? { reverseRamp: args.reverseRamp } : {}),
               ...(args.stdDevMultiplier !== undefined ? { stdDevMultiplier: Number(args.stdDevMultiplier) } : {}),

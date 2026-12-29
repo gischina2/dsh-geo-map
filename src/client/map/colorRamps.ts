@@ -68,6 +68,30 @@ export function sampleRampAtPositions(colors: string[], positions: number[], rev
   return positions.map(pos => sampleColorRamp(anchors, pos))
 }
 
+/** 唯一值配色方案类型：连续（等距插值生成新色）/ 离散（固定色块列表循环复用）。 */
+export type UniqueValueSchemeMode = 'continuous' | 'discrete'
+
+/**
+ * 唯一值取色（对齐 ArcGIS Pro 的连续 / 离散配色方案语义）：
+ * - discrete：按有序色块依次分配，色块用完后从头循环复用，不同类别可能同色；
+ * - continuous：按符号类数量在色带上等距插值，生成 count 个不同颜色。
+ */
+export function uniqueValuePaletteColors(
+  colors: string[],
+  count: number,
+  mode: UniqueValueSchemeMode = 'discrete',
+  reverse = false,
+): string[] {
+  const n = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0))
+  if (n === 0) return []
+  const anchors = reverse ? [...colors].reverse() : colors
+  if (anchors.length === 0) return Array.from({ length: n }, () => '#0f766e')
+  if (mode === 'continuous' && anchors.length > 1) {
+    return Array.from({ length: n }, (_, i) => sampleColorRamp(anchors, n === 1 ? 0.5 : i / (n - 1)))
+  }
+  return Array.from({ length: n }, (_, i) => anchors[i % anchors.length]!)
+}
+
 const S = (id: string, label: string, colors: string[], tags: ColorRampTag[] = []): ColorRampDef => ({
   id,
   label,

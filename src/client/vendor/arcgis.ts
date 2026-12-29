@@ -7,6 +7,7 @@
  * the offline assets copied from the exact same package version stay in sync.
  */
 export { default as esriConfig } from '@arcgis/core/config.js'
+export { default as has } from '@arcgis/core/core/has.js'
 export { default as Map } from '@arcgis/core/Map.js'
 export { default as MapView } from '@arcgis/core/views/MapView.js'
 export { default as SceneView } from '@arcgis/core/views/SceneView.js'

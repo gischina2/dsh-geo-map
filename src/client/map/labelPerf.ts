@@ -21,8 +21,16 @@ export const LINE_VIEW_LABEL_BUDGET = 200
 export const POLYGON_MAX_SAMPLE_FEATURES = 800
 /** 面标注伴随点图层单次最大标注点数（保护主线程标签布局与文字栅格化成本）。 */
 export const POLYGON_MAX_COMPANION_POINTS = 600
-/** 视野抽样分格数（grid × grid 个子范围并发小查询，空间分布更均匀）。 */
+/** 视野抽样默认分格数（computeTileExtents 缺省参数，保留 3×3 兼容）。 */
 export const VIEW_SAMPLE_GRID = 3
+/**
+ * 密集点/线「缩放后视野重抽样」分格数（2×2 = 4 个子范围）。
+ * 原 3×3=9 个并发查询会占满浏览器单源 6 个 HTTP/1.1 连接中的 9 个名额并分两轮排队，
+ * 与 FeatureLayer 自身的瓦片要素请求争抢连接；2×2 保持四象限空间覆盖同时把请求数减半以上。
+ */
+export const EXTENT_SAMPLE_GRID = 2
+/** 面伴随层视野重抽样分格数（2×2 = 4 个子查询，同样配合轮询交织保持空间均匀）。 */
+export const POLYGON_SAMPLE_GRID = 2
 
 export interface SimpleExtentBox {
   /** 必须带 type:'extent'：ArcGIS Query 序列化纯对象几何时缺少 type 会忽略空间范围过滤。 */
@@ -66,6 +74,15 @@ export function computeTileExtents(extent: SimpleExtentBox, grid: number = VIEW_
     }
   }
   return out
+}
+
+/** 计算每个子范围单次候选拉取上限（带超采系数，最小 8，保证候选池略大于最终标注预算）。 */
+export function resolveTileSampleCount(budget: number, tileCount: number, oversample = 3): number {
+  const b = Math.max(0, Math.floor(Number.isFinite(budget) ? budget : 0))
+  const n = Math.max(1, Math.floor(Number.isFinite(tileCount) && tileCount > 0 ? tileCount : 1))
+  const ratio = Number.isFinite(oversample) && oversample > 0 ? oversample : 3
+  if (b <= 0) return 8
+  return Math.max(8, Math.ceil((b / n) * ratio))
 }
 
 /** 在已返回的候选 ID 列表中按索引均匀抽取至多 budget 个（保持先后顺序，无重复下标）。 */

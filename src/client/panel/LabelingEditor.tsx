@@ -101,11 +101,14 @@ function fontValueOf(style: Pick<GeoLabelClassStyle, 'fontFamily' | 'fontWeight'
   return `${style.fontFamily}|${style.fontWeight}|${style.fontStyle}`
 }
 
-function fontLabelOf(value: string): string {
+export function fontLabelOf(value: string): string {
   const option = FONT_OPTIONS.find(item => `${item.family}|${item.weight}|${item.style}` === value)
   if (option) return option.label
   const [family = value, weight = 'normal', style = 'normal'] = value.split('|')
-  const suffix = weight === 'bold' ? 'Bold' : style === 'italic' ? 'Italic' : 'Regular'
+  const parts: string[] = []
+  if (weight === 'bold') parts.push('Bold')
+  if (style === 'italic') parts.push('Italic')
+  const suffix = parts.length ? parts.join(' ') : 'Regular'
   return `${family} ${suffix}`
 }
 
@@ -707,7 +710,7 @@ export function LabelStyleEditor(props: LabelStyleEditorProps): any {
     createElement(
       'p',
       { className: 'dsh-geo-label-font-hint' },
-      '离线中文字形统一使用 Arial Unicode MS，字重与字号按所选生效。',
+      '字体、粗体、斜体按所选渲染；拉丁字体下中文自动使用内置中文字形。微软雅黑、等线、Arial、Times New Roman、Courier New 支持粗体，Arial、Times New Roman、Courier New 支持斜体；宋体、黑体、楷体、仿宋无粗体字形，中文字体无斜体字形，这些组合按常规字形显示；三维标签使用系统字体渲染。',
     ),
     // 大小
     row(

@@ -65,6 +65,7 @@ export interface SmartApplyOptions {
   normalizationField?: string
   uniqueLimit?: number
   paletteColors?: string[]
+  paletteMode?: 'continuous' | 'discrete'
   valueOrder?: Array<string | number>
   valueLabels?: Record<string, string>
   showDefault?: boolean
@@ -263,6 +264,7 @@ export function computeSmartSpecFromSample(input: SmartSampleInput): GeoRenderer
     normalizationField,
     uniqueLimit: params.uniqueLimit,
     paletteColors: params.paletteColors,
+    paletteMode: params.paletteMode,
     valueOrder: params.valueOrder,
     valueLabels: params.valueLabels,
     showDefault: params.showDefault,

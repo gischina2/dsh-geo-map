@@ -323,12 +323,12 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
     .map(watchView)
     .filter(Boolean)
 
-  // 缩放 / 拖动（view.interacting）期间临时隐藏标注：ArcGIS 标注引擎会在
-  // 每一帧交互时对标签重算碰撞避让与文字栅格化，密集点图层缩放时单帧可达
-  // 60–90ms。交互期间隐藏标注，交互停止约 350ms 后再恢复（连续滚轮/拖动
-  // 期间不反复重算），缩放/拖动保持流畅；用户手动关闭标注的图层不会被恢复。
-  let resumeLabelTimer: ReturnType<typeof setTimeout> | null = null
-  let interactionLabelsHidden = false
+  // 缩放 / 拖动期间不切换 labelsVisible：
+  // 密集点/线图层已由 densePointLabels 把标注 where 收敛到当前视野约 160~200 个 OID，
+  // 面图层标注由上限 600 点的伴随图层渲染，原生标注引擎在交互期间只需排少量标签；
+  // 反复把 labelsVisible 在 false/true 间切换会让 SDK 销毁并重建标注视图/字形与碰撞缓存，
+  // 导致标注在缩放时整片消失、交互结束 350ms 后才恢复、随后样本 where 写入又重建一次。
+  // 这里保留 isViewInteracting 供抽样/伴随层在交互中延后异步空间查询使用。
   const isViewInteracting = (): boolean => {
     try {
       return view.interacting === true || Boolean((view as any).animation)
@@ -336,62 +336,6 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
       return false
     }
   }
-  const syncInteractionLabels = () => {
-    try {
-      const active = isViewInteracting()
-      if (active) {
-        if (resumeLabelTimer !== null) {
-          clearTimeout(resumeLabelTimer)
-          resumeLabelTimer = null
-        }
-        if (interactionLabelsHidden) return
-        interactionLabelsHidden = true
-        const layers: any[] = (map as any).layers?.toArray?.() ?? []
-        for (const layer of layers) {
-          if (!layer || !('labelsVisible' in layer)) continue
-          if (layer.labelsVisible) {
-            layer.__dshResumeLabels = true
-            layer.labelsVisible = false
-          }
-        }
-        return
-      }
-      if (!interactionLabelsHidden) return
-      // 交互结束：稍作延迟再恢复标注，避免连续滚轮/拖动期间反复重算。
-      if (resumeLabelTimer !== null) clearTimeout(resumeLabelTimer)
-      resumeLabelTimer = setTimeout(() => {
-        resumeLabelTimer = null
-        interactionLabelsHidden = false
-        try {
-          const layers: any[] = (map as any).layers?.toArray?.() ?? []
-          for (const layer of layers) {
-            if (!layer || layer.__dshResumeLabels !== true) continue
-            layer.__dshResumeLabels = false
-            layer.labelsVisible = true
-          }
-        } catch {
-          // 恢复标注失败不影响地图本身
-        }
-      }, 350)
-    } catch {
-      // 交互状态切换失败不影响地图本身
-    }
-  }
-  const interactingWatch = (() => {
-    try {
-      return view.watch?.('interacting', syncInteractionLabels)
-    } catch {
-      return null
-    }
-  })()
-  const animationWatch = (() => {
-    try {
-      // 程序化缩放/跳转（工具按钮、goTo）走 animation 而非 interacting，一并处理。
-      return view.watch?.('animation', syncInteractionLabels)
-    } catch {
-      return null
-    }
-  })()
   // 面图层大要素的视野内重复标注（仅在二维视图启用）。
   const polygonLabelOverlay = createPolygonLabelOverlay({
     arcgis,
@@ -623,16 +567,6 @@ export async function createMapSession(options: MapSessionOptions): Promise<MapS
         } catch {
           // watch may already be removed with the view
         }
-      }
-      try {
-        interactingWatch?.remove?.()
-        animationWatch?.remove?.()
-      } catch {
-        // watch may already be removed with the view
-      }
-      if (resumeLabelTimer !== null) {
-        clearTimeout(resumeLabelTimer)
-        resumeLabelTimer = null
       }
       polygonLabelOverlay.destroy()
       densePointLabels.destroy()
