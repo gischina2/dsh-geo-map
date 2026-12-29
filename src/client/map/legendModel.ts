@@ -62,25 +62,29 @@ export function legendItemsForRenderer(
     ]
   }
   if (renderer.type === 'unique-value') {
-    const baseShape = renderer.symbol?.width !== undefined ? 'line' : renderer.symbol?.marker ? 'circle' : 'rect'
     const items: LegendItem[] = (renderer.values ?? [])
       .filter(v => !isUniqueValueHidden(renderer.hiddenValues, v.value))
-      .map((v, i) => ({
-        key: `uv-${i}-${String(v.value)}`,
-        label: v.label ?? String(v.value),
-        color: v.color,
-        outlineColor: renderer.symbol?.outlineColor,
-        shape: baseShape,
-        size: renderer.symbol?.size,
-        width: renderer.symbol?.width,
-      }))
+      .map((v, i) => {
+        // 类别可带专属符号覆盖（如单独的填充/轮廓样式），图例示意跟随该类别生效符号。
+        const sym = v.symbol ?? renderer.symbol
+        return {
+          key: `uv-${i}-${String(v.value)}`,
+          label: v.label ?? String(v.value),
+          color: v.color,
+          outlineColor: sym?.outlineColor,
+          shape: sym?.width !== undefined ? 'line' : sym?.marker ? 'circle' : 'rect',
+          size: sym?.size,
+          width: sym?.width,
+        }
+      })
+    const defaultSym = renderer.symbol
     if (renderer.includeDefaultInLegend !== false) {
       items.push({
         key: 'uv-default',
         label: renderer.defaultLabel ?? '其他',
         color: renderer.defaultColor ?? '#94a3b8',
-        outlineColor: renderer.symbol?.outlineColor,
-        shape: baseShape,
+        outlineColor: defaultSym?.outlineColor,
+        shape: defaultSym?.width !== undefined ? 'line' : defaultSym?.marker ? 'circle' : 'rect',
         isDefault: true,
       })
     }
@@ -107,15 +111,18 @@ export function legendItemsForRenderer(
   }
   if (renderer.type === 'class-breaks') {
     const infos = renderer.classBreakInfos ?? []
-    const items: LegendItem[] = infos.map((info, i) => ({
-      key: `cb-${i}-${info.min}-${info.max}`,
-      label: info.label ?? `${info.min} – ${info.max}`,
-      color: info.color,
-      outlineColor: renderer.symbol?.outlineColor,
-      shape: typeof info.width === 'number' ? 'line' : typeof info.size === 'number' ? 'circle' : 'rect',
-      size: info.size,
-      width: info.width,
-    }))
+    const items: LegendItem[] = infos.map((info, i) => {
+      const sym = info.symbol ?? renderer.symbol
+      return {
+        key: `cb-${i}-${info.min}-${info.max}`,
+        label: info.label ?? `${info.min} – ${info.max}`,
+        color: info.color,
+        outlineColor: sym?.outlineColor,
+        shape: typeof info.width === 'number' ? 'line' : typeof info.size === 'number' ? 'circle' : 'rect',
+        size: info.size ?? sym?.size,
+        width: info.width ?? sym?.width,
+      }
+    })
     if (renderer.includeDefaultInLegend !== false) {
       items.push({
         key: 'cb-default',

@@ -284,6 +284,10 @@ export function applyLabeling(
     classes.push(new arcgis.LabelClass(properties))
     anchors.push(cls.style.placement)
   }
+  // 记录用户配置的标注启用意图与原始 3×3 锚点（不随临时挂起 labelsVisible / 视野抽样改写），
+  // 供密集视野抽样与面伴随层区分「用户关闭标注」与「交互/采样临时隐藏」。
+  layer.__dshLabelSpecEnabled = Boolean(spec.enabled && classes.length > 0)
+  layer.__dshLabelAnchors = anchors
   layer.labelingInfo = classes
   layer.labelsVisible = Boolean(spec.enabled && classes.length > 0)
   // 标注配置更新后以新的可见性为准，清除交互隐藏的恢复标记，

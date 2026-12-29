@@ -808,7 +808,7 @@ export const PANEL_CSS = `
 .dsh-geo-cb-swatch-hex{color:var(--geo-desc);font-family:monospace;font-size:10.5px}
 .dsh-geo-inline-style-editor{border:1px solid var(--geo-border);border-radius:.375rem;padding:8px;background:var(--geo-bg);display:flex;flex-direction:column;gap:8px;margin:2px 0 6px}
 .dsh-geo-ise-head{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600}
-.dsh-geo-ise-head .dsh-geo-mini{font-size:10.5px;padding:2px 6px;border:1px solid var(--geo-border);border-radius:4px;background:var(--geo-input-bg);color:var(--geo-fg)}
+.dsh-geo-ise-head .dsh-geo-mini{font-size:10.5px;padding:2px 6px;border:1px solid var(--geo-border);border-radius:4px;background:var(--geo-input-bg);color:var(--geo-fg);flex-shrink:0;white-space:nowrap}
 .dsh-geo-ise-title{flex:1;color:var(--geo-desc);font-weight:400;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-geo-ise-color-row{display:flex;align-items:center;gap:8px}
 .dsh-geo-ise-preset-grid{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:4px;flex:1}

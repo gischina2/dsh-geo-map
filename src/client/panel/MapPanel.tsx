@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { zipSync } from 'fflate'
 import {
   SOURCE_TYPES,
+  type GeoClassSymbolTarget,
   type GeoCimStyleOverrides,
   type GeoCimSymbolRef,
   type GeoError,
@@ -91,6 +92,7 @@ import {
 import { ROUND_CLASS_STEPS } from '@shared/smartStyleLimits'
 import { getColorRamp } from '../map/colorRamps'
 import { isUniqueValueHidden, uniqueValueKey } from '../map/legendModel'
+import { classSymbolOf, classSymbolOverrideOf, isClassRenderer, updateClassSymbol } from '../map/classSymbols'
 import {
   defaultOutlineFor,
   inferFeatureSmartParams,
@@ -1123,6 +1125,9 @@ export function MapPanel(props: MapPanelProps) {
     bottom?: number
     maxHeight: number
     geometry: 'point' | 'line' | 'polygon'
+    /** 从分类“修改样式 → 更换符号”打开时，仅替换该类别自己的符号覆盖。 */
+    target?: GeoClassSymbolTarget
+    targetLabel?: string
   } | null>(null)
   const symbolMenuRef = useRef<HTMLDivElement | null>(null)
   // 符号库：manifest、当前分组、网格/列表视图、缩略图 HTML 缓存。
@@ -1201,13 +1206,26 @@ export function MapPanel(props: MapPanelProps) {
   const viewCenterRef = useRef<[number, number] | undefined>(undefined)
   const viewZoomRef = useRef<number | undefined>(undefined)
   const arcgisRef = useRef<ArcgisModule | null>(null)
-  const layersRef = useRef<Map<string, { layer: any; sig: string; renderSig: string }>>(new Map())
+  const layersRef = useRef<
+    Map<string, { layer: any; sig: string; renderSig: string; rendererSig: string; labelingSig: string; popupSig: string }>
+  >(new Map())
   // 每个图层的渲染器更新串行队列：样式面板连续改色时保证「最后一次」生效，且只在原图层上换 renderer。
   const renderQueueRef = useRef<Map<string, Promise<void>>>(new Map())
   // 合并连续变更：大图层重绘很慢，排队期间只渲染最新一次，避免「改了符号却迟迟看不到」。
   const renderSeqRef = useRef(0)
   const renderPendingRef = useRef<
-    Map<string, { seq: number; renderer?: GeoRendererSpec; labeling?: GeoLabelingSpec; popup?: GeoPopupSpec }>
+    Map<
+      string,
+      {
+        seq: number
+        renderer?: GeoRendererSpec
+        labeling?: GeoLabelingSpec
+        popup?: GeoPopupSpec
+        touchRenderer?: boolean
+        touchLabeling?: boolean
+        touchPopup?: boolean
+      }
+    >
   >(new Map())
   const renderedLayerIdsRef = useRef<Set<string>>(new Set())
   const terrainRef = useRef<{ id: string; sig: string; layer: any } | null>(null)
@@ -1463,7 +1481,10 @@ export function MapPanel(props: MapPanelProps) {
       setSymbolManifest(manifest)
       const item = descriptors.find(descriptor => descriptor.id === symbolMenu.id)
       const renderer = item?.renderer
-      const currentCim = cimRefOfRenderer(renderer)
+      const targetSym = symbolMenu.target && isClassRenderer(renderer)
+        ? classSymbolOf(renderer, symbolMenu.target)
+        : undefined
+      const currentCim = targetSym ? targetSym.cimRef : cimRefOfRenderer(renderer)
       const geometryGroups = groupsForGeometry(manifest, geometry)
       const currentEntry =
         currentCim && (currentCim.geometry === undefined || currentCim.geometry === geometry)
@@ -2063,6 +2084,9 @@ export function MapPanel(props: MapPanelProps) {
         })
         // 样式（颜色 / 符号 / 分类）与标注（标注类 / 标注样式）单独作为渲染签名：
         // 变化时只原地替换 renderer / labelingInfo，不销毁重建图层，避免闪烁。
+        const rendererSig = JSON.stringify(descriptor.renderer ?? null)
+        const labelingSig = JSON.stringify(descriptor.labeling ?? null)
+        const popupSig = JSON.stringify(descriptor.popup ?? null)
         const renderSig = JSON.stringify({
           renderer: descriptor.renderer ?? null,
           labeling: descriptor.labeling ?? null,
@@ -2071,14 +2095,25 @@ export function MapPanel(props: MapPanelProps) {
         const existing = layersRef.current.get(descriptor.id)
           if (existing && existing.sig === sig) {
             if (existing.renderSig !== renderSig) {
+              const touchRenderer = existing.rendererSig !== rendererSig
+              const touchLabeling = existing.labelingSig !== labelingSig
+              const touchPopup = existing.popupSig !== popupSig
               existing.renderSig = renderSig
+              existing.rendererSig = rendererSig
+              existing.labelingSig = labelingSig
+              existing.popupSig = popupSig
               const seq = ++renderSeqRef.current
               // 只登记最新一次变更；排队/执行期间的新变更会覆盖它，最终只重绘一次。
+              // 同时记录各项是否变化：只改标注时不重写 renderer/popup，避免整层重绘。
+              const prevPending = renderPendingRef.current.get(descriptor.id)
               renderPendingRef.current.set(descriptor.id, {
                 seq,
                 renderer: descriptor.renderer,
                 labeling: descriptor.labeling,
                 popup: descriptor.popup,
+                touchRenderer: Boolean(prevPending?.touchRenderer || touchRenderer),
+                touchLabeling: Boolean(prevPending?.touchLabeling || touchLabeling),
+                touchPopup: Boolean(prevPending?.touchPopup || touchPopup),
               })
               if (!renderQueueRef.current.has(descriptor.id)) {
                 const targetLayer = existing.layer
@@ -2098,12 +2133,18 @@ export function MapPanel(props: MapPanelProps) {
                       }
                       renderPendingRef.current.delete(descriptor.id)
                       try {
-                        await applyRenderer(arcgis, targetLayer, pending.renderer, assetsBase)
-                        applyLabeling(arcgis, targetLayer, pending.labeling, { scene: viewType === '3d' })
-                        session.syncPolygonLabelOverlay(targetLayer)
-                        applyPopup({ ...descriptor, popup: pending.popup }, targetLayer, targetLayer.fields)
-                        // 等图层真正重绘完成后再看下一轮；等待期间的新变更已写入 renderPendingRef，会被下一轮继续消费。
-                        await waitForLayerDraw(session.view, targetLayer)
+                        const touchR = pending.touchRenderer !== false
+                        if (touchR) await applyRenderer(arcgis, targetLayer, pending.renderer, assetsBase)
+                        if (pending.touchLabeling !== false) {
+                          applyLabeling(arcgis, targetLayer, pending.labeling, { scene: viewType === '3d' })
+                          session.syncPolygonLabelOverlay(targetLayer)
+                        }
+                        if (pending.touchPopup) {
+                          applyPopup({ ...descriptor, popup: pending.popup }, targetLayer, targetLayer.fields)
+                        }
+                        // 只有 renderer 变化才需等整层重绘稳定；纯标注更新跳过 450ms~30s 重绘轮询，
+                        // 连续拖动字号/透明度滑块时立即消费最新一次变更，不积压旧任务。
+                        if (touchR) await waitForLayerDraw(session.view, targetLayer)
                       } catch {
                         // 单次渲染失败不应中断后续样式变更，继续消费队列中的最新变更。
                       }
@@ -2160,7 +2201,7 @@ export function MapPanel(props: MapPanelProps) {
           }
           session.addLayer(layer)
           layer.visible = !hiddenRef.current.has(descriptor.id)
-          layersRef.current.set(descriptor.id, { layer, sig, renderSig })
+          layersRef.current.set(descriptor.id, { layer, sig, renderSig, rendererSig, labelingSig, popupSig })
           renderedLayerIdsRef.current.add(descriptor.id)
           // 重建后图层会被追加到末尾，按 descriptor 顺序重新排列绘制顺序。
           session.reorderLayers(
@@ -2840,6 +2881,24 @@ export function MapPanel(props: MapPanelProps) {
   /** 分类/分级渲染的统一颜色开关：开启写入指定颜色，关闭清除以恢复按类着色。 */
   function setUnifiedColor(id: string, value: string | null) {
     updateLayerStyle(id, { unifiedColor: value })
+  }
+
+  /**
+   * 修改分类/分级中“单个类别”的专属符号覆盖（不影响渲染器共用 symbol 与其他类别）。
+   * updater 返回 undefined 表示清除覆盖、恢复共用样式。使用函数式更新，保证连续拖动滑块时基于最新状态计算。
+   */
+  function editClassSymbol(
+    id: string,
+    target: GeoClassSymbolTarget,
+    updater: (override: GeoSymbolSpec | undefined, shared: GeoSymbolSpec | undefined) => GeoSymbolSpec | undefined,
+  ) {
+    setDescriptors(previous =>
+      previous.map(descriptor => {
+        if (descriptor.id !== id || !isClassRenderer(descriptor.renderer)) return descriptor
+        const nextRenderer = updateClassSymbol(descriptor.renderer, target, updater)
+        return nextRenderer ? { ...descriptor, renderer: nextRenderer } : descriptor
+      }),
+    )
   }
 
   /** 标注要素配置（点 / 线 / 面共用）：整份写回 descriptor.labeling，渲染签名原地刷新图层。 */
@@ -4353,6 +4412,7 @@ export function MapPanel(props: MapPanelProps) {
                   onPickColor: c => applyBreakColor(index, c),
                   title: label,
                   onClose: () => setActiveSwatchEditor(null),
+                  classTarget: { kind: 'break', index },
                 })
               : null,
           )
@@ -4629,6 +4689,7 @@ export function MapPanel(props: MapPanelProps) {
               onPickColor: applyColor,
               title: String(v.label ?? v.value),
               onClose: () => setActiveSwatchEditor(null),
+              classTarget: { kind: 'unique', value: v.value },
             })
           : null,
       )
@@ -5299,7 +5360,14 @@ export function MapPanel(props: MapPanelProps) {
 
   const renderStyleEditor = (
     item: GeoLayerDescriptor,
-    inline?: { color: string; onPickColor: (color: string) => void; title: string; onClose: () => void },
+    inline?: {
+      color: string
+      onPickColor: (color: string) => void
+      title: string
+      onClose: () => void
+      /** 分类/分级内联编辑时，样式参数与“更换符号”只作用于该类别自己的符号覆盖。 */
+      classTarget?: GeoClassSymbolTarget
+    },
   ) => {
     const renderer = item.renderer
     if (renderer?.type === 'heatmap') {
@@ -5317,18 +5385,22 @@ export function MapPanel(props: MapPanelProps) {
       )
     }
     const simpleColor = !renderer || renderer.type === 'simple'
-    // 分类/分级渲染：颜色由字段取值决定，但仍可更换各类共用的基础符号（形状/大小等）。
+    // 分类/分级渲染：颜色由字段取值决定，各类可各自覆盖基础符号；内联编辑时读写该类别专属符号。
     const classRenderer = renderer?.type === 'unique-value' || renderer?.type === 'class-breaks'
     const symbolRenderer = renderer?.type === 'simple' || classRenderer ? renderer : undefined
+    const classTarget = inline?.classTarget
+    const classOverride = classTarget && classRenderer ? classSymbolOverrideOf(renderer, classTarget) : undefined
+    // 当前生效符号：分类内联编辑优先取该类别覆盖（未覆盖则回退共用 symbol），其余情况直接用渲染器 symbol。
+    const symbolSpec = classTarget && classRenderer ? classSymbolOf(renderer, classTarget) : symbolRenderer?.symbol
     const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
     // 符号选择：按已加载图层的几何类型给出点/线/面常用符号。
     const geometry = layerStates[item.id]?.geometry
     const symbolConfig = geometry === 'raster' || !geometry ? null : SYMBOL_OPTIONS[geometry]
     const symbolEnabled = Boolean(symbolConfig) && STYLEABLE_COLOR.has(item.sourceType)
     const currentSymbol =
-      symbolRenderer?.symbol?.[symbolConfig?.key ?? 'marker'] ?? symbolConfig?.fallback
-    const cimRef = cimRefOfRenderer(symbolRenderer)
-    const cimStyle = symbolRenderer?.symbol?.cimColors
+      symbolSpec?.[symbolConfig?.key ?? 'marker'] ?? symbolConfig?.fallback
+    const cimRef = symbolSpec?.cimRef
+    const cimStyle = symbolSpec?.cimColors
     // 分类/分级渲染的统一颜色覆盖：存在时全部分类共用一色，关闭后恢复按字段着色。
     const unifiedColor = classRenderer ? renderer?.unifiedColor : undefined
     // 当前分类/分级依据的字段：优先显示中文别名，缺失时回退字段名。
@@ -5352,9 +5424,36 @@ export function MapPanel(props: MapPanelProps) {
     // 点图层分类渲染时统一色由上方「颜色」行控制，此行必须可用（不再依赖 simpleColor）。
     const colorDisabled =
       !STYLEABLE_COLOR.has(item.sourceType) || (!simpleColor && !(classRenderer && isPointGeometry(geometry)))
-    const symbolSpec = symbolRenderer?.symbol
+    /** 写入符号补丁：分类内联编辑写入当前类别自己的覆盖，其余写入渲染器共用符号。 */
+    const writeSymbolPatch = (patch: Partial<GeoSymbolSpec>) => {
+      if (classTarget) {
+        editClassSymbol(item.id, classTarget, (override, shared) => ({ ...(override ?? shared ?? {}), ...patch }))
+      } else {
+        updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), ...patch } })
+      }
+    }
+    /** 基于当前生效符号原地修改（删除字段、联动多个字段时使用）；同样区分单类覆盖与共用符号。 */
+    const editSymbolSpec = (mutate: (draft: GeoSymbolSpec) => GeoSymbolSpec) => {
+      if (classTarget) {
+        editClassSymbol(item.id, classTarget, (override, shared) => mutate({ ...(override ?? shared ?? {}) }))
+      } else {
+        updateLayerStyle(item.id, { symbol: mutate({ ...(symbolSpec ?? {}) }) })
+      }
+    }
     const patchCimOverrides = (patch: Partial<GeoCimStyleOverrides> | null) => {
       if (!cimRef) return
+      if (classTarget) {
+        // 单类别 CIM 细调：以该类别当前生效符号为基准生成/更新专属覆盖，不动渲染器共用 symbol。
+        editClassSymbol(item.id, classTarget, (override, shared) => {
+          const current = override ?? shared
+          if (!current?.cimRef) return override
+          const nextSymbol: GeoSymbolSpec = { ...current, cimRef: current.cimRef }
+          if (patch === null) delete nextSymbol.cimColors
+          else nextSymbol.cimColors = { ...(current.cimColors ?? {}), ...patch }
+          return nextSymbol
+        })
+        return
+      }
       const nextSymbol: GeoSymbolSpec = { ...(symbolSpec ?? {}), cimRef }
       if (patch === null) {
         delete nextSymbol.cimColors
@@ -5419,9 +5518,24 @@ export function MapPanel(props: MapPanelProps) {
           }),
         ),
       )
-    const openSymbolMenu = (event: { currentTarget: HTMLElement }) => {
+    const openSymbolMenu = (
+      event: { currentTarget: HTMLElement },
+      scope?: { target: GeoClassSymbolTarget; label: string },
+    ) => {
       if (!symbolConfig) return
-      if (symbolMenu?.id === item.id) {
+      // 仅当图层、编辑对象（整层 / 同一类别）都相同才视为再次点击收起；换一行类别则切换到该类别。
+      const sameScope =
+        symbolMenu?.id === item.id &&
+        ((!scope && !symbolMenu.target) ||
+          (scope &&
+            symbolMenu.target &&
+            scope.target.kind === symbolMenu.target.kind &&
+            (scope.target.kind === 'unique' && symbolMenu.target.kind === 'unique'
+              ? uniqueValueKey(scope.target.value) === uniqueValueKey(symbolMenu.target.value)
+              : scope.target.kind === 'break' &&
+                symbolMenu.target.kind === 'break' &&
+                scope.target.index === symbolMenu.target.index)))
+      if (sameScope) {
         setSymbolMenu(null)
         return
       }
@@ -5433,6 +5547,7 @@ export function MapPanel(props: MapPanelProps) {
       const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin))
       const spaceBelow = window.innerHeight - rect.bottom - gap - margin
       const spaceAbove = rect.top - gap - margin
+      const scopeFields = scope ? { target: scope.target, targetLabel: scope.label } : {}
       if (spaceBelow >= 280 || spaceBelow >= spaceAbove) {
         setSymbolMenu({
           id: item.id,
@@ -5440,6 +5555,7 @@ export function MapPanel(props: MapPanelProps) {
           top: rect.bottom + gap,
           maxHeight: Math.max(180, Math.min(desiredHeight, spaceBelow)),
           geometry: geometry as 'point' | 'line' | 'polygon',
+          ...scopeFields,
         })
       } else {
         setSymbolMenu({
@@ -5448,6 +5564,7 @@ export function MapPanel(props: MapPanelProps) {
           bottom: window.innerHeight - rect.top + gap,
           maxHeight: Math.max(180, Math.min(desiredHeight, spaceAbove)),
           geometry: geometry as 'point' | 'line' | 'polygon',
+          ...scopeFields,
         })
       }
     }
@@ -5520,21 +5637,22 @@ export function MapPanel(props: MapPanelProps) {
           // 矢量标记：点符号标记，以及 Hatch / Landscape 等面填充图案
           cimEntry && typeof cimEntry.markerSize === 'number'
             ? cimBlock('marker', '矢量标记', [
-                cimColorRow(
-                  'cim-marker-color',
-                  '颜色',
-                  // 点图层默认统一色：颜色行直接读写 unifiedColor，与地图实际生效色一致。
-                  (classRenderer && isPointGeometry(geometry) ? unifiedColor : undefined) ??
-                    cimStyle?.color ?? cimEntry.fillColor ?? cimEntry.strokeColor ?? symbolManifest?.color ?? '#0f766e',
-                  '矢量标记颜色（整体重着色，保留明暗层次）',
-                  value =>
-                    classRenderer && isPointGeometry(geometry)
-                      ? setUnifiedColor(item.id, value)
-                      : patchCimOverrides({ color: value }),
-                ),
+                // 分类/分级按类别配色：颜色统一由内联面板顶部「颜色」区写入该类别 color（flatColor 着色），
+                // 这里不再放 CIM 主色/统一颜色控件，避免“改一个类别却把全部分类刷成同一颜色”。
+                ...(!classRenderer
+                  ? [
+                      cimColorRow(
+                        'cim-marker-color',
+                        '颜色',
+                        cimStyle?.color ?? cimEntry.fillColor ?? cimEntry.strokeColor ?? symbolManifest?.color ?? '#0f766e',
+                        '矢量标记颜色（整体重着色，保留明暗层次）',
+                        value => patchCimOverrides({ color: value }),
+                      ),
+                    ]
+                  : []),
                 // 点图层统一色由上方「颜色」行控制，不再显示「统一颜色 / 全部分类同色」分类色开关；
                 // 线/面图层仍按分类着色，保留该开关。
-                ...(classRenderer && !isPointGeometry(geometry)
+                ...(classRenderer && !isPointGeometry(geometry) && !classTarget
                   ? [
                       createElement(
                         'div',
@@ -5660,13 +5778,18 @@ export function MapPanel(props: MapPanelProps) {
           // 实心填充：Polygon Fill 的面填充
           cimEntry?.fillLayer
             ? cimBlock('fill', '实心填充', [
-                cimColorRow(
-                  'cim-fill-color',
-                  '填充颜色',
-                  cimStyle?.fill ?? cimEntry.fillColor ?? '#0f766e',
-                  '实心填充颜色',
-                  value => patchCimOverrides({ fill: value }),
-                ),
+                // 单类别编辑：填充主色统一由内联面板顶部「颜色」控制（按类别 flatColor 着色），避免两个颜色来源冲突。
+                ...(classTarget
+                  ? []
+                  : [
+                      cimColorRow(
+                        'cim-fill-color',
+                        '填充颜色',
+                        cimStyle?.fill ?? cimEntry.fillColor ?? '#0f766e',
+                        '实心填充颜色',
+                        value => patchCimOverrides({ fill: value }),
+                      ),
+                    ]),
                 cimNumberRow(
                   'cim-fill-transparency',
                   '填充透明度',
@@ -5676,8 +5799,8 @@ export function MapPanel(props: MapPanelProps) {
                 ),
               ])
             : null,
-          // 清单尚未就绪时的基本回退：仍可调整主色
-          !cimEntry
+          // 清单尚未就绪时的基本回退：仍可调整主色（单类别编辑由顶部颜色区控制，不重复显示）
+          !cimEntry && !classTarget
             ? cimColorRow(
                 'cim-main-color',
                 '符号颜色',
@@ -5723,12 +5846,10 @@ export function MapPanel(props: MapPanelProps) {
                         'aria-label': '轮廓线型',
                         onChange: (e: { target: { value: string } }) => {
                           const v = e.target.value
-                          updateLayerStyle(item.id, {
-                            symbol: {
-                              ...(symbolSpec ?? {}),
-                              outlineStyle: v,
-                              ...(geometry === 'line' ? { line: v as GeoSymbolSpec['line'] } : {}),
-                            },
+                          editSymbolSpec(draft => {
+                            draft.outlineStyle = v
+                            if (geometry === 'line') draft.line = v as GeoSymbolSpec['line']
+                            return draft
                           })
                         },
                       },
@@ -5754,9 +5875,10 @@ export function MapPanel(props: MapPanelProps) {
                       className: 'dsh-geo-mini',
                       disabled: !STYLEABLE_COLOR.has(item.sourceType),
                       onClick: () => {
-                        const nextSym: GeoSymbolSpec = { ...(symbolSpec ?? {}) }
-                        delete nextSym.url
-                        updateLayerStyle(item.id, { symbol: nextSym })
+                        editSymbolSpec(draft => {
+                          delete draft.url
+                          return draft
+                        })
                       },
                     }, '清除图片符号（恢复内置矢量符号）'),
                   ),
@@ -5803,17 +5925,17 @@ export function MapPanel(props: MapPanelProps) {
                       value: String(currentSymbol),
                       disabled: !symbolEnabled,
                       'aria-label': '符号形状',
-                      onChange: (e: { target: { value: string } }) => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), marker: e.target.value as GeoSymbolSpec['marker'] } }),
+                      onChange: (e: { target: { value: string } }) => writeSymbolPatch({ marker: e.target.value as GeoSymbolSpec['marker'] }),
                     }, ...symbolConfig.options.map(o => createElement('option', { key: o.value, value: o.value }, o.label))),
                   ),
                 ),
-                cimNumberRow('nc-marker-size', '大小', symbolSpec?.size ?? 10, { min: 2, max: 64, step: 1, unit: '像素', title: '点符号大小' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), size: value } })),
-                cimColorRow('nc-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '点符号轮廓颜色', value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineColor: value } })),
-                cimNumberRow('nc-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 10, step: 0.5, unit: '像素', title: '点符号轮廓宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineWidth: value } })),
+                cimNumberRow('nc-marker-size', '大小', symbolSpec?.size ?? 10, { min: 2, max: 64, step: 1, unit: '像素', title: '点符号大小' }, value => writeSymbolPatch({ size: value })),
+                cimColorRow('nc-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '点符号轮廓颜色', value => writeSymbolPatch({ outlineColor: value })),
+                cimNumberRow('nc-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 10, step: 0.5, unit: '像素', title: '点符号轮廓宽度' }, value => writeSymbolPatch({ outlineWidth: value })),
               ]
             : []),
           ...(geometry === 'line'
-            ? [cimNumberRow('nc-line-width', '线宽', symbolSpec?.width ?? 2, { min: 0.5, max: 24, step: 0.5, unit: '像素', title: '线条宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), width: value } }))]
+            ? [cimNumberRow('nc-line-width', '线宽', symbolSpec?.width ?? 2, { min: 0.5, max: 24, step: 0.5, unit: '像素', title: '线条宽度' }, value => writeSymbolPatch({ width: value }))]
             : []),
           ...(geometry === 'polygon'
             ? [
@@ -5827,7 +5949,7 @@ export function MapPanel(props: MapPanelProps) {
                       value: symbolSpec?.fill ?? 'solid',
                       disabled: !symbolEnabled,
                       'aria-label': '填充样式',
-                      onChange: (e: { target: { value: string } }) => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), fill: e.target.value as GeoSymbolSpec['fill'] } }),
+                      onChange: (e: { target: { value: string } }) => writeSymbolPatch({ fill: e.target.value as GeoSymbolSpec['fill'] }),
                     },
                     createElement('option', { value: 'solid' }, '实心填充'),
                     createElement('option', { value: 'diagonal' }, '斜线填充'),
@@ -5835,8 +5957,8 @@ export function MapPanel(props: MapPanelProps) {
                     createElement('option', { value: 'horizontal' }, '水平线填充')),
                   ),
                 ),
-                cimColorRow('nc-poly-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '面符号轮廓颜色', value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineColor: value } })),
-                cimNumberRow('nc-poly-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 12, step: 0.5, unit: '像素', title: '面符号轮廓宽度' }, value => updateLayerStyle(item.id, { symbol: { ...(symbolSpec ?? {}), outlineWidth: value } })),
+                cimColorRow('nc-poly-outline-color', '轮廓颜色', symbolSpec?.outlineColor ?? '#ffffff', '面符号轮廓颜色', value => writeSymbolPatch({ outlineColor: value })),
+                cimNumberRow('nc-poly-outline-width', '轮廓宽度', symbolSpec?.outlineWidth ?? 1, { min: 0, max: 12, step: 0.5, unit: '像素', title: '面符号轮廓宽度' }, value => writeSymbolPatch({ outlineWidth: value })),
               ]
             : []),
           ...nonCimStyleExtras,
@@ -5860,11 +5982,20 @@ export function MapPanel(props: MapPanelProps) {
           { className: 'dsh-geo-ise-head' },
           createElement('span', null, '修改样式'),
           createElement('span', { className: 'dsh-geo-ise-title', title: inline.title }, inline.title),
+          classTarget && classOverride
+            ? createElement('button', {
+                type: 'button',
+                className: 'dsh-geo-mini',
+                title: `清除「${inline.title}」的专属样式，恢复使用图层共用符号（不影响其他分类）`,
+                onClick: () => editClassSymbol(item.id, classTarget, () => undefined),
+              }, '还原共用')
+            : null,
           createElement('button', {
             type: 'button',
             className: 'dsh-geo-mini',
             disabled: !symbolConfig,
-            onClick: openSymbolMenu,
+            onClick: (event: { currentTarget: HTMLElement }) =>
+              openSymbolMenu(event, classTarget ? { target: classTarget, label: inline.title } : undefined),
           }, '更换符号'),
           createElement('button', {
             type: 'button',
@@ -6351,7 +6482,12 @@ export function MapPanel(props: MapPanelProps) {
         : undefined
     // 支持更换符号的渲染器：单值 / 分类（唯一值）/ 分级；其他渲染器（热力图、点密度等）仅可查看。
     const symbolSelectable = !renderer || renderer.type === 'simple' || renderer.type === 'unique-value' || renderer.type === 'class-breaks'
-    const currentSymbolSpec = symbolRenderer && 'symbol' in symbolRenderer ? symbolRenderer.symbol : undefined
+    // 分类内联“更换符号”：高亮取该类别当前生效符号（专属覆盖优先），其余取渲染器共用符号。
+    const currentSymbolSpec = symbolMenu.target && isClassRenderer(renderer)
+      ? classSymbolOf(renderer, symbolMenu.target)
+      : symbolRenderer && 'symbol' in symbolRenderer
+        ? symbolRenderer.symbol
+        : undefined
     const currentCimId = currentSymbolSpec?.cimRef?.id
     const currentCimSrc = currentSymbolSpec?.cimRef?.src
     const manifest = symbolManifest
@@ -6392,18 +6528,28 @@ export function MapPanel(props: MapPanelProps) {
       // 使尚未返回的智能制图字段采样请求失效，避免选完符号后被异步回包覆盖回分类/分级样式。
       lineSmartSeqRef.current[item.id] = (lineSmartSeqRef.current[item.id] ?? 0) + 1
       if (lineSmartLoading[item.id]) setLineSmartLoading(previous => ({ ...previous, [item.id]: false }))
-      // 单一符号直接生效所选 CIM 原生样式（同时清除 url）；分类/分级仅替换基础符号并保留分类配色。
-      const nextRenderer = buildRendererWithCimSelection(entry, renderer, geometry)
+      // 单一符号直接生效所选 CIM 原生样式（同时清除 url）；分类/分级从某类别内联进入时只覆盖该类别，
+      // 否则替换共用基础符号并保留分类配色。
+      const nextRenderer = buildRendererWithCimSelection(entry, renderer, geometry, symbolMenu.target)
       applyLineRendererSpec(item.id, nextRenderer)
       setSymbolMenu(null)
     }
 
     const applyCustomSymbol = (rec: CustomSymbolRecord) => {
       if (geometry !== 'point' || !symbolSelectable) return
-      const nextSymbol: GeoSymbolSpec = { ...(currentSymbolSpec ?? {}), url: rec.url, size: currentSymbolSpec?.size ?? 24 }
       // 图片符号与 CIM / 内置参数互不污染：清除 cimRef、cimColors，选回内置/CIM 时由画廊路径清 url。
-      delete nextSymbol.cimRef
-      delete nextSymbol.cimColors
+      const buildCustomSymbol = (base: GeoSymbolSpec | undefined): GeoSymbolSpec => {
+        const nextSymbol: GeoSymbolSpec = { ...(base ?? {}), url: rec.url, size: base?.size ?? 24 }
+        delete nextSymbol.cimRef
+        delete nextSymbol.cimColors
+        return nextSymbol
+      }
+      if (symbolMenu.target && isClassRenderer(renderer)) {
+        const nextRenderer = updateClassSymbol(renderer, symbolMenu.target, (override, shared) => buildCustomSymbol(override ?? shared))
+        if (nextRenderer) applyLineRendererSpec(item.id, nextRenderer)
+        return
+      }
+      const nextSymbol = buildCustomSymbol(currentSymbolSpec)
       if (renderer && (renderer.type === 'unique-value' || renderer.type === 'class-breaks')) {
         applyLineRendererSpec(item.id, { ...renderer, symbol: nextSymbol })
       } else {
@@ -6568,6 +6714,25 @@ export function MapPanel(props: MapPanelProps) {
             '×',
           ),
         ),
+        // 单类别换符号提示：明确只影响当前类别，其余分类保持原样式。
+        symbolMenu.targetLabel
+          ? createElement(
+              'div',
+              {
+                key: 'target-scope',
+                style: {
+                  margin: '0 10px 8px',
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  border: '1px dashed var(--geo-border)',
+                  fontSize: 11,
+                  lineHeight: 1.45,
+                  color: 'var(--geo-desc)',
+                },
+              },
+              `仅修改「${symbolMenu.targetLabel}」的样式，其他分类不受影响`,
+            )
+          : null,
         // 搜索框：输入非空时忽略当前类别按 title/id 匹配当前几何类型的符号
         createElement(
           'div',

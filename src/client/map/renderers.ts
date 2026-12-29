@@ -314,7 +314,10 @@ export async function applyRenderer(
     const visibleValues = spec.values.filter(v => !isUniqueValueHidden(spec.hiddenValues, v.value))
     const [symbols, defaultSymbol] = await Promise.all([
       Promise.all(
-        visibleValues.map(v => classSymbolFor(arcgis, geometryType, colorOf(v.color), baseSymbol, assetsBase, undefined, undefined, opacity)),
+        // 每个类别优先使用自己的符号覆盖（仅影响该类别）；未设置时沿用渲染器共用基础符号。
+        visibleValues.map(v =>
+          classSymbolFor(arcgis, geometryType, colorOf(v.color), v.symbol ?? baseSymbol, assetsBase, undefined, undefined, opacity),
+        ),
       ),
       defaultSymbolFor(arcgis, geometryType, spec, opacity, assetsBase),
     ])
@@ -346,18 +349,20 @@ export async function applyRenderer(
     const opacity = spec.opacity ?? 1
     const [symbols, defaultSymbol] = await Promise.all([
       Promise.all(
-        infos.map(info =>
-          classSymbolFor(
+        infos.map(info => {
+          // 单个分级可带专属符号覆盖（仅影响本分级）；未设置时沿用共用基础符号。
+          const classSymbol = ('symbol' in info ? info.symbol : undefined) ?? spec.symbol
+          return classSymbolFor(
             arcgis,
             geometryType,
             colorOf(info.color),
-            spec.symbol,
+            classSymbol,
             assetsBase,
             'width' in info ? info.width : undefined,
             'size' in info ? info.size : undefined,
             opacity,
-          ),
-        ),
+          )
+        }),
       ),
       defaultSymbolFor(arcgis, geometryType, spec, opacity, assetsBase),
     ])

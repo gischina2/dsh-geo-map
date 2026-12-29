@@ -41,6 +41,59 @@ function cleanArcadeError(err: unknown): string {
   return raw.replace(/\s+/g, ' ').slice(0, 240)
 }
 
+/** 每个 ArcadeApi 实例的编译执行器缓存（LRU，最多 32 条），避免重复求值时反复编译同一脚本。 */
+const EXECUTOR_CACHE_LIMIT = 32
+const executorCaches = new WeakMap<ArcadeApiLike, Map<string, Promise<any>>>()
+const profileCaches = new WeakMap<ArcadeApiLike, { profile: any }>()
+
+function profileForApi(arcadeApi: ArcadeApiLike): any {
+  const cached = profileCaches.get(arcadeApi)
+  if (cached) return cached.profile
+  let profile: any
+  try {
+    profile = arcadeApi.createArcadeProfile('visualization')
+  } catch {
+    profile = undefined
+  }
+  profileCaches.set(arcadeApi, { profile })
+  return profile
+}
+
+/** 按脚本字符串缓存编译后的 executor Promise（编译失败不写入缓存，允许用户修正后重试）。 */
+export function getCachedArcadeExecutor(arcadeApi: ArcadeApiLike, script: string, profile?: any): Promise<any> {
+  let cache = executorCaches.get(arcadeApi)
+  if (!cache) {
+    cache = new Map()
+    executorCaches.set(arcadeApi, cache)
+  }
+  const existing = cache.get(script)
+  if (existing) {
+    // 命中后移到队尾，保持 LRU 顺序。
+    cache.delete(script)
+    cache.set(script, existing)
+    return existing
+  }
+  const pending = (async () => arcadeApi.createArcadeExecutor(script, profile))()
+  cache.set(script, pending)
+  pending.catch(() => {
+    if (cache.get(script) === pending) cache.delete(script)
+  })
+  while (cache.size > EXECUTOR_CACHE_LIMIT) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+  return pending
+}
+
+/** 仅供测试清理编译缓存使用。 */
+export function clearArcadeExecutorCache(arcadeApi?: ArcadeApiLike): void {
+  if (arcadeApi) {
+    executorCaches.delete(arcadeApi)
+    profileCaches.delete(arcadeApi)
+  }
+}
+
 function toFiniteNums(values: unknown[]): number[] {
   return values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
 }
@@ -86,16 +139,11 @@ export async function sampleArcadeExpressionValues(
   }
   const limit = options?.num && options.num > 0 ? Math.min(10000, Math.floor(options.num)) : 10000
 
-  let profile: any
-  try {
-    profile = arcadeApi.createArcadeProfile('visualization')
-  } catch {
-    profile = undefined
-  }
+  const profile = profileForApi(arcadeApi)
 
   let executor: any
   try {
-    executor = await arcadeApi.createArcadeExecutor(script, profile)
+    executor = await getCachedArcadeExecutor(arcadeApi, script, profile)
   } catch (err) {
     throw new Error(`表达式语法编译失败：${cleanArcadeError(err)}`)
   }

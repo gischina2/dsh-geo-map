@@ -1,20 +1,34 @@
 /**
- * 密集点图层标注的「视野内抽样」。
+ * 密集点 / 线图层标注的「视野内抽样」。
  *
- * 点数超过阈值时，若给全部要素开启标注，ArcGIS 标注引擎会在每次缩放/拖动时对所有
- * 标签做碰撞避让与文字栅格化，主线程出现数百毫秒级卡顿（实测 2 万点全量标注峰值约
- * 470ms）。之前的做法是对整份数据按 OBJECTID 均匀抽取约 500 个要素，把标注类的
- * `where` 固定为 `OBJECTID IN (...)`：但抽样是全局的（例如 3.2 万 POI 只抽 1.5%），
- * 任意视野里最多命中两三个点，而且 `IN (...)` 列表很长的标注类在当前 SDK 版本下还
- * 会整体失效——用户看到的现象就是「打开了标注，地图上什么都不显示」。
+ * 大数据量（几万到几十万要素）下，若直接把未过滤的 labelingInfo 交给 ArcGIS，
+ * 原生标注引擎会在下一帧对视野内所有要素求值表达式并做碰撞/文字栅格化，主线程出现秒级长任务。
+ * 本模块在 label 配置写入后同步维护视野抽样：
+ * - 图层总要素数 ≤ DENSE_POINT_THRESHOLD：保持原生全量标注，不写 where；
+ * - 超过阈值：在视野内按 grid×grid 子范围并发小批量查询候选 OID（每次查询带 num 上限），
+ *   跨子范围轮询交织均匀抽取至多预算数量的 OID，把标注类 where 收敛为短 IN 列表；
+ * - 首次确认密度 / 采样完成前先临时挂起 labelsVisible，确认后恢复，彻底避免「先全量渲染一帧再过滤」；
+ * - 标注样式/字段刷新时，同步先套用上一次的抽样 where（视野未变，旧 OID 仍在视野内），
+ *   再用合并调度器异步刷新新视野样本；所有异步写入带 seq 守卫，过期结果直接丢弃。
  *
- * 这里改成按当前视野采样：
- * - 视野内的要素数 ≤ 预算：全部参与标注（不写 where，行为与普通图层一致）；
- * - 视野内要素超预算：按 OBJECTID 均匀抽取至多 MAX_VIEW_LABELS 个（列表短、
- *   不会触发 SDK 的 where 失效，也足够填满视野）。
- * 视图范围变化并静止后重算，交互（缩放/拖动/动画）期间不重算，避免与交互抢主线程。
+ * 面图层的标注由 polygonLabels.ts 的伴随图层处理，本模块不介入。
  */
 import type { ArcgisModule } from '../arcgis'
+import { resolveLabelPlacement } from './labeling'
+import {
+  DENSE_LABEL_FEATURE_THRESHOLD,
+  POINT_VIEW_LABEL_BUDGET,
+  VIEW_SAMPLE_GRID,
+  buildSampledWhere,
+  combineLabelWhere,
+  computeTileExtents,
+  evenlySampleOids,
+  isDenseSampledGeometry,
+  resolveViewLabelBudget,
+  roundRobinSampleOids,
+  createCoalescedScheduler,
+  type SimpleExtentBox,
+} from './labelPerf'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -33,28 +47,43 @@ export interface DensePointLabels {
   destroy(): void
 }
 
-/** 超过该要素数的点图层启用视野采样，避免全量标注拖慢交互。 */
-export const DENSE_POINT_THRESHOLD = 500
-/** 单次视野内最多参与标注的要素数：160 个短 ID 的 IN 列表约 1KB，检索快且标注足够密。 */
-const MAX_VIEW_LABELS = 160
-const EXTENT_DEBOUNCE_MS = 260
+/** 超过该要素数的图层启用视野采样，避免全量标注拖慢交互。 */
+export const DENSE_POINT_THRESHOLD = DENSE_LABEL_FEATURE_THRESHOLD
+/** 单次视野内最多参与标注的点要素数（保留原默认预算）。 */
+const MAX_VIEW_LABELS = POINT_VIEW_LABEL_BUDGET
+const EXTENT_DEBOUNCE_MS = 220
+const REFRESH_DEBOUNCE_MS = 40
 const RETRY_MS = 160
-
-/** 标记本模块写入的标注类，刷新时据此区分「新的标注配置」与「自己上一次的采样结果」。 */
+/** 标记本模块写入的标注类（配合 WeakSet 双重识别，避免 clone 丢失自定义属性）。 */
 const SAMPLED_FLAG = '__dshViewSampled'
 
 interface DenseEntry {
   layer: any
+  geometryType: string
   oidField: string
-  /** applyLabeling 生成、尚未采样的原始标注类（含用户过滤器），采样在其基础上追加 where。 */
+  budget: number
+  /** applyLabeling 生成、尚未采样的原始标注类（含用户过滤器）。 */
   base: any[]
-  timer: ReturnType<typeof setTimeout> | null
+  baseVersion: number
+  scheduler: { schedule(delayMs?: number): void; cancel(): void }
   running: boolean
   pending: boolean
   destroyed: boolean
   /** 已确认要素数超过阈值；未确认前不改写标注类。 */
   confirmed: boolean
+  /** 初始采样期间临时挂起 labelsVisible 的标志。 */
+  holdingLabels: boolean
+  /** 用户在挂起期间主动关闭了标注。 */
+  userDisabled: boolean
+  /** 上一次写入的抽样 where 子句（用于样式刷新时同步先套用）。 */
+  lastClause: string
   lastKey: string
+  /** 上一次成功抽样对应的视野范围键：视野未变时避免重复空间查询。 */
+  lastSampleExtentKey: string
+  /** 连续采样失败次数（用于限制重试，避免图层异常时无限轮询）。 */
+  sampleFailCount: number
+  /** 单调递增序号：每次发起新查询递增，过期异步结果不写回图层。 */
+  seq: number
 }
 
 function toClassArray(layer: any): any[] {
@@ -66,119 +95,211 @@ function toClassArray(layer: any): any[] {
   return []
 }
 
-function isDenseGeometry(geometryType: unknown): boolean {
-  return geometryType === 'point' || geometryType === 'multipoint'
-}
-
 function labelsActive(layer: any): boolean {
   if (toClassArray(layer).length === 0) return false
+  if (typeof layer.__dshLabelSpecEnabled === 'boolean') return layer.__dshLabelSpecEnabled
   return layer.labelsVisible === true || layer.__dshResumeLabels === true
 }
 
-function cloneClass(layer: any, lc: any): any {
+function cloneClass(lc: any): any {
   try {
     if (typeof lc?.clone === 'function') return lc.clone()
   } catch {
     // 某些实例缺少 clone，退化为直接复用（仍不修改原对象）
   }
-  return lc
+  return { ...lc }
+}
+
+function isViewBusy(options: DensePointLabelOptions, view: any): boolean {
+  if (options.isBusy) return options.isBusy()
+  try {
+    return view?.interacting === true || Boolean(view?.animation)
+  } catch {
+    return false
+  }
 }
 
 export function createDensePointLabels(options: DensePointLabelOptions): DensePointLabels {
-  const { arcgis, view, viewType } = options
+  const { view } = options
   const entries = new Map<any, DenseEntry>()
-  /** 要素数不超过阈值的图层无需再查计数（标注保持原生全量行为）。 */
+  /** 已确认要素数不超过阈值的图层：后续标注修改直接走原生全量标注，不再查询计数。 */
   const sparseLayers = new WeakSet<object>()
+  /** 本模块写入过的 LabelClass 实例集合（防止 Accessor 包装丢失自定义标记）。 */
+  const ownClassInstances = new WeakSet<object>()
   let destroyed = false
   let extentWatch: any = null
-  let extentTimer: ReturnType<typeof setTimeout> | null = null
+  let stationaryWatch: any = null
 
-  const clearTimer = (entry: DenseEntry) => {
-    if (entry.timer !== null) {
-      clearTimeout(entry.timer)
-      entry.timer = null
+  const writeSampledClasses = (entry: DenseEntry, clause: string): void => {
+    const layer = entry.layer
+    if (!entry.lastClause && !clause) return
+    const key = `${entry.baseVersion}|${clause}`
+    if (key === entry.lastKey) return
+    const next = entry.base.map((lc: any, index: number) => {
+      const copy = cloneClass(lc)
+      try {
+        copy.where = combineLabelWhere(lc?.where, clause)
+        copy[SAMPLED_FLAG] = true
+        if (copy.labelPlacement == null && layer.geometryType) {
+          const anchor = Array.isArray(layer.__dshLabelAnchors) ? layer.__dshLabelAnchors[index] : undefined
+          const placement = anchor ? resolveLabelPlacement(layer.geometryType, anchor) : undefined
+          if (placement) copy.labelPlacement = placement
+        }
+      } catch {
+        // ignore
+      }
+      if (copy && typeof copy === 'object') ownClassInstances.add(copy)
+      return copy
+    })
+    try {
+      layer.labelingInfo = next
+      entry.lastKey = key
+      entry.lastClause = clause
+    } catch {
+      // 图层不可写时保留上一次的采样结果
+    }
+  }
+
+  const releaseHold = (entry: DenseEntry) => {
+    if (!entry.holdingLabels) return
+    entry.holdingLabels = false
+    try {
+      if (entry.userDisabled || toClassArray(entry.layer).length === 0 || !labelsActive(entry.layer)) {
+        entry.layer.labelsVisible = false
+      } else {
+        // 交互隐藏期间保持 labelsVisible=false 交给 view 的恢复定时器恢复；否则立即恢复。
+        entry.layer.labelsVisible = entry.layer.__dshResumeLabels === true ? false : true
+      }
+    } catch {
+      // ignore
     }
   }
 
   const destroyEntry = (entry: DenseEntry) => {
     if (entry.destroyed) return
     entry.destroyed = true
-    clearTimer(entry)
+    entry.seq += 1
+    entry.scheduler.cancel()
     entries.delete(entry.layer)
   }
 
-  const scheduleEntry = (entry: DenseEntry, delay: number) => {
-    if (entry.destroyed) return
-    clearTimer(entry)
-    entry.timer = setTimeout(() => {
-      entry.timer = null
-      if (!entry.destroyed) void runEntry(entry)
-    }, delay)
-  }
-
-  /** 读取 applyLabeling 刚写入的标注类作为基准；若读到的只是本模块自己的采样结果则保留原基准。 */
-  const captureBaseline = (entry: DenseEntry) => {
-    const current = toClassArray(entry.layer)
-    if (current.length === 0) return
-    const ownSample = current.every((lc: any) => lc?.[SAMPLED_FLAG] === true)
-    if (ownSample && entry.base.length > 0) return
-    entry.base = current.map((lc: any) => {
-      const copy = cloneClass(entry.layer, lc)
-      try {
-        copy[SAMPLED_FLAG] = false
-      } catch {
-        // 只读实例无法打标记也不影响采样
+  const queryTileOids = async (
+    entry: DenseEntry,
+    tile: SimpleExtentBox,
+    num: number,
+  ): Promise<Array<number | string>> => {
+    const layer = entry.layer
+    if (typeof layer.queryFeatures === 'function') {
+      const result = await layer.queryFeatures({
+        geometry: tile,
+        where: '1=1',
+        outFields: [entry.oidField],
+        returnGeometry: false,
+        num,
+      })
+      const features: any[] = Array.isArray(result?.features) ? result.features : []
+      const ids: Array<number | string> = []
+      for (const feature of features) {
+        const id = feature?.attributes?.[entry.oidField] ?? feature?.getAttribute?.(entry.oidField)
+        if (typeof id === 'number' || (typeof id === 'string' && id !== '')) ids.push(id)
       }
-      return copy
-    })
-    entry.lastKey = ''
+      return ids
+    }
+    if (typeof layer.queryObjectIds === 'function') {
+      const ids = await layer.queryObjectIds({ geometry: tile })
+      if (Array.isArray(ids)) return ids as Array<number | string>
+    }
+    return []
   }
 
-  const applySample = async (entry: DenseEntry) => {
+  const extentKeyOf = (extent: any): string => {
+    if (!extent) return ''
+    const scale = Math.max(1, Math.abs(extent.xmax - extent.xmin))
+    // 四舍五入到约 0.01% 视野宽度，忽略像素级微小抖动，避免同一视野反复查询。
+    const round = (v: number) => Math.round((v / scale) * 10000)
+    return `${round(extent.xmin)},${round(extent.ymin)},${round(extent.xmax)},${round(extent.ymax)}`
+  }
+
+  /** 返回 true 表示已成功写入（或本来就有有效样本可保留）；false 表示需要重试。 */
+  const applySample = async (entry: DenseEntry): Promise<boolean> => {
     const layer = entry.layer
     const extent = view?.extent
-    if (!extent || !(extent.width > 0) || !(extent.height > 0)) return
-    if (entry.base.length === 0) return
+    if (!extent || !(extent.width > 0) || !(extent.height > 0)) return false
+    if (entry.base.length === 0 || budgetOf(entry) <= 0) return false
+    const budget = budgetOf(entry)
+    const extentKey = extentKeyOf(extent)
+    if (entry.lastClause && entry.lastSampleExtentKey === extentKey) return true
+    const seq = ++entry.seq
+    const snapshotExtent: SimpleExtentBox = {
+      type: 'extent',
+      xmin: extent.xmin,
+      ymin: extent.ymin,
+      xmax: extent.xmax,
+      ymax: extent.ymax,
+      spatialReference: extent.spatialReference ?? view?.spatialReference,
+    }
 
-    let visibleIds: any[] = []
+    let picked: Array<number | string> | null = null
     try {
-      const ids = await layer.queryObjectIds({ geometry: extent })
-      if (Array.isArray(ids)) visibleIds = ids
-    } catch {
-      // 空间查询失败时保留现有标注，下一次视图变化再试。
-      return
-    }
-    if (entry.destroyed || !entry.layer) return
-
-    let clause = '1=2'
-    if (visibleIds.length > 0) {
-      let picked = visibleIds
-      if (visibleIds.length > MAX_VIEW_LABELS) {
-        const stride = Math.ceil(visibleIds.length / MAX_VIEW_LABELS)
-        picked = []
-        for (let i = 0; i < visibleIds.length; i += stride) picked.push(visibleIds[i])
+      const tiles = computeTileExtents(snapshotExtent, VIEW_SAMPLE_GRID)
+      const perTileNum = Math.max(8, Math.ceil((budget / Math.max(1, tiles.length)) * 3))
+      const results = await Promise.all(tiles.map(tile => queryTileOids(entry, tile, perTileNum).catch(() => null)))
+      if (entry.destroyed || seq !== entry.seq) return true
+      // 必须全部子范围成功才采纳分格抽样；部分成功时残缺样本会导致标注挤在某个条带，
+      // 统一回退到单次视野查询保证覆盖完整视野。
+      if (results.every(list => list !== null)) {
+        picked = roundRobinSampleOids(results as Array<Array<number | string>>, budget)
       }
-      clause = `${entry.oidField} IN (${picked.join(',')})`
+    } catch {
+      // 走下方单次视野回退查询
     }
-    if (clause === entry.lastKey) return
 
-    const next = entry.base.map((lc: any) => {
-      const copy = cloneClass(layer, lc)
+    if (!picked) {
       try {
-        copy[SAMPLED_FLAG] = true
+        if (typeof layer.queryFeatures === 'function') {
+          const result = await layer.queryFeatures({
+            geometry: snapshotExtent,
+            where: '1=1',
+            outFields: [entry.oidField],
+            returnGeometry: false,
+            num: Math.max(budget * 2, 64),
+          })
+          if (entry.destroyed || seq !== entry.seq) return true
+          const ids: Array<number | string> = []
+          for (const feature of result?.features ?? []) {
+            const id = feature?.attributes?.[entry.oidField] ?? feature?.getAttribute?.(entry.oidField)
+            if (typeof id === 'number' || (typeof id === 'string' && id !== '')) ids.push(id)
+          }
+          picked = evenlySampleOids(ids, budget)
+        } else if (typeof layer.queryObjectIds === 'function') {
+          const ids = await layer.queryObjectIds({ geometry: snapshotExtent })
+          if (entry.destroyed || seq !== entry.seq) return true
+          picked = evenlySampleOids(Array.isArray(ids) ? ids : [], budget)
+        }
       } catch {
-        // ignore
+        picked = null
       }
-      const baseWhere = typeof lc?.where === 'string' ? lc.where.trim() : ''
-      copy.where = baseWhere ? `(${baseWhere}) AND (${clause})` : clause
-      return copy
-    })
-    try {
-      layer.labelingInfo = next
-      entry.lastKey = clause
-    } catch {
-      // 图层不可写时保留上一次的采样结果
     }
+
+    if (entry.destroyed || seq !== entry.seq) return true
+    if (!picked) {
+      entry.sampleFailCount += 1
+      // 已有旧样本时保留旧样本稍后重试；连续失败 5 次后停止重试，交由后续视野变化事件驱动。
+      if (entry.sampleFailCount <= 5) scheduleEntry(entry, RETRY_MS)
+      return false
+    }
+    entry.sampleFailCount = 0
+    const clause = buildSampledWhere(entry.oidField, picked)
+    writeSampledClasses(entry, clause)
+    entry.lastSampleExtentKey = extentKey
+    return true
+  }
+
+  const budgetOf = (entry: DenseEntry): number => entry.budget || resolveViewLabelBudget(entry.geometryType) || MAX_VIEW_LABELS
+
+  const scheduleEntry = (entry: DenseEntry, delay: number) => {
+    if (entry.destroyed) return
+    entry.scheduler.schedule(delay)
   }
 
   const runEntry = async (entry: DenseEntry) => {
@@ -187,13 +308,16 @@ export function createDensePointLabels(options: DensePointLabelOptions): DensePo
       entry.pending = true
       return
     }
-    if (options.isBusy?.()) {
+    if (isViewBusy(options, view) || view?.interacting === true || Boolean(view?.animation)) {
       scheduleEntry(entry, RETRY_MS)
       return
     }
     entry.running = true
     try {
       await applySample(entry)
+      // 初始挂起期间只有拿到抽样 where（或重试达上限放弃抽样）才恢复 labelsVisible，
+      // 避免失败重试窗口内以未过滤的标注类全量排标签。
+      if (entry.holdingLabels && (entry.lastClause || entry.sampleFailCount > 5)) releaseHold(entry)
     } finally {
       entry.running = false
       if (entry.pending && !entry.destroyed) {
@@ -206,22 +330,112 @@ export function createDensePointLabels(options: DensePointLabelOptions): DensePo
   const createEntry = (layer: any): DenseEntry => {
     const fields: any[] = Array.isArray(layer.fields) ? layer.fields : []
     const fallback = fields.some(f => f?.name === 'OBJECTID') ? 'OBJECTID' : '__OBJECTID'
-    const oidField = typeof layer.objectIdField === 'string' && layer.objectIdField ? layer.objectIdField : fallback
-    return {
+    const oidField =
+      typeof layer.objectIdField === 'string' && layer.objectIdField ? layer.objectIdField : fallback
+    const geometryType = String(layer.geometryType)
+    const entry: DenseEntry = {
       layer,
+      geometryType,
       oidField,
+      budget: resolveViewLabelBudget(geometryType),
       base: [],
-      timer: null,
+      baseVersion: 0,
+      scheduler: null as any,
       running: false,
       pending: false,
       destroyed: false,
       confirmed: false,
+      holdingLabels: false,
+      userDisabled: false,
+      lastClause: '',
       lastKey: '',
+      lastSampleExtentKey: '',
+      sampleFailCount: 0,
+      seq: 0,
+    }
+    entry.scheduler = createCoalescedScheduler(
+      () => {
+        void runEntry(entry)
+      },
+      RETRY_MS,
+      {
+        requestAnimationFrame: typeof requestAnimationFrame === 'function' ? cb => requestAnimationFrame(cb) : undefined,
+        cancelAnimationFrame:
+          typeof cancelAnimationFrame === 'function' ? handle => cancelAnimationFrame(handle) : undefined,
+      },
+    )
+    captureBaseline(entry)
+    return entry
+  }
+
+  /** 读取 applyLabeling 刚写入的标注类作为基准；若读到的只是本模块自己的采样结果则保留原基准。 */
+  const captureBaseline = (entry: DenseEntry) => {
+    const current = toClassArray(entry.layer)
+    if (current.length === 0) return
+    const ownSample = current.every(
+      (lc: any) => lc?.[SAMPLED_FLAG] === true || (lc && typeof lc === 'object' && ownClassInstances.has(lc)),
+    )
+    if (ownSample && entry.base.length > 0) return
+    entry.base = current.map((lc: any) => {
+      const copy = cloneClass(lc)
+      try {
+        copy[SAMPLED_FLAG] = false
+      } catch {
+        // ignore
+      }
+      return copy
+    })
+    entry.baseVersion += 1
+    entry.lastKey = ''
+  }
+
+  const runInitial = async (entry: DenseEntry) => {
+    const layer = entry.layer
+    // 同步挂起标注：避免 queryFeatureCount / queryFeatures 异步返回前原生引擎先对全量要素排一版标签。
+    if (layer.labelsVisible === true) {
+      entry.holdingLabels = true
+      try {
+        layer.__dshDenseHolding = true
+        layer.labelsVisible = false
+      } catch {
+        entry.holdingLabels = false
+      }
+    }
+    try {
+      const count = await layer.queryFeatureCount()
+      if (entry.destroyed) return
+      if (typeof count !== 'number' || !Number.isFinite(count) || count <= DENSE_POINT_THRESHOLD) {
+        sparseLayers.add(layer)
+        releaseHold(entry)
+        destroyEntry(entry)
+        return
+      }
+      entry.confirmed = true
+      const sampled = await applySample(entry)
+      if (entry.destroyed) return
+      if (sampled || entry.lastClause || entry.sampleFailCount > 5) {
+        releaseHold(entry)
+      } else {
+        // 初次采样瞬态失败：保持临时挂起，由 scheduler 重试成功后再恢复显示。
+        scheduleEntry(entry, RETRY_MS)
+      }
+    } catch {
+      // 查询失败（图层未就绪 / 已被移除）：恢复标注并退出抽样，不影响原生行为。
+      if (!entry.destroyed) {
+        releaseHold(entry)
+        destroyEntry(entry)
+      }
+    } finally {
+      try {
+        if (layer) delete layer.__dshDenseHolding
+      } catch {
+        // ignore
+      }
     }
   }
 
   const register = (layer: any) => {
-    if (destroyed || viewType !== '2d' || !layer) return
+    if (destroyed || !layer) return
     if (entries.has(layer)) return
     if (!layer.geometryType) {
       // URL 图层（GeoJSON / FeatureLayer / CSV）创建时几何类型尚未确定，等元数据就绪再判断。
@@ -246,76 +460,88 @@ export function createDensePointLabels(options: DensePointLabelOptions): DensePo
       }
       return
     }
-    if (!isDenseGeometry(layer.geometryType)) return
+    if (!isDenseSampledGeometry(layer.geometryType)) return
     if (sparseLayers.has(layer)) return
     if (!labelsActive(layer)) return
-    if (typeof layer.queryFeatureCount !== 'function' || typeof layer.queryObjectIds !== 'function') return
+    if (typeof layer.queryFeatureCount !== 'function') return
+    if (typeof layer.queryFeatures !== 'function' && typeof layer.queryObjectIds !== 'function') return
 
     const entry = createEntry(layer)
     entries.set(layer, entry)
-    captureBaseline(entry)
-    void (async () => {
-      try {
-        const count = await layer.queryFeatureCount()
-        if (entry.destroyed) return
-        if (typeof count !== 'number' || !Number.isFinite(count) || count <= DENSE_POINT_THRESHOLD) {
-          // 要素数不多：保持原生全量标注，不写 where。
-          sparseLayers.add(layer)
-          destroyEntry(entry)
-          return
-        }
-        entry.confirmed = true
-        await applySample(entry)
-      } catch {
-        // 查询失败（图层未就绪 / 已被移除）：不影响原生标注
-      }
-    })()
+    void runInitial(entry)
   }
 
   const refresh = (layer: any) => {
-    if (destroyed || viewType !== '2d' || !layer) return
-    if (!isDenseGeometry(layer.geometryType)) {
+    if (destroyed || !layer) return
+    if (!layer.geometryType) {
       // 几何类型未知时走 register 的等待逻辑。
-      if (!layer.geometryType) register(layer)
+      register(layer)
       return
     }
+    if (!isDenseSampledGeometry(layer.geometryType)) {
+      const existing = entries.get(layer)
+      if (existing) {
+        existing.holdingLabels = false
+        destroyEntry(existing)
+      }
+      return
+    }
+    if (sparseLayers.has(layer)) return
+
     const entry = entries.get(layer)
     if (!entry) {
       register(layer)
       return
     }
-    if (!labelsActive(layer)) {
+    if (!labelsActive(layer) && !entry.holdingLabels) {
       destroyEntry(entry)
       return
     }
-    // 标注配置已由 applyLabeling 重写：重新取基准并立刻按当前视野采样。
+    if (labelsActive(layer)) entry.userDisabled = false
+    else entry.userDisabled = true
+
+    // 标注配置已由 applyLabeling 重写：重新取基准；已确认密集图层先同步套用旧视野样本，
+    // 保证浏览器下一帧不会用未过滤的 where 全量排标签，随后异步刷新当前视野的新样本。
     captureBaseline(entry)
-    scheduleEntry(entry, 0)
+    if (entry.confirmed) {
+      if (entry.lastClause) writeSampledClasses(entry, entry.lastClause)
+      // 视野未变且已有样本时无需重新空间查询（样式/字段/颜色修改直接复用当前 OID 集）。
+      const currentExtentKey = extentKeyOf(view?.extent)
+      if (!entry.lastClause || entry.lastSampleExtentKey !== currentExtentKey) {
+        scheduleEntry(entry, REFRESH_DEBOUNCE_MS)
+      }
+    }
   }
 
   const unregister = (layer: any) => {
     const entry = entries.get(layer)
-    if (entry) destroyEntry(entry)
+    if (entry) {
+      entry.holdingLabels = false
+      destroyEntry(entry)
+    }
   }
 
   const scheduleAll = (delay: number) => {
     if (destroyed || entries.size === 0) return
-    if (extentTimer !== null) clearTimeout(extentTimer)
-    extentTimer = setTimeout(() => {
-      extentTimer = null
-      if (destroyed) return
-      for (const entry of entries.values()) scheduleEntry(entry, 0)
-    }, delay)
+    for (const entry of entries.values()) scheduleEntry(entry, delay)
   }
 
+  const extentScheduler = createCoalescedScheduler(
+    () => scheduleAll(0),
+    EXTENT_DEBOUNCE_MS,
+  )
   try {
-    extentWatch = view.watch?.('extent', () => scheduleAll(EXTENT_DEBOUNCE_MS)) ?? null
+    extentWatch = view.watch?.('extent', () => extentScheduler.schedule(EXTENT_DEBOUNCE_MS)) ?? null
   } catch {
     extentWatch = null
   }
-
-  // arcgis 目前仅用于类型约束；保留引用避免打包器把参数判为未使用。
-  void arcgis
+  try {
+    stationaryWatch = view.watch?.('stationary', (value: any) => {
+      if (value === true) scheduleAll(REFRESH_DEBOUNCE_MS)
+    }) ?? null
+  } catch {
+    stationaryWatch = null
+  }
 
   return {
     register,
@@ -323,12 +549,14 @@ export function createDensePointLabels(options: DensePointLabelOptions): DensePo
     unregister,
     destroy() {
       destroyed = true
-      if (extentTimer !== null) {
-        clearTimeout(extentTimer)
-        extentTimer = null
-      }
+      extentScheduler.cancel()
       try {
         extentWatch?.remove?.()
+      } catch {
+        // watch 已随视图销毁
+      }
+      try {
+        stationaryWatch?.remove?.()
       } catch {
         // watch 已随视图销毁
       }

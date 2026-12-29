@@ -14,3 +14,5 @@ coverage/
 .dsh-geo/
 test/.cache/
 test/.qa-artifacts/
+test/.tmp-*/
+.vite-vendor-config-*.mjs

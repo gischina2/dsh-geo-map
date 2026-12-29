@@ -1,5 +1,6 @@
-import type { GeoCimStyleOverrides, GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
+import type { GeoClassSymbolTarget, GeoCimStyleOverrides, GeoRendererSpec, GeoSymbolSpec } from '@shared/types'
 import type { SymbolGeometry, SymbolManifestEntry } from './symbols'
+import { updateClassSymbol } from './classSymbols'
 
 /**
  * 符号库选择与单一符号（位置/不映射字段）模式下 CIM 符号与智能制图样式选项的同步纯函数。
@@ -53,11 +54,14 @@ export function displayColorForEntry(
  *   symbol.size / symbol.width 仅写入符号自身默认尺寸用于样式选项回显，applyRenderer 不会用它们覆盖 CIM。
  * - 分类/分级（unique-value / class-breaks）：替换共用基础符号为干净的 CIM 引用（不带旧内置 size/outlineWidth 等残留），
  *   并清掉旧 cimColors，保留字段、类别配色与 unifiedColor 开关。
+ * - 传入 target（从某一类的“修改样式 → 更换符号”进入）时，只给该类别写入专属的干净 CIM 引用作为符号覆盖，
+ *   渲染器共用 symbol 与其他类别保持不变；类别颜色仍由自身 color 决定。
  */
 export function buildRendererWithCimSelection(
   entry: Pick<SymbolManifestEntry, 'src' | 'id' | 'title' | 'geometry' | 'fillColor' | 'strokeColor' | 'markerSize' | 'outlineWidth'>,
   existing: GeoRendererSpec | undefined,
   geometry: SymbolGeometry,
+  target?: GeoClassSymbolTarget,
 ): GeoRendererSpec {
   const cimRef = {
     src: entry.src,
@@ -66,6 +70,11 @@ export function buildRendererWithCimSelection(
     geometry: entry.geometry,
   }
   if (existing && (existing.type === 'unique-value' || existing.type === 'class-breaks')) {
+    if (target) {
+      // 单类别换符号必须命中目标类别；若类别已不存在（例如期间重算/改名）则保持原样，
+      // 绝不回退去替换共用 symbol，否则又会“改一个类别变成改全部”。
+      return updateClassSymbol(existing, target, () => ({ cimRef })) ?? existing
+    }
     return {
       ...existing,
       symbol: { cimRef },

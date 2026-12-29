@@ -41,6 +41,7 @@ fs.writeFileSync(entry, [
   `export * as lm from '${posix(path.join(root, 'src/client/map/legendModel.ts'))}'`,
   `export * as sy from '${posix(path.join(root, 'src/client/map/symbols.ts'))}'`,
   `export * as cim from '${posix(path.join(root, 'src/client/map/cimSymbolSelection.ts'))}'`,
+  `export * as cs from '${posix(path.join(root, 'src/client/map/classSymbols.ts'))}'`,
   `export { applyRenderer, applyVisualVariables } from '${posix(path.join(root, 'src/client/map/renderers.ts'))}'`,
 ].join('\n') + '\n')
 
@@ -70,7 +71,7 @@ const PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQA
 
 try {
   const m = await import(pathToFileURL(out).href)
-  const { ls, fsb, sa, tc, ax, lm, sy, cim, applyRenderer, applyVisualVariables } = m
+  const { ls, fsb, sa, tc, ax, lm, sy, cim, cs, applyRenderer, applyVisualVariables } = m
 
   // —— P2-1 字段弹窗与 date 字段 ——
   await check('P2-1 独立：date 字段纳入映射字段列表 kind=date/numeric=false，fieldKindOf 与 fieldMappingKindOf 各司其职', () => {
@@ -369,8 +370,9 @@ try {
 
     // 应用自定义上传图片符号（执行真实 MapPanel applyCustomSymbol）
     let appliedSpec = null
-    const customApplyFn = new Function('geometry', 'symbolSelectable', 'currentSymbolSpec', 'renderer', 'item', 'applyLineRendererSpec', `return (${extractCustomSymbolSource()});`)(
+    const customApplyFn = new Function('geometry', 'symbolSelectable', 'currentSymbolSpec', 'renderer', 'item', 'applyLineRendererSpec', 'symbolMenu', 'isClassRenderer', 'updateClassSymbol', `return (${extractCustomSymbolSource()});`)(
       'point', true, cimSpec.symbol, cimSpec, { id: 'layer-custom-1' }, (id, r) => { assert.equal(id, 'layer-custom-1'); appliedSpec = r },
+      { target: null }, cs.isClassRenderer, cs.updateClassSymbol,
     )
     customApplyFn({ id: 'c1', title: '上传图标', url: PNG_DATA_URL })
     assert.ok(appliedSpec, 'applyCustomSymbol 写入新 renderer')

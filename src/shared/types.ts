@@ -276,6 +276,11 @@ export interface GeoVisualVariableOptions {
   }
 }
 
+/** 定位分类渲染器中的单个类别（唯一值按原始取值，分级按数组下标）。 */
+export type GeoClassSymbolTarget =
+  | { kind: 'unique'; value: string | number }
+  | { kind: 'break'; index: number }
+
 export type GeoRendererSpec =
   | {
       type: 'simple'
@@ -300,7 +305,14 @@ export type GeoRendererSpec =
       sizeMaxValue?: number
       visualVariables?: GeoVisualVariableOptions
       legendTitle?: string
-      values?: Array<{ value: string | number; color: string; label?: string; hiddenInLegend?: boolean }>
+      values?: Array<{
+        value: string | number
+        color: string
+        label?: string
+        hiddenInLegend?: boolean
+        /** 该类别专属的符号覆盖（填充样式/轮廓/CIM 等）；设置后整份替代共用 symbol，只影响本类别。 */
+        symbol?: GeoSymbolSpec
+      }>
       /** 分类共用的基础符号（形状/大小等）；各类颜色仍由 color 决定。 */
       symbol?: GeoSymbolSpec
       /** 统一颜色：存在时所有分类改用此颜色，关闭后恢复各类 color。 */
@@ -332,7 +344,16 @@ export type GeoRendererSpec =
       colors?: string[]
       /** width 可选：指定该级线宽（px），用于线大小分级（MapViewer 大小模板）。 */
       /** size 可选：指定该级点符号大小（px），用于点大小分级。 */
-      classBreakInfos?: Array<{ min: number; max: number; color: string; label?: string; width?: number; size?: number }>
+      classBreakInfos?: Array<{
+        min: number
+        max: number
+        color: string
+        label?: string
+        width?: number
+        size?: number
+        /** 该分级专属的符号覆盖；设置后整份替代共用 symbol，只影响本分级。 */
+        symbol?: GeoSymbolSpec
+      }>
       /** 分级共用的基础符号（形状/大小等）；各级颜色仍由 color 决定。 */
       symbol?: GeoSymbolSpec
       /** 统一颜色：存在时所有分级改用此颜色，关闭后恢复各级 color。 */
