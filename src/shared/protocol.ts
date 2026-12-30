@@ -1,4 +1,4 @@
-import type { BBox, GeoError, GeoLayerDescriptor, GeoRef, SourceType, ViewType } from './types'
+import type { BBox, GeoError, GeoLayerDescriptor, GeoRef, LayerGroupMeta, SourceType, ViewType } from './types'
 
 /** Persisted in the DSH profile workspace; the browser never receives the key in plaintext. */
 export interface TiandituConfig {
@@ -290,6 +290,8 @@ export interface ExportResponse {
 export interface LayersResponse {
   ok: boolean
   layers?: GeoLayerDescriptor[]
+  /** 用户自定义图层组列表（未传旧版本 host 时可能缺省）。 */
+  groups?: LayerGroupMeta[]
   error?: GeoError
 }
 
@@ -309,6 +311,8 @@ export interface LayerAttributesResponse {
 
 export interface SaveLayersRequest {
   layers: GeoLayerDescriptor[]
+  /** 用户自定义图层组元信息；缺省时 host 不改动已存分组。 */
+  groups?: LayerGroupMeta[]
   /** Session scope; each conversation keeps its own layer list. */
   session?: string
 }

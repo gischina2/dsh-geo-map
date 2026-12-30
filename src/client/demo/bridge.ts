@@ -28,7 +28,7 @@ import type {
   UploadResponse,
   WorkspaceListingResponse,
 } from '@shared/protocol'
-import type { BBox, CsvOptions, GeoError, GeoErrorCode, GeoLayerDescriptor, GeoRef } from '@shared/types'
+import type { BBox, CsvOptions, GeoError, GeoErrorCode, GeoLayerDescriptor, GeoRef, LayerGroupMeta } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
 import { parseShapefileZipFeatures } from '@shared/shapefileZip'
 import type { HostBridge } from '../hostBridge'
@@ -40,6 +40,7 @@ import { getDemoUpload, makeUploadId, putDemoUpload } from './uploads'
 
 const DEMO_CONFIG_KEY = 'dsh-geo-map:demo-config'
 const DEMO_LAYERS_KEY = 'dsh-geo-map:demo-layers'
+const DEMO_GROUPS_KEY = 'dsh-geo-map:demo-layer-groups'
 const MAX_FEATURES = 200000
 const MAX_RASTER_PIXELS = 500000000
 const DEMO_ATTACHMENT_PREFIX = 'demo:'
@@ -996,19 +997,29 @@ export function createDemoBridge(): HostBridge {
     },
     async getLayers(sessionId): Promise<LayersResponse> {
       try {
-        const raw = localStorage.getItem(sessionId ? `${DEMO_LAYERS_KEY}:${sessionId}` : DEMO_LAYERS_KEY)
-        return { ok: true, layers: raw ? (JSON.parse(raw) as GeoLayerDescriptor[]) : [] }
+        const suffix = sessionId ? `:${sessionId}` : ''
+        const raw = localStorage.getItem(`${DEMO_LAYERS_KEY}${suffix}`)
+        const rawGroups = localStorage.getItem(`${DEMO_GROUPS_KEY}${suffix}`)
+        return {
+          ok: true,
+          layers: raw ? (JSON.parse(raw) as GeoLayerDescriptor[]) : [],
+          groups: rawGroups ? (JSON.parse(rawGroups) as LayerGroupMeta[]) : [],
+        }
       } catch {
-        return { ok: true, layers: [] }
+        return { ok: true, layers: [], groups: [] }
       }
     },
-    async saveLayers(layers, sessionId): Promise<LayersResponse> {
+    async saveLayers(layers, sessionId, groups): Promise<LayersResponse> {
       try {
-        localStorage.setItem(sessionId ? `${DEMO_LAYERS_KEY}:${sessionId}` : DEMO_LAYERS_KEY, JSON.stringify(layers))
+        const suffix = sessionId ? `:${sessionId}` : ''
+        localStorage.setItem(`${DEMO_LAYERS_KEY}${suffix}`, JSON.stringify(layers))
+        if (groups !== undefined) {
+          localStorage.setItem(`${DEMO_GROUPS_KEY}${suffix}`, JSON.stringify(groups))
+        }
       } catch {
         // Storage may be unavailable in private mode; rendering still works.
       }
-      return { ok: true, layers }
+      return { ok: true, layers, ...(groups !== undefined ? { groups } : {}) }
     },
     async workspace(): Promise<WorkspaceListingResponse> {
       return { ok: false, error: geoError('HOST_UNAVAILABLE', '演示模式不支持浏览工作区') }

@@ -457,7 +457,17 @@ export interface GeoLayerDescriptor {
   shapefile?: ShapefileOptions
   filegdb?: FileGdbOptions
   geojson?: GeoJsonOptions
+  /** 所属用户图层组 id；为空表示未分组（顶层独立图层）。 */
+  groupId?: string
   metadata?: Record<string, unknown>
+}
+
+/** 用户自定义图层组元信息；组内图层通过 GeoLayerDescriptor.groupId 关联，叠放顺序仍由 descriptors 顺序决定。 */
+export interface LayerGroupMeta {
+  id: string
+  title: string
+  /** 图层列表中是否展开显示组内图层（仅控制面板折叠，不影响地图显隐）。 */
+  expanded: boolean
 }
 
 export type GeoErrorCode =

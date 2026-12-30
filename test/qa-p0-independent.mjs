@@ -399,7 +399,9 @@ try {
     const labelableLine = panelSrc.split('\n').find(l => l.includes('const labelable =')) ?? ''
     assert.ok(labelableLine.includes('STYLEABLE_COLOR.has(item.sourceType)'), 'labelable 仅限 STYLEABLE_COLOR，非样式图层不渲染标注分区')
     assert.ok(!panelFn.includes('renderLayerAppearanceSection') && !panelSrc.includes('const renderLayerAppearanceSection ='), '图层外观分区已从样式面板移除')
-    assert.ok(panelSrc.includes('dsh-geo-opacity-label') && panelSrc.includes('updateLayerStyle(item.id, { opacity: Number(event.target.value) / 100 })'), '图层卡片整体不透明度滑块仍复用 updateLayerStyle')
+    const propsPanelSrc = fs.readFileSync(path.join(root, 'src/client/panel/LayerPropertiesPanel.tsx'), 'utf8')
+    assert.ok(!panelSrc.includes("className: 'dsh-geo-layer-opacity'") && !panelSrc.includes("className: 'dsh-geo-layer-actions'"), '图层列表卡片不再展示不透明度滑条与功能按钮')
+    assert.ok(propsPanelSrc.includes('dsh-geo-opacity-slider') && panelSrc.includes('onOpacityChange: value => updateLayerStyle(item.id, { opacity: value })'), '图层整体不透明度由图层属性面板复用 updateLayerStyle 控制')
     // CSS 中通用范围滑块 .dsh-geo-cim-range 不依赖未定义变量（固定 accent-color，--glb-accent 在局部作用域定义）
     const stylesSrc = fs.readFileSync(path.join(root, 'src/client/panel/styles.ts'), 'utf8')
     const rangeRule = stylesSrc.match(/\.dsh-geo-cim-range\{[^}]*\}/)?.[0] ?? ''

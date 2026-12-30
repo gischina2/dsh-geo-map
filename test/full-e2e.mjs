@@ -287,22 +287,40 @@ async function getLayerRenderer(titleOrUid) {
   }, titleOrUid)
 }
 
+async function openLayerMenuFor(title) {
+  await ensureLayersPanel(true)
+  const row = rowByTitle(title)
+  await row.scrollIntoViewIfNeeded()
+  await row.locator('.dsh-geo-more').click()
+  await page.waitForSelector('.dsh-geo-layer-menu:visible', { timeout: 5000 })
+}
+
+async function clickLayerMenuItem(title, label) {
+  await openLayerMenuFor(title)
+  const item = page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: label }).first()
+  await item.click()
+  await page.waitForTimeout(150)
+}
+
 async function openStyleFor(title, opts = {}) {
   await closeAllDialogs()
   await ensureLayersPanel(true)
   const row = rowByTitle(title)
   await row.scrollIntoViewIfNeeded()
-  const styleBtn = row.getByRole('button', { name: '图层样式' })
   const stylePanel = page.locator('.dsh-geo-side-style')
   const isOpen = (await stylePanel.getAttribute('hidden')) === null
-  const active = (await styleBtn.getAttribute('class'))?.includes('is-active')
+  await openLayerMenuFor(title)
+  const menuBtn = page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '图层样式' }).first()
+  const active = (await menuBtn.getAttribute('aria-pressed')) === 'true'
   if (opts.toggleOn && isOpen && active) {
-    await styleBtn.click()
+    await menuBtn.click()
     await page.waitForTimeout(400)
     return
   }
   if (!isOpen || !active) {
-    await styleBtn.click()
+    await menuBtn.click()
+  } else {
+    await page.keyboard.press('Escape')
   }
   await page.waitForSelector('.dsh-geo-side-style:not([hidden])', { timeout: 15000 })
   await page.waitForTimeout(opts.wait ?? 1200)
@@ -313,10 +331,7 @@ async function closeStylePanel() {
   if ((await stylePanel.count()) && (await stylePanel.getAttribute('hidden')) === null) {
     const closeBtn = stylePanel.locator('.dsh-geo-side-close').first()
     if (await closeBtn.count()) await closeBtn.click()
-    else {
-      const cardBtn = page.locator('.dsh-geo-card-btn[aria-label="图层样式"].is-active').first()
-      if (await cardBtn.count()) await cardBtn.click()
-    }
+    else await page.keyboard.press('Escape')
     await page.waitForTimeout(400)
   }
 }
@@ -409,7 +424,7 @@ async function removeLayersByIds(ids) {
       const row = rowByTitle(d.title)
       if (await row.count()) {
         await row.scrollIntoViewIfNeeded().catch(() => {})
-        await row.getByRole('button', { name: '移除图层' }).first().click({ timeout: 4000 }).catch(() => {})
+        await clickLayerMenuItem(d.title, '移除图层').catch(() => {})
       }
       await page.waitForTimeout(1200)
     }
@@ -575,7 +590,7 @@ async function phase1() {
     await page.evaluate(async (t) => {
       // noop
     }, d.title)
-    await rowByTitle(d.title).getByRole('button', { name: '定位到图层' }).click().catch(() => {})
+    await clickLayerMenuItem(d.title, '缩放至图层').catch(() => {})
     await page.waitForTimeout(2500)
     const r = await getLayerRenderer(d.title)
     assert.ok(r.layerType === 'geojson' || r.layerType === 'feature', `地图图层类型: ${r.layerType}`)
@@ -718,7 +733,7 @@ async function phase1() {
         if (!d.title) continue
         const targetRow = rowByTitle(d.title)
         if (await targetRow.count()) {
-          await targetRow.getByRole('button', { name: '移除图层' }).first().click({ timeout: 5000 }).catch(() => {})
+          await clickLayerMenuItem(d.title, '移除图层').catch(() => {})
           await page.waitForTimeout(800)
         }
       }
@@ -912,12 +927,13 @@ async function phase1() {
     await ensureLayersPanel(true)
     const row = rowByTitle(d.title)
     await row.scrollIntoViewIfNeeded()
-    const attrBtn = row.getByRole('button', { name: '属性表' })
+    await openLayerMenuFor(d.title)
+    const attrBtn = page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '属性表' }).first()
     const disabled = await attrBtn.isDisabled()
     const titleTip = await attrBtn.getAttribute('title')
-    assert.equal(disabled, true, 'ImageServer 属性表按钮应 disabled')
+    assert.equal(disabled, true, 'ImageServer 属性表菜单项应 disabled')
     assert.ok(/暂不支持属性表/.test(titleTip || ''), `disabled 提示原因异常: ${titleTip}`)
-    const expBtn = row.locator('.dsh-geo-more')
+    await page.keyboard.press('Escape')
     return { title: d.title, attrDisabled: disabled, attrTitle: titleTip, mapType: (await getViewState()).layers.find(l => l.title === d.title)?.type }
   })
 
@@ -936,34 +952,43 @@ async function phase1() {
 // P2: 图层卡片操作栏（6 按钮顺序 + 全部交互）
 // ===========================================================================
 async function phase2() {
-  await runCheck('P2 图层卡片', '操作栏按钮顺序严格为：刷新、定位、样式、属性表、移除、更多(···)', async () => {
+  await runCheck('P2 图层卡片', '操作栏按钮顺序严格为：刷新、定位、样式、属性、属性表、导出、移除；行尾含更多(···)', async () => {
     await closeStylePanel()
     await ensureLayersPanel(true)
     const list = await getDescriptors()
     const line = list.find(d => d.id === IDS.lineUrl)
     const row = rowByTitle(line.title)
     await row.scrollIntoViewIfNeeded()
-    const btns = row.locator('.dsh-geo-layer-actions button')
-    const labels = await btns.evaluateAll(els => els.map(e => e.getAttribute('aria-label')))
-    assert.deepEqual(labels, ['刷新图层', '定位到图层', '图层样式', '属性表', '移除图层', '更多操作'])
-    const lastText = (await btns.last().textContent())?.trim()
+    assert.equal(await row.locator('.dsh-geo-layer-actions').count(), 0, '卡片底部功能按钮区应已移除')
+    assert.equal(await row.locator('.dsh-geo-layer-opacity').count(), 0, '卡片不透明度滑条应已移除')
+    assert.equal(await row.locator('button').count(), 2, '图层行内只保留眼睛与 ··· 两个按钮')
+    const rowMore = row.locator('.dsh-geo-layer-row .dsh-geo-more')
+    assert.equal(await rowMore.count(), 1)
+    const lastText = (await rowMore.textContent())?.trim()
     assert.equal(lastText, '···')
-    const hasMoreCls = (await btns.last().getAttribute('class'))?.includes('dsh-geo-more')
+    const hasMoreCls = (await rowMore.getAttribute('class'))?.includes('dsh-geo-more')
     assert.ok(hasMoreCls)
     const shot = await takeShot('p2-layer-actions-order')
-    return { labels, lastText, shot }
+    return { rowButtons: 2, lastText, shot }
   })
 
-  await runCheck('P2 图层卡片', '眼睛显隐切换同步地图 layer.visible 与行样式', async () => {
+  await runCheck('P2 图层卡片', '眼睛悬浮显示，显隐切换同步地图 layer.visible 与行样式', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     const row = rowByTitle(line.title)
     await row.scrollIntoViewIfNeeded()
     const eye = row.locator('.dsh-geo-eye')
+    // 未悬浮时眼睛默认隐藏（opacity 0），悬浮图层行后显示
+    const opacityBefore = await eye.evaluate(el => Number(getComputedStyle(el).opacity))
+    await row.hover()
+    await page.waitForTimeout(250)
+    const opacityAfter = await eye.evaluate(el => Number(getComputedStyle(el).opacity))
+    assert.ok(opacityBefore < 0.1 && opacityAfter > 0.9, `眼睛悬浮显隐异常: ${opacityBefore} -> ${opacityAfter}`)
     await eye.click()
     await page.waitForTimeout(800)
     let r = await getLayerRenderer(line.title)
     assert.equal(r.visible, false)
     assert.ok((await row.getAttribute('class')).includes('is-hidden'))
+    await row.hover()
     await eye.click()
     await page.waitForTimeout(800)
     r = await getLayerRenderer(line.title)
@@ -972,10 +997,14 @@ async function phase2() {
     return { visibleAfterToggleBack: r.visible }
   })
 
-  await runCheck('P2 图层卡片', '不透明度滑块改变 layer.opacity 与显示数值', async () => {
+  await runCheck('P2 图层卡片', '图层属性面板不透明度滑块改变 layer.opacity（卡片无滑条）', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     const row = rowByTitle(line.title)
-    const slider = row.locator('input[type="range"].dsh-geo-opacity-slider')
+    assert.equal(await row.locator('input[type="range"].dsh-geo-opacity-slider').count(), 0)
+    await clickLayerMenuItem(line.title, '图层属性')
+    await page.waitForSelector('.dsh-geo-properties-panel:visible', { timeout: 5000 })
+    const panel = page.locator('.dsh-geo-properties-panel')
+    const slider = panel.locator('input[type="range"].dsh-geo-opacity-slider')
     await slider.evaluate(el => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
       setter.call(el, '40')
@@ -985,8 +1014,8 @@ async function phase2() {
     await page.waitForTimeout(900)
     const r = await getLayerRenderer(line.title)
     assert.equal(Number(r.opacity.toFixed(2)), 0.4)
-    const txt = (await row.locator('.dsh-geo-opacity-value').textContent())?.trim()
-    assert.equal(txt, '0.40')
+    const txt = await panel.locator('[aria-label="图层透明度百分比"]').inputValue()
+    assert.equal(txt, '40')
     // 恢复 100%
     await slider.evaluate(el => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
@@ -995,6 +1024,7 @@ async function phase2() {
       el.dispatchEvent(new Event('change', { bubbles: true }))
     })
     await page.waitForTimeout(500)
+    await panel.locator('[aria-label="关闭图层属性面板"]').click()
     return { opacity: r.opacity }
   })
 
@@ -1035,7 +1065,7 @@ async function phase2() {
     await viewEval(({ view }) => view.goTo({ center: [121.5, 31.2], zoom: 11 }, { duration: 0 }))
     await page.waitForTimeout(1200)
     const before = await getViewState()
-    await rowByTitle(line.title).getByRole('button', { name: '定位到图层' }).click()
+    await clickLayerMenuItem(line.title, '缩放至图层')
     await page.waitForTimeout(4000)
     const after = await getViewState()
     // view.extent 是 EPSG:3857 米，需转回经纬度再与 WGS84 fullExtent 比较
@@ -1058,7 +1088,7 @@ async function phase2() {
     const beforeSt = await getViewState()
     const beforeCount = beforeSt.mapLayerCount
     const beforeUid = beforeSt.layers.find(l => l.title === line.title)?.uid
-    await rowByTitle(line.title).getByRole('button', { name: '刷新图层' }).click()
+    await clickLayerMenuItem(line.title, '刷新图层')
     assert.equal(await rowByTitle(line.title).count(), 1)
     const t0 = Date.now()
     let newUid = null
@@ -1079,51 +1109,51 @@ async function phase2() {
     return { beforeUid, newUid, mapLayerCount: stFinal.mapLayerCount }
   })
 
-  await runCheck('P2 图层卡片', '样式按钮开关高亮（is-active）与面板显隐联动', async () => {
+  await runCheck('P2 图层卡片', '样式菜单开关高亮（is-active）与面板显隐联动', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     await openStyleFor(line.title, { toggleOn: true })
-    const btn = rowByTitle(line.title).getByRole('button', { name: '图层样式' })
-    assert.ok(((await btn.getAttribute('class')) || '').includes('is-active'))
-    assert.equal(await btn.getAttribute('aria-pressed'), 'true')
-    await closeStylePanel()
-    assert.ok(!((await btn.getAttribute('class')) || '').includes('is-active'))
-    assert.equal(await btn.getAttribute('aria-pressed'), 'false')
+    const row = rowByTitle(line.title)
+    assert.ok(((await row.getAttribute('class')) || '').includes('is-active-row'))
+    await openLayerMenuFor(line.title)
+    const menuBtn = page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '图层样式' }).first()
+    assert.ok(((await menuBtn.getAttribute('class')) || '').includes('is-active'))
+    assert.equal(await menuBtn.getAttribute('aria-pressed'), 'true')
+    await menuBtn.click()
+    await page.waitForTimeout(500)
+    assert.ok(!((await row.getAttribute('class')) || '').includes('is-active-row'))
     assert.notEqual(await page.locator('.dsh-geo-side-style').getAttribute('hidden'), null)
     return { toggleOk: true }
   })
 
-  await runCheck('P2 图层卡片', '属性表按钮打开高亮、切换图层、再次点击关闭', async () => {
+  await runCheck('P2 图层卡片', '属性表菜单打开高亮、切换图层、再次点击关闭', async () => {
     await closeStylePanel()
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     const pts = (await getDescriptors()).find(d => d.id === IDS.csvUrl)
-    const r1 = rowByTitle(line.title)
-    const b1 = r1.getByRole('button', { name: '属性表' })
-    await b1.click()
+    const attrPanel = page.locator('section:has(input[aria-label="搜索属性"])')
+    await clickLayerMenuItem(line.title, '属性表')
     await page.waitForSelector('section:has(input[aria-label="搜索属性"])', { timeout: 20000 })
-    assert.ok(((await b1.getAttribute('class')) || '').includes('is-active'))
+    await openLayerMenuFor(line.title)
+    assert.ok(((await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '属性表' }).first().getAttribute('class')) || '').includes('is-active'))
+    await page.keyboard.press('Escape')
     // 切换至 CSV 图层属性表
-    const r2 = rowByTitle(pts.title)
-    const b2 = r2.getByRole('button', { name: '属性表' })
-    await b2.click()
+    await clickLayerMenuItem(pts.title, '属性表')
     await page.waitForTimeout(1200)
-    assert.ok(((await b2.getAttribute('class')) || '').includes('is-active'))
-    assert.ok(!((await b1.getAttribute('class')) || '').includes('is-active'))
     const headerTxt = await page.locator('.dsh-geo-attr-title-text').textContent()
     assert.ok(headerTxt.includes(pts.title) || headerTxt.includes('属性表'))
     // 再次点击关闭
-    await b2.click()
+    await clickLayerMenuItem(pts.title, '属性表')
     await page.waitForTimeout(600)
-    assert.ok(!((await b2.getAttribute('class')) || '').includes('is-active'))
+    assert.equal(await attrPanel.count(), 0)
     return { headerTxt }
   })
 
-  await runCheck('P2 图层卡片', '更多(···)下拉仅「弹窗配置」「导出」，弹窗配置修改保存生效', async () => {
+  await runCheck('P2 图层卡片', '更多(···)下拉承载全部图层操作，弹窗配置修改保存生效', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     const row = rowByTitle(line.title)
     await row.locator('.dsh-geo-more').click()
     await page.waitForSelector('.dsh-geo-layer-menu:visible', { timeout: 5000 })
     const items = await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item').allTextContents()
-    assert.deepEqual(items.map(t => t.trim()), ['弹窗配置', '导出'])
+    assert.deepEqual(items.map(t => t.trim()), ['缩放至图层', '刷新图层', '图层属性', '图层样式', '属性表', '重命名', '弹窗配置', '导出', '移除图层'])
     await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '弹窗配置' }).click()
     const pd = page.locator('.dsh-geo-popup-dialog:visible')
     await pd.waitFor({ state: 'visible', timeout: 10000 })
@@ -1142,50 +1172,91 @@ async function phase2() {
     return { menuItems: items.map(t => t.trim()), popupSaved: saved.popup, livePopupTitle: r.popupTitle }
   })
 
-  await runCheck('P2 图层卡片', '更多→导出展开 GeoJSON 与 Shapefile 并触发真实下载', async () => {
+  await runCheck('P2 图层卡片', '导出弹窗选择 GeoJSON 与 Shapefile 并触发真实下载', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     const row = rowByTitle(line.title)
     await row.locator('.dsh-geo-more').click()
     await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '导出' }).click()
-    await page.waitForSelector('.dsh-geo-export:visible', { timeout: 5000 })
+    await page.waitForSelector('.dsh-geo-export-dialog:visible', { timeout: 5000 })
     const dl1Promise = page.waitForEvent('download', { timeout: 60000 })
-    await row.locator('.dsh-geo-export button', { hasText: 'GeoJSON' }).click()
+    await page.locator('.dsh-geo-export-dialog [data-format="geojson"]').click()
+    await page.locator('.dsh-geo-export-dialog [data-export-submit]').click()
     const dl1 = await dl1Promise
     const f1 = path.join(artDir, 'export-' + dl1.suggestedFilename())
     await dl1.saveAs(f1)
     const stat1 = (await fs.stat(f1)).size
     assert.ok(stat1 > 100, '导出的 GeoJSON 文件过小')
-    assert.ok(!await page.locator('.dsh-geo-error:visible').count() || (await page.locator('.dsh-geo-error:visible').allTextContents()).every(t => !t.includes('导出失败')))
+    assert.ok(await page.locator('.dsh-geo-export-dialog [data-export-status="done"]').count() === 1)
 
     // Shapefile 导出
-    await row.locator('.dsh-geo-more').click()
-    await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '导出' }).click()
-    await page.waitForSelector('.dsh-geo-export:visible', { timeout: 5000 })
+    await page.locator('.dsh-geo-export-dialog [data-format="shapefile"]').click()
     const dl2Promise = page.waitForEvent('download', { timeout: 60000 })
-    await row.locator('.dsh-geo-export button', { hasText: 'Shapefile' }).click()
+    await page.locator('.dsh-geo-export-dialog [data-export-submit]').click()
     const dl2 = await dl2Promise
     const f2 = path.join(artDir, 'export-' + dl2.suggestedFilename())
     await dl2.saveAs(f2)
     const stat2 = (await fs.stat(f2)).size
     assert.ok(stat2 > 100, '导出的 Shapefile zip 文件过小')
+    await page.locator('.dsh-geo-export-dialog .dsh-geo-dialog-close').click()
     return { geojsonFile: path.basename(f1), geojsonBytes: stat1, shpFile: path.basename(f2), shpBytes: stat2 }
   })
 
-  await runCheck('P2 图层卡片', '绘制顺序 / 数据源视图切换与绘制顺序拖拽手柄', async () => {
+  await runCheck('P2 图层卡片', '图层列表无数据源按钮且保留绘制顺序拖拽手柄与图层属性面板', async () => {
     await ensureLayersPanel(true)
     const viewBtns = page.locator('.dsh-geo-layer-view .dsh-geo-view-btn')
     const srcBtn = viewBtns.filter({ hasText: '数据源' })
-    const drawBtn = viewBtns.filter({ hasText: '绘制顺序' })
-    await srcBtn.click()
-    await page.waitForTimeout(500)
-    assert.ok(((await srcBtn.getAttribute('class')) || '').includes('is-active'))
-    const shotSrc = await takeShot('p2-source-view')
-    await drawBtn.click()
-    await page.waitForTimeout(500)
-    assert.ok(((await drawBtn.getAttribute('class')) || '').includes('is-active'))
+    assert.equal(await srcBtn.count(), 0, '数据源视图按钮应已移除')
+    assert.ok(((await page.locator('.dsh-geo-layer-view .dsh-geo-view-label').textContent()) || '').includes('绘制顺序'))
+    assert.equal(await page.locator('.dsh-geo-group-remove').count(), 0, '数据源整组移除按钮应已移除')
     const gripCount = await page.locator('.dsh-geo-grip').count()
     assert.ok(gripCount > 0, '绘制顺序视图应显示拖拽手柄')
-    return { gripCount, shotSrc }
+    const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
+    const row = rowByTitle(line.title)
+    await clickLayerMenuItem(line.title, '图层属性')
+    await page.waitForSelector('.dsh-geo-properties-panel:visible', { timeout: 5000 })
+    await page.locator('.dsh-geo-properties-panel [aria-label="图层透明度百分比"]').fill('50')
+    await page.waitForTimeout(300)
+    assert.equal(await page.locator('.dsh-geo-properties-panel [aria-label="图层透明度百分比"]').inputValue(), '50')
+    await page.locator('.dsh-geo-properties-panel [aria-label="放大超过（比例尺）不显示"]').fill('1000')
+    await page.locator('.dsh-geo-properties-panel [aria-label="缩小超过（比例尺）不显示"]').fill('100000')
+    await page.waitForTimeout(300)
+    const propsShot = await takeShot('p2-layer-properties')
+    await page.locator('.dsh-geo-properties-panel [aria-label="关闭图层属性面板"]').click()
+    return { gripCount, propsShot }
+  })
+
+  await runCheck('P2 图层组', '图层组创建、菜单分配图层、折叠展开与解散保留图层', async () => {
+    await ensureLayersPanel(true)
+    const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
+    await page.locator('.dsh-geo-group-add-btn').click()
+    const groupInput = page.locator('.dsh-geo-group-block input[aria-label="图层组名称"]').first()
+    await groupInput.waitFor({ state: 'visible', timeout: 5000 })
+    await groupInput.fill('QA图层组A')
+    await groupInput.press('Enter')
+    await page.waitForTimeout(300)
+    const block = page.locator('.dsh-geo-group-block', { hasText: 'QA图层组A' }).first()
+    assert.equal(await block.count(), 1, '新建图层组块应显示在列表中')
+
+    await openLayerMenuFor(line.title)
+    await page.locator('.dsh-geo-menu-group-select').selectOption({ label: 'QA图层组A' })
+    await page.waitForTimeout(600)
+    assert.equal(await block.locator('.dsh-geo-layer-item', { hasText: line.title }).count(), 1, '图层应归入目标分组')
+    assert.equal((await block.locator('.dsh-geo-group-count').textContent())?.trim(), '1')
+
+    // 折叠只影响面板列表显示，不影响地图图层显隐
+    await block.locator('button[aria-label="折叠图层组"]').click()
+    assert.equal(await block.locator('.dsh-geo-layer-item').count(), 0)
+    await block.locator('button[aria-label="展开图层组"]').click()
+    assert.equal(await block.locator('.dsh-geo-layer-item').count(), 1)
+    const shot = await takeShot('p2-layer-group')
+
+    // 解散分组：保留图层并清空 groupId
+    await block.locator('button[aria-label="图层组更多操作"]').click()
+    await page.locator('.dsh-geo-group-menu .dsh-geo-layer-menu-item', { hasText: '解散分组' }).click()
+    await page.waitForTimeout(1000)
+    assert.equal(await page.locator('.dsh-geo-group-block', { hasText: 'QA图层组A' }).count(), 0)
+    assert.equal(await rowByTitle(line.title).count(), 1, '解散分组后原图层应保留')
+    return { groupCreatedAssignedDissolved: true, shot }
   })
 
   await runCheck('P2 图层卡片', '移除图层同步移除列表与 view.map.layers', async () => {
@@ -1200,7 +1271,7 @@ async function phase2() {
     await waitLayerLoadedById(tmpD.id, 60000)
     const countBefore = (await getViewState()).mapLayerCount
     const row = rowByTitle(tmpD.title)
-    await row.getByRole('button', { name: '移除图层' }).click()
+    await clickLayerMenuItem(tmpD.title, '移除图层')
     await page.waitForTimeout(2500)
     assert.equal(await rowByTitle(tmpD.title).count(), 0)
     const st = await getViewState()
@@ -1229,8 +1300,10 @@ async function openAttrForTitle(title) {
   await ensureLayersPanel(true)
   const row = rowByTitle(title)
   await row.scrollIntoViewIfNeeded()
-  const btn = row.getByRole('button', { name: '属性表' })
+  await openLayerMenuFor(title)
+  const btn = page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '属性表' }).first()
   if (!((await btn.getAttribute('class')) || '').includes('is-active')) await btn.click()
+  else await page.keyboard.press('Escape')
   await page.waitForSelector('section:has(input[aria-label="搜索属性"])', { timeout: 20000 })
   // 等待加载完成（footer 有「个要素」且没有「正在读取属性…」）
   const t0 = Date.now()
@@ -1574,7 +1647,7 @@ async function phase4() {
   await runCheck('P4 智能制图-面', '面 3 模板齐全且无「大小」模板；颜色模板填充/轮廓与区间正确并真实绘制', async () => {
     const d = (await getDescriptors()).find(x => x.id === IDS.wsPoly)
     polyTitle = d.title
-    await rowByTitle(polyTitle).getByRole('button', { name: '定位到图层' }).click().catch(() => {})
+    await clickLayerMenuItem(polyTitle, '缩放至图层').catch(() => {})
     const wrap = await smartFieldSelect(polyTitle, 'gdp')
     const ids = await wrap.locator('[data-smart-template]').evaluateAll(els => els.map(e => e.getAttribute('data-smart-template')))
     assert.deepEqual(ids, ['location', 'color'], `面数值字段模板应为 位置+颜色: ${ids}`)

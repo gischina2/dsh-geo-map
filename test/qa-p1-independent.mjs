@@ -596,7 +596,7 @@ try {
     const sigStart = mp.indexOf('const renderSig = JSON.stringify({')
     const sigBlock = mp.slice(sigStart, mp.indexOf('})', sigStart))
     assert.ok(!sigBlock.includes('legendVisible') && !sigBlock.includes('legendTitle'), '图例开关/标题不进入 renderSig，不触发 renderer 重建')
-    assert.ok(mp.includes('bridge') && mp.includes('.saveLayers(descriptors, currentSessionId())'), 'descriptors 防抖全量持久化')
+    assert.ok(mp.includes('bridge') && mp.includes('.saveLayers(descriptors, currentSessionId(), layerGroups)'), 'descriptors 与图层组防抖全量持久化')
   })
 
   await check('createElement 组件 props 名与组件 Props 接口声明及内部读取完全一致（TS AST 核对）', () => {

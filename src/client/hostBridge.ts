@@ -14,7 +14,7 @@ import type {
   UploadResponse,
   WorkspaceListingResponse,
 } from '@shared/protocol'
-import type { GeoLayerDescriptor, GeoRef } from '@shared/types'
+import type { GeoLayerDescriptor, GeoRef, LayerGroupMeta } from '@shared/types'
 
 export interface HostBridge {
   getConfig(): Promise<HostConfigResponse>
@@ -37,7 +37,7 @@ export interface HostBridge {
   attributes(descriptor: GeoLayerDescriptor, limit?: number, keyword?: string): Promise<LayerAttributesResponse>
   /** Persisted layer list per session, so the map survives refresh / restart. */
   getLayers(sessionId?: string): Promise<LayersResponse>
-  saveLayers(layers: GeoLayerDescriptor[], sessionId?: string): Promise<LayersResponse>
+  saveLayers(layers: GeoLayerDescriptor[], sessionId?: string, groups?: LayerGroupMeta[]): Promise<LayersResponse>
   /** Browse one directory of the current session workspace. */
   workspace(path: string, sessionId?: string): Promise<WorkspaceListingResponse>
   /** 移除图层时，清理 Host 端对应的 GeoTIFF 渲染任务，释放内存。 */
@@ -119,10 +119,10 @@ export function createHostBridge(base = '/dsh-geo/api'): HostBridge {
       }),
     getLayers: session =>
       request<LayersResponse>(`${root}/layers${session ? `?session=${encodeURIComponent(session)}` : ''}`),
-    saveLayers: (layers, session) =>
+    saveLayers: (layers, session, groups) =>
       request<LayersResponse>(`${root}/layers`, {
         method: 'POST',
-        body: JSON.stringify({ layers, ...(session ? { session } : {}) }),
+        body: JSON.stringify({ layers, ...(session ? { session } : {}), ...(groups !== undefined ? { groups } : {}) }),
       }),
     workspace: (path, session) =>
       request<WorkspaceListingResponse>(

@@ -750,15 +750,17 @@ async function toggleLabelViaUi(page, title, targetEnabled) {
 
   const findAndClickStyle = async () =>
     page.evaluate(layerTitle => {
-      const slider = [...document.querySelectorAll('input.dsh-geo-opacity-slider')].find(s => s.getAttribute('aria-label') === `${layerTitle} 不透明度`)
-      if (!slider) return false
-      let p = slider.parentElement
-      while (p) {
-        const b = p.querySelector('button[title="样式（颜色与符号）"]')
-        if (b) { b.click(); return true }
-        p = p.parentElement
-      }
-      return false
+      const rowEl = [...document.querySelectorAll('.dsh-geo-layer-item')].find(el =>
+        el.querySelector('.dsh-geo-layer-title')?.textContent?.trim() === layerTitle,
+      )
+      const more = rowEl?.querySelector('.dsh-geo-more')
+      if (!more) return false
+      more.click()
+      const item = [...document.querySelectorAll('.dsh-geo-layer-menu .dsh-geo-layer-menu-item')]
+        .find(b => b.textContent?.trim() === '图层样式')
+      if (!item) return false
+      item.click()
+      return true
     }, title)
 
   let clicked = await findAndClickStyle()

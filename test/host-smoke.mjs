@@ -597,6 +597,49 @@ check(emptyLayers.layers?.length === 0, '初始图层存储为空', emptyLayers.
 check(saved.ok && reloaded.layers?.length === 1 && reloaded.layers[0].id === 'smoke-test', '图层持久化读回')
 check(scoped.ok && scopeA.layers?.length === 1 && scopeB.layers?.length === 0, '图层会话隔离')
 
+// 用户图层组：随 /layers 按会话持久化、孤儿 groupId 自动清理、空分组定义可恢复、参数校验
+const grpPost = await post('/dsh-geo/api/layers', {
+  session: 'session-grp',
+  groups: [
+    { id: 'g-1', title: '专题图层组', expanded: true },
+    { id: 'g-empty', title: '空分组', expanded: false },
+    { id: 'g-1', title: '重复 id 被忽略', expanded: true },
+  ],
+  layers: [
+    { ...descriptor, id: 'grp-layer-1', groupId: 'g-1' },
+    { ...descriptor, id: 'grp-layer-orphan', groupId: 'g-missing' },
+  ],
+}).then(r => r.json())
+const grpGet = await get('/dsh-geo/api/layers?session=session-grp')
+const grpOther = await get('/dsh-geo/api/layers?session=session-grp-other')
+const grpBad = await post('/dsh-geo/api/layers', { session: 'session-grp', layers: [], groups: 'not-array' })
+const grpSavedIds = (grpGet.layers ?? []).map(l => l.id)
+check(
+  grpPost.ok &&
+    grpGet.groups?.length === 2 &&
+    grpGet.groups[0].title === '专题图层组' &&
+    grpGet.groups[1].title === '空分组' &&
+    grpGet.groups[1].expanded === false,
+  '图层组元信息持久化与去重/默认值规范化',
+  grpGet.groups,
+)
+check(
+  grpGet.layers?.find(l => l.id === 'grp-layer-1')?.groupId === 'g-1' &&
+    grpGet.layers?.find(l => l.id === 'grp-layer-orphan')?.groupId === undefined &&
+    grpSavedIds.length === 2,
+  'groupId 持久化与孤儿分组引用清理',
+  grpGet.layers?.map(l => [l.id, l.groupId]),
+)
+check(
+  grpOther.groups?.length === 0 && grpOther.layers?.length === 0,
+  '图层组按会话隔离',
+)
+// 空图层列表时仍保留分组定义（空分组刷新不丢）
+await post('/dsh-geo/api/layers', { session: 'session-grp', layers: [], groups: [{ id: 'g-empty', title: '空分组', expanded: false }] })
+const grpEmptyKeep = await get('/dsh-geo/api/layers?session=session-grp')
+check(grpEmptyKeep.layers?.length === 0 && grpEmptyKeep.groups?.length === 1, '空分组在零图层时仍持久化')
+check(grpBad.status === 400, '非数组 groups 返回 400', grpBad.status)
+
 const demJobId = demFeet.prepared?.descriptor?.metadata?.jobId
 check(
   demJobId && demJobId === demMeters.prepared?.descriptor?.metadata?.jobId,

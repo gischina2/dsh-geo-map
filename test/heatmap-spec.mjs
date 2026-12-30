@@ -176,7 +176,8 @@ try {
 
   const panelSrc = fs.readFileSync(path.join(root, 'src/client/panel/MapPanel.tsx'), 'utf8')
   assert.ok(panelSrc.includes('热点图'), '点图层模板需包含热点图卡片')
-  assert.ok(!panelSrc.includes('renderLayerAppearanceSection') && !panelSrc.includes('图层外观') && panelSrc.includes('dsh-geo-opacity-label'), '已移除图层外观分区，图层整体透明度由卡片滑块控制')
+  const propsPanelSrc = fs.readFileSync(path.join(root, 'src/client/panel/LayerPropertiesPanel.tsx'), 'utf8')
+  assert.ok(!panelSrc.includes('renderLayerAppearanceSection') && !panelSrc.includes('图层外观') && !panelSrc.includes("className: 'dsh-geo-layer-opacity'") && propsPanelSrc.includes('dsh-geo-opacity-slider') && propsPanelSrc.includes('图层透明度'), '已移除图层外观分区与卡片透明度滑条，图层整体透明度由图层属性面板控制')
 
   console.log('HEATMAP SPEC UNIT TEST PASSED')
 } finally {

@@ -481,7 +481,11 @@ export function createGeoHandler(deps: GeoRouteDeps) {
 
       if (pathname === '/dsh-geo/api/layers' && req.method === 'GET') {
         const scope = url.searchParams.get('session') ?? undefined
-        sendJson(res, 200, { ok: true, layers: await deps.layerStore.read(scope) })
+        sendJson(res, 200, {
+          ok: true,
+          layers: await deps.layerStore.read(scope),
+          groups: await deps.layerStore.readGroups(scope),
+        })
         return
       }
 
@@ -491,8 +495,16 @@ export function createGeoHandler(deps: GeoRouteDeps) {
           sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', 'layers 必须是数组') })
           return
         }
-        const layers = await deps.layerStore.save(body.layers, body.session)
-        sendJson(res, 200, { ok: true, layers })
+        if (body.groups !== undefined && !Array.isArray(body.groups)) {
+          sendJson(res, 400, { ok: false, error: geoError('INVALID_REF', 'groups 必须是数组') })
+          return
+        }
+        const layers = await deps.layerStore.save(body.layers, body.session, body.groups)
+        sendJson(res, 200, {
+          ok: true,
+          layers,
+          ...(body.groups !== undefined ? { groups: await deps.layerStore.readGroups(body.session) } : {}),
+        })
         return
       }
 
