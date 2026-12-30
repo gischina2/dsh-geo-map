@@ -35,7 +35,6 @@ import {
   dissolveGroupOrder,
   groupIdOf,
   groupVisibilityState,
-  moveLayerToGroupOrder,
   prepareServiceGroupBatch,
   sameDropTarget,
   type LayerDropTarget,
@@ -354,6 +353,15 @@ const ICON_BASEMAP_SWITCH = [
   'M8 2.2c2.2 1.8 2.2 9.8 0 11.6',
   'M8 2.2c-2.2 1.8-2.2 9.8 0 11.6',
 ]
+/* 底部工具条：二三维视图模式图标（自动=切换箭头、2D=平面方框、3D=立方体） */
+const ICON_VIEW_AUTO = ['M2.4 5.6h10.4l-2.6-2.6', 'M13.6 10.4H3.2l2.6 2.6']
+const ICON_VIEW_2D = ['M2.8 3h10.4v10H2.8Z']
+const ICON_VIEW_3D = [
+  'M8 1.8 14 5.2v5.6L8 14.2 2 10.8V5.2Z',
+  'M8 8.6 2 5.2',
+  'M8 8.6l6-3.4',
+  'M8 8.6v5.6',
+]
 const ICON_ZOOM_IN = [
   'M6.8 2.6a4.2 4.2 0 1 0 0 8.4 4.2 4.2 0 0 0 0-8.4Z',
   'M10 10l3.4 3.4',
@@ -373,26 +381,12 @@ function currentHostTheme(): 'light' | 'dark' {
 
 type LayerGeometry = 'point' | 'line' | 'polygon' | 'raster'
 
-const GLYPH_POINT = ['M8 4.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z']
-const GLYPH_LINE = ['M2.5 12.5 6 7.5l3 3 4.5-7']
-const GLYPH_POLYGON = ['M3 5.5 8 3l5 2.5v5L8 13 3 10.5Z']
-const GLYPH_RASTER = ['M2.5 3.5h11v9h-11Z', 'M2.5 6.5h11', 'M6.3 3.5v9', 'M9.7 3.5v9']
-const GLYPH_TABLE = ['M2.5 3.5h11v9h-11Z', 'M2.5 6.5h11', 'M6.3 3.5v9']
 const GLYPH_SERVICE = [
   'M8 2.2a5.8 5.8 0 1 0 0 11.6A5.8 5.8 0 0 0 8 2.2Z',
   'M2.4 8h11.2',
   'M8 2.2c2.2 1.8 2.2 9.8 0 11.6',
   'M8 2.2c-2.2 1.8-2.2 9.8 0 11.6',
 ]
-const GLYPH_VECTOR = ['M8 2.4 13.6 5.4 8 8.4 2.4 5.4Z', 'M2.4 8.6 8 11.6l5.6-3']
-
-const GEOMETRY_GLYPHS: Record<LayerGeometry, string[]> = {
-  point: GLYPH_POINT,
-  line: GLYPH_LINE,
-  polygon: GLYPH_POLYGON,
-  raster: GLYPH_RASTER,
-}
-
 /** 图层卡片右侧的短类型标签（参照 GeoLibre 的 layerTypeLabel）。 */
 const LAYER_TYPE_LABEL: Record<SourceType, string> = {
   geojson: 'GeoJSON',
@@ -409,28 +403,6 @@ const LAYER_TYPE_LABEL: Record<SourceType, string> = {
   imageserver: 'ArcGIS',
   sceneserver: 'ArcGIS',
   vectortileserver: 'ArcGIS',
-}
-
-function layerGlyph(descriptor: GeoLayerDescriptor, geometry?: LayerGeometry): string[] {
-  if (geometry) return GEOMETRY_GLYPHS[geometry]
-  switch (descriptor.sourceType) {
-    case 'geotiff':
-    case 'imageserver':
-      return GLYPH_RASTER
-    case 'csv':
-      return GLYPH_TABLE
-    case 'xyz':
-    case 'wms':
-    case 'wmts':
-    case 'mapserver':
-    case 'featureserver':
-    case 'tiles3d':
-    case 'sceneserver':
-    case 'vectortileserver':
-      return GLYPH_SERVICE
-    default:
-      return GLYPH_VECTOR
-  }
 }
 
 /** 来源图标只区分本地资源与在线资源，不再标记具体添加入口。 */
@@ -1167,6 +1139,7 @@ export function MapPanel(props: MapPanelProps) {
   const [renamingGroup, setRenamingGroup] = useState<{ id: string; value: string } | null>(null)
   const layerMenuRef = useRef<HTMLDivElement | null>(null)
   const groupMenuRef = useRef<HTMLDivElement | null>(null)
+  // 图层重建计数：geo_update 更新非原地字段（如 ref/crs）时递增，强制重建图层实例。
   const [reloadTokens, setReloadTokens] = useState<Record<string, number>>({})
   const [layerStates, setLayerStates] = useState<
     Record<string, { state: 'loading' | 'loaded' | 'failed'; message?: string; geometry?: LayerGeometry }>
@@ -2076,7 +2049,7 @@ export function MapPanel(props: MapPanelProps) {
     let cancelled = false
     void (async () => {
       // 注意：不在此无条件清 error，buildLayer catch 里设的错误提示需要保留给用户看，
-      // 错误只在用户主动操作时（openDialog / selectBasemap / reloadLayer / exportLayer）才会清。
+      // 错误只在用户主动操作时（openDialog / selectBasemap / exportLayer）才会清。
 
       // 增量更新：只删除已移除的图层、只重建发生变化的图层，
       // 避免每次新增都销毁全部图层造成闪烁。
@@ -2117,7 +2090,7 @@ export function MapPanel(props: MapPanelProps) {
           geotiff: descriptor.geotiff,
           shapefile: descriptor.shapefile,
           filegdb: descriptor.filegdb,
-          // 手动刷新计数：改变签名以强制重建同一数据源。
+          // 重建计数：geo_update 非原地更新时改变签名以强制重建同一数据源。
           reload: reloadTokens[descriptor.id] ?? 0,
           // 注意：bbox 不进 sig——bbox 是元数据（渲染后可能从 layer.fullExtent 回填），
           // 不应该因为 bbox 变化就重建 ArcGIS layer。
@@ -2962,16 +2935,6 @@ export function MapPanel(props: MapPanelProps) {
     }
   }
 
-  /**
-   * 重建同一数据源（重新探测/转换并替换图层），保留当前视图范围。
-   * 重要：reload 触发时把 id 加入 freshIdsRef，让重建失败也能触发自动清理。
-   */
-  function reloadLayer(id: string) {
-    setError(null)
-    freshIdsRef.current.add(id)
-    setReloadTokens(previous => ({ ...previous, [id]: (previous[id] ?? 0) + 1 }))
-  }
-
   function updateLayerStyle(
     id: string,
     patch: { color?: string; opacity?: number; symbol?: GeoSymbolSpec; unifiedColor?: string | null },
@@ -3111,15 +3074,6 @@ export function MapPanel(props: MapPanelProps) {
     return meta
   }
 
-  function createGroupAndMoveLayer(layerId: string) {
-    const meta: LayerGroupMeta = { id: newGroupId(), title: uniqueGroupTitle('新建图层组'), expanded: true }
-    const nextGroups = [meta, ...layerGroupsRef.current]
-    setLayerGroups(nextGroups)
-    setDescriptors(moveLayerToGroupOrder(descriptorsRef.current, nextGroups, layerId, meta.id))
-    setLayerMenu(null)
-    setGroupMenu(null)
-  }
-
   function toggleGroupExpanded(groupId: string) {
     setLayerGroups(previous =>
       previous.map(group => (group.id === groupId ? { ...group, expanded: !group.expanded } : group)),
@@ -3161,11 +3115,6 @@ export function MapPanel(props: MapPanelProps) {
       const entry = layersRef.current.get(id)
       if (entry) entry.layer.visible = visible
     }
-  }
-
-  function moveLayerToGroup(layerId: string, groupId: string | undefined) {
-    setLayerMenu(null)
-    setDescriptors(previous => moveLayerToGroupOrder(previous, layerGroupsRef.current, layerId, groupId))
   }
 
   /** 解散分组：成员保留并移回顶层未分组，同时删除组定义。 */
@@ -3912,7 +3861,6 @@ export function MapPanel(props: MapPanelProps) {
 
   const toolButton = (opts: {
     title: string
-    label: string
     paths: string | string[]
     onClick: (event: { currentTarget: HTMLElement }) => void
     accent?: boolean
@@ -3930,8 +3878,7 @@ export function MapPanel(props: MapPanelProps) {
         disabled: busy || Boolean(opts.disabled),
         onClick: opts.onClick,
       },
-      icon(opts.paths, 15),
-      createElement('span', { className: 'dsh-geo-tool-label' }, opts.label),
+      icon(opts.paths, 16),
     )
 
   const dialogHead = (title: string) =>
@@ -4493,7 +4440,7 @@ export function MapPanel(props: MapPanelProps) {
         type: 'button',
         className: `dsh-geo-mini${params.reverseRamp ? ' is-active' : ''}`,
         style: {
-          fontSize: 11,
+          fontSize: 12,
           padding: '2px 6px',
           borderColor: params.reverseRamp ? 'var(--glb-accent, #0f766e)' : undefined,
           color: params.reverseRamp ? 'var(--glb-accent, #0f766e)' : undefined,
@@ -4646,7 +4593,7 @@ export function MapPanel(props: MapPanelProps) {
           disabled,
           placeholder: '例如：10, 50, 100（可含首尾 min/max）',
           'aria-label': '手动分级断点',
-          style: { width: '100%', fontSize: 11, resize: 'vertical', boxSizing: 'border-box' },
+          style: { width: '100%', fontSize: 12, resize: 'vertical', boxSizing: 'border-box' },
           onChange: (e: { target: { value: string } }) => {
             const text = e.target.value
             setManualBreakDrafts(prev => ({ ...prev, [item.id]: text }))
@@ -4672,7 +4619,7 @@ export function MapPanel(props: MapPanelProps) {
           },
         }),
         errorText
-          ? createElement('span', { role: 'alert', style: { fontSize: 11, color: '#dc2626', lineHeight: 1.4 } }, errorText)
+          ? createElement('span', { role: 'alert', style: { fontSize: 12, color: '#dc2626', lineHeight: 1.4 } }, errorText)
           : createElement('span', { className: 'dsh-geo-ls-hint' }, '修改实时生效；输入非法（乱序、NaN、超界）时保留当前生效样式。'),
       ))
     }
@@ -4824,7 +4771,7 @@ export function MapPanel(props: MapPanelProps) {
     ),
     createElement(
       'label',
-      { key: 'legend-visible-row', style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, padding: '4px 0', cursor: 'pointer', color: 'var(--geo-fg)' } },
+      { key: 'legend-visible-row', style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, padding: '4px 0', cursor: 'pointer', color: 'var(--geo-fg)' } },
       createElement('input', {
         type: 'checkbox',
         checked: item.legendVisible === true,
@@ -4832,7 +4779,7 @@ export function MapPanel(props: MapPanelProps) {
         onChange: (e: { target: { checked: boolean } }) => updateDescriptorFields(item.id, { legendVisible: e.target.checked }),
       }),
       '在地图上显示图例',
-      createElement('span', { style: { fontSize: 10, color: 'var(--geo-desc)' } }, item.legendVisible ? '' : '（默认关闭）'),
+      createElement('span', { style: { fontSize: 11, color: 'var(--geo-desc)' } }, item.legendVisible ? '' : '（默认关闭）'),
     ),
   ]
 
@@ -4842,13 +4789,13 @@ export function MapPanel(props: MapPanelProps) {
     return createElement(
       'details',
       { key: 'default-fallback-block', className: 'dsh-geo-cim-block', style: { marginTop: 4, padding: '4px 6px' } },
-      createElement('summary', { style: { cursor: 'pointer', fontSize: 11.5, fontWeight: 600 } }, isClassBreaks ? '显示不含值或超出范围的要素' : '显示不含值的要素'),
+      createElement('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600 } }, isClassBreaks ? '显示不含值或超出范围的要素' : '显示不含值的要素'),
       createElement(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 } },
         createElement(
           'label',
-          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, cursor: 'pointer' } },
+          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' } },
           createElement('input', {
             type: 'checkbox',
             checked: r.showDefault !== false,
@@ -4875,7 +4822,7 @@ export function MapPanel(props: MapPanelProps) {
         ),
         createElement(
           'label',
-          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 11.5, cursor: 'pointer' } },
+          { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' } },
           createElement('input', {
             type: 'checkbox',
             checked: r.includeDefaultInLegend !== false,
@@ -4968,7 +4915,7 @@ export function MapPanel(props: MapPanelProps) {
           value: v.label ?? String(v.value),
           title: `类别原值：${String(v.value)}（可直接编辑图例标签）`,
           'aria-label': `分类标签 ${String(v.value)}`,
-          style: { height: 22, fontSize: 11, padding: '1px 5px', minWidth: 60 },
+          style: { height: 26, fontSize: 12, padding: '2px 6px', minWidth: 60 },
           onChange: (e: { target: { value: string } }) => {
             const label = e.target.value
             const next = currentValues.map((entry, i) => (i === index ? { ...entry, label } : entry))
@@ -4982,7 +4929,7 @@ export function MapPanel(props: MapPanelProps) {
           disabled: index === 0,
           title: '上移该分类',
           'aria-label': `上移 ${String(v.value)}`,
-          style: { padding: '0 3px', fontSize: 11 },
+          style: { padding: '0 3px', fontSize: 12 },
           onClick: () => move(-1),
         }, '↑'),
         createElement('button', {
@@ -4991,7 +4938,7 @@ export function MapPanel(props: MapPanelProps) {
           disabled: index === currentValues.length - 1,
           title: '下移该分类',
           'aria-label': `下移 ${String(v.value)}`,
-          style: { padding: '0 3px', fontSize: 11 },
+          style: { padding: '0 3px', fontSize: 12 },
           onClick: () => move(1),
         }, '↓'),
         ),
@@ -5039,7 +4986,7 @@ export function MapPanel(props: MapPanelProps) {
             disabled: r?.showDefault === false,
             title: r?.showDefault === false ? '当前已关闭显示不含值的要素' : '其他（未匹配值）标注',
             'aria-label': '其他兜底标注',
-            style: { height: 22, fontSize: 11, padding: '1px 5px' },
+            style: { height: 26, fontSize: 12, padding: '2px 6px' },
             onChange: (e: { target: { value: string } }) => updateRendererFields(item.id, { defaultLabel: e.target.value }),
           }),
           createElement('span', { className: 'dsh-geo-ls-uv-count' }, r?.showDefault === false ? '（已隐藏）' : '其他（未匹配值）'),
@@ -6522,24 +6469,6 @@ export function MapPanel(props: MapPanelProps) {
     setGroupMenu({ id, left, top })
   }
 
-  /** GeoLibre 风格图层色块：按几何类型 + 渲染颜色显示点/线/面，栅格回退为类型图标。 */
-  const renderLayerSwatch = (item: GeoLayerDescriptor, geometry?: LayerGeometry) => {
-    if (!geometry || geometry === 'raster') {
-      return createElement(
-        'span',
-        { className: 'dsh-geo-layer-icon', title: item.sourceType },
-        icon(layerGlyph(item, geometry), 13),
-      )
-    }
-    const renderer = item.renderer
-    const color = renderer?.type === 'simple' && renderer.color ? renderer.color : '#0f766e'
-    return createElement(
-      'span',
-      { className: `dsh-geo-swatch is-${geometry}`, title: item.sourceType, 'aria-hidden': true },
-      createElement('span', { className: 'dsh-geo-swatch-mark', style: { background: color } }),
-    )
-  }
-
   const renderLayerRow = (
     item: GeoLayerDescriptor,
     options?: { draggable?: boolean; inGroup?: boolean },
@@ -6592,7 +6521,6 @@ export function MapPanel(props: MapPanelProps) {
               title: state.state === 'failed' ? state.message ?? '图层加载失败' : '图层加载中',
             })
           : null,
-        renderLayerSwatch(item, state?.geometry),
         renaming?.id === item.id
           ? createElement('input', {
               className: 'dsh-geo-rename',
@@ -6615,11 +6543,6 @@ export function MapPanel(props: MapPanelProps) {
               },
               title,
             ),
-        createElement(
-          'span',
-          { className: 'dsh-geo-type', title: item.sourceType },
-          LAYER_TYPE_LABEL[item.sourceType] ?? item.sourceType,
-        ),
         createElement(
           'button',
           {
@@ -6681,12 +6604,6 @@ export function MapPanel(props: MapPanelProps) {
         },
         entry('缩放至图层', ICON_ZOOM_IN, () => zoomLayer(item.id), { title: '将地图范围缩放至该图层' }),
         entry(
-          '刷新图层',
-          ['M13 8a5 5 0 1 1-1.6-3.7', 'M13.2 2.6v3.2H10'],
-          () => reloadLayer(item.id),
-          { title: '刷新（重新加载数据源）' },
-        ),
-        entry(
           '图层属性',
           ['M8 2.2a5.8 5.8 0 1 0 0 11.6A5.8 5.8 0 0 0 8 2.2Z', 'M8 7.3v4.2', 'M8 4.5h.01'],
           () => togglePropertiesPanel(item.id),
@@ -6716,38 +6633,6 @@ export function MapPanel(props: MapPanelProps) {
           ['M10.8 2.2l3 3-7.6 7.6-3.4.4.4-3.4Z'],
           () => setRenaming({ id: item.id, value: item.title ?? sourceNameOf(item) }),
           { title: '重命名图层' },
-        ),
-        groupIdOf(item, layerGroups)
-          ? entry('移出分组', ['M2.4 8h7.2', 'M6.8 5.4 4.2 8l2.6 2.6', 'M9.6 2.6h3.2a1 1 0 0 1 1 1v8.8a1 1 0 0 1-1 1H9.6'], () => moveLayerToGroup(item.id, undefined), {
-              title: '移出当前图层组，保留图层',
-            })
-          : null,
-        createElement(
-          'div',
-          { key: 'group-picker', className: 'dsh-geo-menu-group-row' },
-          createElement('span', { className: 'dsh-geo-menu-group-label' }, '图层组'),
-          createElement(
-            'select',
-            {
-              className: 'dsh-geo-menu-group-select',
-              value: groupIdOf(item, layerGroups) ?? '',
-              'aria-label': '所属图层组',
-              onChange: (event: { target: { value: string } }) => moveLayerToGroup(item.id, event.target.value || undefined),
-            },
-            createElement('option', { value: '' }, '未分组'),
-            ...layerGroups.map(group => createElement('option', { key: group.id, value: group.id }, group.title)),
-          ),
-          createElement(
-            'button',
-            {
-              type: 'button',
-              className: 'dsh-geo-menu-group-new',
-              title: '新建图层组并将当前图层移入',
-              'aria-label': '新建图层组并移入',
-              onClick: () => createGroupAndMoveLayer(item.id),
-            },
-            '+',
-          ),
         ),
         entry(
           '弹窗配置',
@@ -6920,7 +6805,7 @@ export function MapPanel(props: MapPanelProps) {
           type: 'button',
           title: `删除已上传符号 ${rec.title}`,
           'aria-label': `删除上传符号 ${rec.title}`,
-          style: { position: 'absolute', top: 2, right: 2, border: 0, borderRadius: 8, fontSize: 10, lineHeight: '14px', padding: '0 4px', cursor: 'pointer', background: 'rgba(15,23,42,0.55)', color: '#fff' },
+          style: { position: 'absolute', top: 2, right: 2, border: 0, borderRadius: 8, fontSize: 11, lineHeight: '14px', padding: '0 4px', cursor: 'pointer', background: 'rgba(15,23,42,0.55)', color: '#fff' },
           onClick: (ev: { stopPropagation: () => void }) => {
             ev.stopPropagation()
             const nextList = customSymbols.filter(c => c.id !== rec.id)
@@ -7028,7 +6913,7 @@ export function MapPanel(props: MapPanelProps) {
                   padding: '5px 8px',
                   borderRadius: 6,
                   border: '1px dashed var(--geo-border)',
-                  fontSize: 11,
+                  fontSize: 12,
                   lineHeight: 1.45,
                   color: 'var(--geo-desc)',
                 },
@@ -7092,8 +6977,8 @@ export function MapPanel(props: MapPanelProps) {
               onClick: () => symbolFileInputRef.current?.click(),
             }, '+ 上传符号'),
             geometry !== 'point'
-              ? createElement('span', { style: { fontSize: 10.5, color: 'var(--geo-desc)' } }, '仅点符号支持上传图片')
-              : createElement('span', { style: { fontSize: 10.5, color: 'var(--geo-desc)' } }, '支持 .svg / .png，最长边 ≤128px'),
+              ? createElement('span', { style: { fontSize: 11.5, color: 'var(--geo-desc)' } }, '仅点符号支持上传图片')
+              : createElement('span', { style: { fontSize: 11.5, color: 'var(--geo-desc)' } }, '支持 .svg / .png，最长边 ≤128px'),
           ),
           createElement('input', {
             ref: symbolFileInputRef,
@@ -7103,7 +6988,7 @@ export function MapPanel(props: MapPanelProps) {
             onChange: handleUploadChange,
           }),
           symbolUploadError
-            ? createElement('span', { role: 'alert', style: { fontSize: 10.5, color: '#dc2626' } }, symbolUploadError)
+            ? createElement('span', { role: 'alert', style: { fontSize: 11.5, color: '#dc2626' } }, symbolUploadError)
             : null,
         ),
         // 提示
@@ -7113,7 +6998,7 @@ export function MapPanel(props: MapPanelProps) {
               { className: 'dsh-geo-style-empty', key: 'not-selectable' },
               '当前为热力图或点密度样式，不使用基础符号；如需更换符号，请点击上方「位置(单一符号)」卡片切换。',
             )
-          : createElement('p', { className: 'dsh-geo-style-empty', key: 'img-hint', style: { margin: '0 8px 4px', fontSize: 10 } }, '图片符号放大时不如矢量符号清晰。'),
+          : createElement('p', { className: 'dsh-geo-style-empty', key: 'img-hint', style: { margin: '0 8px 4px', fontSize: 11.5 } }, '图片符号放大时不如矢量符号清晰。'),
         // 缩略图墙（已上传符号 + 内置/CIM 符号合并展示）
         createElement(
           'div',
@@ -7309,14 +7194,6 @@ export function MapPanel(props: MapPanelProps) {
           ref: groupMenuRef,
           style: { left: groupMenu.left, top: groupMenu.top, minWidth: 172 },
         },
-        entry('全部显示', ICON_EYE, () => setGroupMembersVisible(group.id, true), {
-          disabled: members.length === 0,
-          title: '显示组内全部图层',
-        }),
-        entry('全部隐藏', ICON_EYE_OFF, () => setGroupMembersVisible(group.id, false), {
-          disabled: members.length === 0,
-          title: '隐藏组内全部图层',
-        }),
         entry(
           '重命名分组',
           ['M10.8 2.2l3 3-7.6 7.6-3.4.4.4-3.4Z'],
@@ -7555,8 +7432,8 @@ export function MapPanel(props: MapPanelProps) {
                           ? renderFeatureSmartMapping(item, geometry)
                           : null,
                       item.renderer && (item.renderer.type === 'unique-value' || item.renderer.type === 'class-breaks')
-                        ? createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 11 }, key: 'class-swatch-hint' }, '点击上方分级色块或值列表中的色块，即可在下方展开修改样式面板。')
-                        : createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 11 }, key: 'single-symbol-hint' }, '下方「当前符号」可更换符号并点击「修改样式」调整参数。'),
+                        ? createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 12 }, key: 'class-swatch-hint' }, '点击上方分级色块或值列表中的色块，即可在下方展开修改样式面板。')
+                        : createElement('p', { className: 'dsh-geo-style-empty', style: { padding: '6px 2px', fontSize: 12 }, key: 'single-symbol-hint' }, '下方「当前符号」可更换符号并点击「修改样式」调整参数。'),
                       renderStyleEditor(item),
                     )
                   : null,
@@ -8403,28 +8280,24 @@ export function MapPanel(props: MapPanelProps) {
           { className: 'dsh-geo-toolbar' },
           toolButton({
             title: '从文件添加',
-            label: '',
             paths: ICON_FILE,
             extraClass: 'dsh-geo-tool-add-item dsh-geo-tool-add-file',
             onClick: () => openDialog('file'),
           }),
           toolButton({
             title: '从 URL 添加',
-            label: '',
             paths: ICON_URL,
             extraClass: 'dsh-geo-tool-add-item dsh-geo-tool-add-url',
             onClick: () => openDialog('url'),
           }),
           toolButton({
             title: '从工作区添加',
-            label: '',
             paths: ICON_FOLDER,
             extraClass: 'dsh-geo-tool-add-item dsh-geo-tool-add-workspace',
             onClick: () => openDialog('workspace'),
           }),
           toolButton({
             title: '从 JSON 添加',
-            label: '',
             paths: ICON_JSON,
             extraClass: 'dsh-geo-tool-add-item dsh-geo-tool-add-json',
             onClick: () => openDialog('json'),
@@ -8432,7 +8305,6 @@ export function MapPanel(props: MapPanelProps) {
           createElement('span', { className: 'dsh-geo-divider' }),
           toolButton({
             title: layersOpen ? '关闭图层面板' : '打开图层面板',
-            label: '图层',
             paths: ICON_LAYERS,
             active: layersOpen,
             extraClass: 'dsh-geo-tool-layers',
@@ -8449,7 +8321,6 @@ export function MapPanel(props: MapPanelProps) {
           }),
           toolButton({
             title: '底图切换与配置（天地图 / 自定义底图）',
-            label: '底图',
             paths: ICON_BASEMAP_SWITCH,
             accent: !hasKey,
             disabled: basemapItems.length === 0,
@@ -8470,8 +8341,7 @@ export function MapPanel(props: MapPanelProps) {
           viewType === '3d'
             ? toolButton({
                 title: '重置方向（指北）',
-                label: '指北',
-                paths: ICON_COMPASS,
+                    paths: ICON_COMPASS,
                 disabled: !sessionReady,
                 onClick: () => sessionRef.current?.resetOrientation(),
               })
@@ -8497,7 +8367,7 @@ export function MapPanel(props: MapPanelProps) {
                 setViewModeMenu({ left, top: Math.max(8, rect.top - height - 6) })
               },
             },
-            createElement('span', { className: 'dsh-geo-tool-label' }, viewModeLabel),
+            icon(viewMode === 'auto' ? ICON_VIEW_AUTO : viewMode === '2d' ? ICON_VIEW_2D : ICON_VIEW_3D, 16),
           ),
         ),
       ),

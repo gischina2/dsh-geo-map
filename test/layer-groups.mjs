@@ -215,17 +215,13 @@ try {
       "'aria-label': '新建图层组'",
       'renderLayerGroupBlock',
       'renderGroupMenu()',
-      "entry('全部显示'",
-      "entry('全部隐藏'",
       "'解散分组'",
       "'重命名分组'",
       "'删除分组及图层'",
-      "'aria-label': '所属图层组'",
-      "'移出分组'",
-      '新建图层组并移入',
       'buildLayerGroupBlocks(descriptors, layerGroups)',
       'applyLayerDrop(current, layerGroupsRef.current, layerId, target)',
       'applyGroupDrop(current, layerGroupsRef.current, groupId, target)',
+      "setGroupMembersVisible(group.id, vis !== 'all')",
       '.saveLayers(descriptors, currentSessionId(), layerGroups)',
     ]) {
       assert.ok(mp.includes(marker), `MapPanel 缺少图层组接线: ${marker}`)
@@ -237,9 +233,37 @@ try {
       '.dsh-geo-group-row:hover .dsh-geo-eye',
       '.dsh-geo-eye.is-mixed{',
       '.dsh-geo-group-add-btn{',
-      '.dsh-geo-menu-group-select{',
     ]) {
       assert.ok(css.includes(rule), `styles.ts 缺少样式规则: ${rule}`)
+    }
+    // 图层 ··· 菜单不再提供图层组分配控件，入组/出组仅通过拖拽（applyLayerDrop）完成
+    const groupMenuStart = mp.indexOf('const renderGroupMenu = ')
+    const groupMenuEnd = mp.indexOf('const renderLayerPanel = ', groupMenuStart)
+    const groupMenuSrc = mp.slice(groupMenuStart, groupMenuEnd)
+    for (const removedItem of ["entry('全部显示'", "entry('全部隐藏'"]) {
+      assert.ok(!groupMenuSrc.includes(removedItem), `组 ··· 菜单不应再包含显隐项: ${removedItem}`)
+    }
+    assert.equal((groupMenuSrc.match(/entry\(/g) || []).length, 3, '组 ··· 菜单应只剩 3 个菜单项（含 createElement 外 entry 调用）')
+    for (const removed of [
+      "'aria-label': '所属图层组'",
+      "'移出分组'",
+      '新建图层组并移入',
+      'dsh-geo-menu-group-row',
+      'reloadLayer',
+    ]) {
+      assert.ok(!mp.includes(removed), `图层菜单不应再包含分配/刷新控件: ${removed}`)
+    }
+    assert.ok(
+      mp.includes('applyLayerDrop(current, layerGroupsRef.current, layerId, target)'),
+      '拖拽入组/出组代码路径 applyLayerDrop 应保留',
+    )
+    for (const removedRule of [
+      '.dsh-geo-menu-group-row{',
+      '.dsh-geo-menu-group-label{',
+      '.dsh-geo-menu-group-select{',
+      '.dsh-geo-menu-group-new{',
+    ]) {
+      assert.ok(!css.includes(removedRule), `styles.ts 不应残留菜单分组样式: ${removedRule}`)
     }
     // 持久化类型与 host 端点已支持 groups 字段
     const hostRoutes = fs.readFileSync(path.join(root, 'src/host/routes.ts'), 'utf8')

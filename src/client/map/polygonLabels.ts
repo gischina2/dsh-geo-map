@@ -24,6 +24,10 @@ import {
   POLYGON_SAMPLE_GRID,
   computeTileExtents,
   createCoalescedScheduler,
+  dedupeFeaturesByOid,
+  mergeDedupedTileFeatures,
+  resolveFeatureOidField,
+  resolveTileSampleCount,
 } from './labelPerf'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -49,7 +53,6 @@ export interface PolygonLabelOverlay {
 const COMPANION_OID = '__dshLblOid'
 export const POLYGON_SAMPLE_MAX_FEATURES = POLYGON_MAX_SAMPLE_FEATURES
 export const POLYGON_COMPANION_MAX_POINTS = POLYGON_MAX_COMPANION_POINTS
-const MAX_POINTS_PER_FEATURE = 4
 const REFRESH_DELAY_MS = 220
 /** 采样分片单次最长同步执行毫秒数（超过则让出主线程一次）。 */
 const SLICE_YIELD_MS = 10
@@ -182,8 +185,8 @@ function buildCompanionClasses(arcgis: ArcgisModule, rawClasses: any[]): any[] {
       // 伴随层是点要素：用点标签的居中锚点，文字落在采样点中心。
       clone.labelPlacement = 'center-center'
       clone.repeatLabel = false
-      // 采样点已通过屏幕空间网格做了最小间距去重；这里仍关闭二次全局避让，
-      // 避免相邻面采样点互相隐藏造成「有的面有标签、有的面没标签」。
+      // 采样点已通过屏幕空间矩形最小间距网格（水平/垂直均不重叠）做了去重；
+      // 这里关闭二次全局避让，避免相邻面标签被 ArcGIS 额外隐藏造成「有的面有标签、有的面没标签」。
       clone.deconflictionStrategy = 'none'
       out.push(clone)
     } catch {
@@ -315,6 +318,84 @@ function labelFontSizeOf(rawClasses: any[]): number {
   return Number.isFinite(size) && size > 0 ? size : 13
 }
 
+export interface FeatureLabelPointOptions {
+  /** 当前视野范围（地图单位）。 */
+  extent: BBoxBox
+  /** 视图屏幕像素宽 / 高。 */
+  viewWidth: number
+  viewHeight: number
+  /** 纯查询：判断某屏幕像素位置是否与已放置标签保持最小间距（不得修改索引状态）。 */
+  canPlace?: (screenX: number, screenY: number) => boolean
+  /** 可选预算好的 ringBBoxes / bbox，避免重复遍历顶点。 */
+  ringBBoxes?: Array<BBoxBox | null>
+  bbox?: BBoxBox | null
+}
+
+/**
+ * 单要素单标注点决策（纯函数，无 ArcGIS 运行时依赖）：
+ * 1. 优先使用面锚点（在面内且在当前视野内，且与已放置标签间距不冲突）；
+ * 2. 锚点在视野内但间距冲突时，直接返回 null（跳过该面，绝不退化成多点乱撒）；
+ * 3. 仅当锚点不在视野内（放大进入大面一角等场景）时，在「面 ∩ 视野」交集内
+ *    挑至多 1 个面内代表点（中心/四分点探针优先，失败再做一次有界 6×4 补充扫描）。
+ * 无论何种情况，单个要素最多返回 1 个标注点。
+ */
+export function selectFeatureLabelPoint(
+  feature: any,
+  options: FeatureLabelPointOptions,
+): { x: number; y: number; placement: 'anchor' | 'visible-sample' } | null {
+  const rings = feature?.geometry?.rings
+  if (!Array.isArray(rings) || rings.length === 0) return null
+  const { extent } = options
+  if (!extent || !(extent.xmax > extent.xmin) || !(extent.ymax > extent.ymin)) return null
+  const viewW = Number(options.viewWidth) > 0 ? Number(options.viewWidth) : 1280
+  const viewH = Number(options.viewHeight) > 0 ? Number(options.viewHeight) : 800
+  const canPlace = typeof options.canPlace === 'function' ? options.canPlace : () => true
+  const screenX = (x: number) => ((x - extent.xmin) / (extent.xmax - extent.xmin)) * viewW
+  const screenY = (y: number) => ((extent.ymax - y) / (extent.ymax - extent.ymin)) * viewH
+  const boxes = options.ringBBoxes ?? computeRingBBoxes(rings)
+  const placeable = (x: number, y: number) =>
+    pointInRings(x, y, rings, boxes) && canPlace(screenX(x), screenY(y))
+
+  const bbox = options.bbox === undefined ? ringsBbox(rings) : options.bbox
+  if (!bbox) return null
+  const anchor = polygonLabelAnchor(rings, boxes, bbox)
+  if (
+    anchor &&
+    anchor.x >= extent.xmin &&
+    anchor.x <= extent.xmax &&
+    anchor.y >= extent.ymin &&
+    anchor.y <= extent.ymax
+  ) {
+    return placeable(anchor.x, anchor.y) ? { x: anchor.x, y: anchor.y, placement: 'anchor' } : null
+  }
+
+  const ix0 = Math.max(bbox.xmin, extent.xmin)
+  const iy0 = Math.max(bbox.ymin, extent.ymin)
+  const ix1 = Math.min(bbox.xmax, extent.xmax)
+  const iy1 = Math.min(bbox.ymax, extent.ymax)
+  if (!(ix1 > ix0) || !(iy1 > iy0)) return null
+  const iw = ix1 - ix0
+  const ih = iy1 - iy0
+
+  // 单格中心及四分点探针：命中第一个面内且间距不冲突的点即返回（最多 1 个）。
+  for (const [fx, fy] of CELL_PROBES) {
+    const x = ix0 + iw * fx
+    const y = iy0 + ih * fy
+    if (placeable(x, y)) return { x, y, placement: 'visible-sample' }
+  }
+  // 极细 / 凹形面在中心探针外没采到：做一次有界 6×4 补充扫描，命中第一个可用点即停。
+  const scanX = 6
+  const scanY = 4
+  for (let row = 0; row < scanY; row++) {
+    for (let col = 0; col < scanX; col++) {
+      const x = ix0 + (iw * (col + 0.5)) / scanX
+      const y = iy0 + (ih * (row + 0.5)) / scanY
+      if (placeable(x, y)) return { x, y, placement: 'visible-sample' }
+    }
+  }
+  return null
+}
+
 export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): PolygonLabelOverlay {
   const { arcgis, map, view, viewType } = options
   const entries = new Map<any, OverlayEntry>()
@@ -418,10 +499,11 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
   }
 
   /**
-   * 面要素的可见采样（分片让出主线程 + 屏幕空间最小间距去重）：
-   * - 内点在视野内：放一个锚点标注；
-   * - 内点不在视野内（大面放大一角等）：在可见区域交集布网格采样若干点；
-   * - 所有候选点都经过 LabelGridIndex 最小间距过滤，相邻密集小面不会堆叠出上万字标签。
+   * 面要素的可见采样（分片让出主线程 + 屏幕空间矩形最小间距去重）：
+   * - 候选要素已按 OID 去重；每个要素最多放 1 个标注点；
+   * - 内点在视野内：放锚点标注；若与已放置标签间距冲突则跳过该面（不额外乱撒）；
+   * - 内点不在视野内（大面放大一角等）：在「面 ∩ 视野」交集内挑 1 个面内代表点；
+   * - 间距按标签文字宽高做水平/垂直矩形判定，配合 deconflictionStrategy='none' 也不会叠字。
    */
   const computePoints = async (
     entry: OverlayEntry,
@@ -435,26 +517,14 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
     const viewW = Number(view?.width) > 0 ? Number(view.width) : 1280
     const viewH = Number(view?.height) > 0 ? Number(view.height) : 800
     const fontSize = labelFontSizeOf(entry.rawClasses)
-    // 文本宽度通常约为字号的 6~8 倍，高度约 1.8 倍：用椭圆归一化间距避免标签相互压盖。
-    const grid = new LabelGridIndex(Math.min(200, Math.max(48, fontSize * 6.5)), Math.min(44, Math.max(16, fontSize * 1.8)))
+    // 中文字符宽度≈字号：水平间距覆盖 8~9 个汉字（如「新疆维吾尔自治区」「内蒙古自治区」），
+    // 垂直间距覆盖字高加行距；LabelGridIndex 用矩形判定保证斜向也不会横向压盖。
+    const minGapX = Math.min(260, Math.max(72, fontSize * 9))
+    const minGapY = Math.min(64, Math.max(22, fontSize * 2.2))
+    const grid = new LabelGridIndex(minGapX, minGapY)
     const points: SamplePoint[] = []
     const deadline = performance.now() + COMPUTE_DEADLINE_MS
     let sliceStart = performance.now()
-
-    const addPoint = (feature: any, x: number, y: number, rings: any[], boxes: Array<BBoxBox | null>): boolean => {
-      if (!pointInRings(x, y, rings, boxes)) return false
-      const px = ((x - extent.xmin) / width) * viewW
-      const py = ((extent.ymax - y) / height) * viewH
-      if (!grid.add(px, py)) return false
-      const attributes: Record<string, any> = {}
-      const raw = feature?.attributes ?? {}
-      for (const field of entry.fields) {
-        const value = raw[field]
-        if (value !== undefined) attributes[field] = value
-      }
-      points.push({ x, y, attributes })
-      return true
-    }
 
     for (let index = 0; index < features.length; index++) {
       if (points.length >= POLYGON_COMPANION_MAX_POINTS) break
@@ -467,75 +537,23 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
         sliceStart = performance.now()
       }
       const feature = features[index]
-      const rings = feature?.geometry?.rings
-      if (!Array.isArray(rings) || rings.length === 0) continue
-      const boxes = computeRingBBoxes(rings)
-      const bbox = ringsBbox(rings)
-      if (!bbox) continue
-      const anchor = polygonLabelAnchor(rings, boxes, bbox)
-      let added = 0
-      if (
-        anchor &&
-        anchor.x >= extent.xmin &&
-        anchor.x <= extent.xmax &&
-        anchor.y >= extent.ymin &&
-        anchor.y <= extent.ymax
-      ) {
-        if (addPoint(feature, anchor.x, anchor.y, rings, boxes)) continue
+      const candidate = selectFeatureLabelPoint(feature, {
+        extent,
+        viewWidth: viewW,
+        viewHeight: viewH,
+        canPlace: (px, py) => grid.hasRoom(px, py),
+      })
+      if (!candidate) continue
+      const px = ((candidate.x - extent.xmin) / width) * viewW
+      const py = ((extent.ymax - candidate.y) / height) * viewH
+      if (!grid.add(px, py)) continue
+      const attributes: Record<string, any> = {}
+      const raw = feature?.attributes ?? {}
+      for (const field of entry.fields) {
+        const value = raw[field]
+        if (value !== undefined) attributes[field] = value
       }
-      const ix0 = Math.max(bbox.xmin, extent.xmin)
-      const iy0 = Math.max(bbox.ymin, extent.ymin)
-      const ix1 = Math.min(bbox.xmax, extent.xmax)
-      const iy1 = Math.min(bbox.ymax, extent.ymax)
-      if (!(ix1 > ix0) || !(iy1 > iy0)) continue
-      const iw = ix1 - ix0
-      const ih = iy1 - iy0
-      const pw = (iw / width) * viewW
-      const ph = (ih / height) * viewH
-
-      let cols = 1
-      let rows = 1
-      if (pw * ph >= 320 * 240) {
-        cols = 2
-        rows = 2
-      }
-      if (ph < 100 && pw >= 600) {
-        cols = Math.min(4, Math.max(1, Math.round(pw / 300)))
-        rows = 1
-      }
-      if (pw < 140 && ph >= 400) {
-        rows = Math.min(4, Math.max(1, Math.round(ph / 280)))
-        cols = 1
-      }
-      const budget = Math.min(MAX_POINTS_PER_FEATURE, cols * rows)
-      const cellW = iw / cols
-      const cellH = ih / rows
-      for (let row = 0; row < rows && added < budget; row++) {
-        for (let col = 0; col < cols && added < budget; col++) {
-          if (points.length >= POLYGON_COMPANION_MAX_POINTS) break
-          const x0 = ix0 + cellW * col
-          const y0 = iy0 + cellH * row
-          for (const [px, py] of CELL_PROBES) {
-            if (addPoint(feature, x0 + cellW * px, y0 + cellH * py, rings, boxes)) {
-              added++
-              break
-            }
-          }
-        }
-      }
-      if (added === 0) {
-        // 极细 / 凹形面在网格里没采到：做一次轻量补充扫描（6×4，避免密集凹面逐点全量扫描）。
-        const scanX = 6
-        const scanY = 4
-        for (let row = 0; row < scanY && added === 0; row++) {
-          for (let col = 0; col < scanX && added === 0; col++) {
-            if (points.length >= POLYGON_COMPANION_MAX_POINTS) break
-            const x = ix0 + (iw * (col + 0.5)) / scanX
-            const y = iy0 + (ih * (row + 0.5)) / scanY
-            if (addPoint(feature, x, y, rings, boxes)) added++
-          }
-        }
-      }
+      points.push({ x: candidate.x, y: candidate.y, attributes })
     }
     return points
   }
@@ -638,12 +656,15 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
         const viewW = Number(view?.width) > 0 ? Number(view.width) : 1280
         const mapUnitsPerPixel = (extentSnapshot.xmax - extentSnapshot.xmin) / viewW
         const tiles = computeTileExtents(extentSnapshot, POLYGON_SAMPLE_GRID)
-        const perTileNum = Math.ceil(POLYGON_MAX_SAMPLE_FEATURES / Math.max(1, tiles.length))
+        const oidField = resolveFeatureOidField(source)
+        const outFields = oidField && !entry.fields.includes(oidField) ? [...entry.fields, oidField] : entry.fields
+        // 大面跨子查询重复返回会占用每片 num 名额，超采 2 倍缓解去重后候选不足。
+        const perTileNum = resolveTileSampleCount(POLYGON_MAX_SAMPLE_FEATURES, tiles.length, 2)
         const queryOne = (geometry: any, num: number) =>
           source.queryFeatures({
             where: '1=1',
             geometry,
-            outFields: entry.fields,
+            outFields,
             returnGeometry: true,
             outSpatialReference: view.spatialReference,
             maxAllowableOffset: mapUnitsPerPixel * 1.5,
@@ -660,25 +681,19 @@ export function createPolygonLabelOverlay(options: PolygonLabelOverlayOptions): 
           return
         }
         if (responses.every(res => Array.isArray(res?.features))) {
-          // 跨子范围轮询交织要素列表，控制总量不超过 POLYGON_MAX_SAMPLE_FEATURES。
+          // 跨子范围轮询交织要素列表并按 OID 去重，控制总量不超过 POLYGON_MAX_SAMPLE_FEATURES。
           const tileLists = responses.map(res => res.features as any[])
-          for (let cursor = 0; features.length < POLYGON_MAX_SAMPLE_FEATURES; cursor++) {
-            let any = false
-            for (const list of tileLists) {
-              if (cursor < list.length) {
-                any = true
-                if (features.length >= POLYGON_MAX_SAMPLE_FEATURES) break
-                features.push(list[cursor])
-              }
-            }
-            if (!any) break
-          }
+          features = mergeDedupedTileFeatures(tileLists, oidField, POLYGON_MAX_SAMPLE_FEATURES)
         } else {
           // 部分子查询失败（如被更新的查询取代）：回退到单次完整视野查询，避免只采样局部条带。
           try {
             const single = await queryOne(extentSnapshot, POLYGON_MAX_SAMPLE_FEATURES)
             if (entry.destroyed || !entry.companion || seq !== entry.seq) return
-            features = Array.isArray(single?.features) ? single.features : []
+            features = dedupeFeaturesByOid(
+              Array.isArray(single?.features) ? single.features : [],
+              oidField,
+              POLYGON_MAX_SAMPLE_FEATURES,
+            )
           } catch {
             features = []
           }

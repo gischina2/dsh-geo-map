@@ -8,10 +8,13 @@
 
 - **13 类数据**：GeoJSON、Shapefile、FileGDB、CSV、GeoTIFF、XYZ、WMS、WMTS、3D Tiles、MapServer、FeatureServer、ImageServer、SceneServer。
 - **四种入口**：从文件添加（上传 / 拖拽）、从URL添加、从工作区添加、从JSON添加；另有**底图配置**。
-- **图层管理**：同一数据源分组；绘制顺序视图可拖拽排序，数据源视图按添加顺序显示；支持去重、显隐、透明度、颜色、点/线/面符号、重命名、刷新、定位、移除；悬停查看完整来源。
-- **属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）。
-- **导出**：矢量图层可导出 GeoJSON；安装可选依赖 `gdal-async` 后支持 Shapefile（`.zip`）。
-- **会话隔离与离线**：图层列表按会话保存并在刷新后恢复；ArcGIS SDK、资源与字体均由插件自身提供。
+- **图层管理**：图层列表按绘制顺序平铺（上方覆盖下方），不再按数据源分组；行内仅保留拖拽手柄、名称、悬浮显隐眼睛与「···」菜单（不含点线面图标、资源类型标签或行内透明度滑条）。支持去重、缩放至图层、重命名、属性表（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer）、弹窗配置与移除；图层上限 200。
+- **自定义图层组**：用户自建分组（非数据源分组），支持折叠/展开、整组显隐、拖拽入组/移出、整组拖拽排序、重命名、解散分组（保留图层）与删除分组及成员。多图层服务（FeatureServer 根地址不带 Layer ID 自动展开，或 WMS / WMTS / FileGDB 多选）在按指纹去重后**实际新增 ≥ 2 个图层**时自动按服务名建组（0 或 1 个不建空组/单人组）；分组随图层列表按会话持久化，上限 200 组。
+- **图层属性与样式**：「图层属性」右侧抽屉与样式面板同风格，可调整图层透明度与自定义可见比例尺范围（输入 `1:N` 分母，留空不限，带常用比例尺快捷项）。唯一样式渲染的颜色方案下拉提供「离散配色方案」（定性色板按序分配、用完后循环）与「连续配色方案」（顺序/发散色带按类别数等距插值出不同颜色）；另有智能制图、色带图库、分类符号覆盖、点/线/面符号库与地图图例。
+- **标注**：2D 标注使用本地离线 woff2 字体复杂塑形，3D 使用本地 woff2；密集点/线按视野抽样标注；面图层每个要素最多 1 个标注（分块查询结果按 OID 去重，锚点在视野内放锚点、冲突不重复撒点；仅当放大进入大面而锚点落在视野外时，在可见区域内补 1 个面内代表点），并以屏幕矩形间距防止相邻面名重叠。
+- **属性弹窗**：点击要素查看属性（GeoJSON、CSV、Shapefile、FileGDB、FeatureServer），支持弹窗标题与显示字段配置。
+- **导出**：矢量本地类型（GeoJSON、CSV、Shapefile、FileGDB）通过「导出图层」弹窗导出 GeoJSON（`.geojson`）或 Shapefile（`.zip`）。Shapefile 优先用 `gdal-async`，未安装或原生库不可用时自动回退纯 JS 编码器（无需原生依赖，UTF-8 属性 + `.cpg`），独立演示模式也可直接导出 Shapefile。
+- **会话隔离与离线**：图层列表与自定义图层组按会话保存并在刷新后恢复；ArcGIS SDK、资源与字体均由插件自身提供。
 - **底图**：内置天地图矢量 / 影像两个不可移除底图，**tk 由用户自行填写（不内置默认密钥）**；支持自定义 GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS 缓存底图。
 - **智能体工具**：`geo_probe` 识别数据并返回描述，`geo_render` 推送到面板并等待渲染回执（状态、要素数、范围、WKID）。
 
@@ -29,13 +32,13 @@
 | WMTS | 服务地址或 `{level}/{col}/{row}` 模板 | 支持 Layer / Style / TileMatrixSet / Format |
 | 3D Tiles | `tileset.json` 地址 | 需要 WebGL2 |
 | MapServer | ArcGIS REST 地址 | 动态或缓存地图服务 |
-| FeatureServer | ArcGIS REST 地址 | 矢量图层，支持属性弹窗 |
+| FeatureServer | ArcGIS REST 地址 | 矢量图层，支持属性弹窗；填服务根地址（不带 `layerId`）时自动展开子图层，实际新增 ≥ 2 个时自动建服务图层组 |
 | ImageServer | ArcGIS REST 地址 | 栅格影像服务 |
 | SceneServer | ArcGIS REST 地址 | 场景图层，需要 WebGL2 |
 
 ### 坐标系
 
-- 二维 `MapView` 始终固定为 Web Mercator（EPSG:3857），初始是否有底图不影响视图坐标系。工具条支持“自动 / 2D / 3D”：自动模式下 SceneServer、3D Tiles 或启用地形的 DEM 触发 `SceneView`，也可手动强制二维或三维。
+- 二维 `MapView` 始终固定为 Web Mercator（EPSG:3857），初始是否有底图不影响视图坐标系。底部工具条为纯图标按钮（悬浮提示说明用途），支持“自动 / 2D / 3D”：自动模式下 SceneServer、3D Tiles 或启用地形的 DEM 触发 `SceneView`，也可手动强制二维或三维。
 - Shapefile 按 `.prj`、FileGDB 按数据集坐标系自动转换到 WGS84。
 - 本地和 URL GeoJSON 若带旧版 `crs` 成员（如 `EPSG:4547`），宿主会用 `proj4` 动态投影到 WGS84；未声明时按 GeoJSON 规范视为 WGS84，不猜测坐标系。
 - CSV 的坐标列和 WKT 列都可通过 `crs` 指定源坐标系；声明非 WGS84 时由宿主转换为 GeoJSON，未声明时按 WGS84 处理。
@@ -56,8 +59,8 @@
 
 - `dsh` >= 0.2.1-rc.2（开发环境 0.2.1-rc.5），Node.js >= 22。
 - 支持 **WebGL2** 的浏览器（ArcGIS SDK 的 2D / 3D 都依赖 WebGL2）。
-- 可选：`gdal-async`，用于 FileGDB 读取与 Shapefile 导出，安装方式见下文；未安装时其他格式不受影响。
-- 文本标注依赖 Esri 字体：3D 标注使用 woff2 字体（`public/fonts/woff2`，约 19 MB）；2D 标注使用字形页（`public/fonts/arial-unicode-ms-regular/*.pbf` 与 `...-bold`，约 38 MB；每套字体覆盖全部 256 个码位段，中文字形与拉丁字符为真实字形，谚文段为空占位页，避免 SDK 因缺页导致整层不显示）。npm 包已内置；从 Git 安装或开发环境由 `npm run fetch:fonts` 一次性下载这两类字体，失败不影响安装，可重试补齐。
+- 可选：`gdal-async`，用于 **FileGDB 读取**与加速 Shapefile 导出，安装方式见下文。未安装时 FileGDB 无法读取；Shapefile 导出会自动回退纯 JS 编码器，其余格式不受影响。
+- **离线标注字体**：2D 标注在复杂塑形（`esri-2d-force-complex-shaping`）下直接从本地 `public/fonts/woff2` 加载 woff2 轮廓字形，不再依赖在线 PBF 字形页，内置微软雅黑、宋体、黑体、楷体、仿宋、等线、Arial、Times New Roman、Courier New 等（未知字族回退本地 Arial Unicode MS）。这 20 个离线字体由构建前置脚本 `scripts/ensure-label-fonts.mjs` 按需从系统字体生成（需 Windows + Python `fonttools`/`brotli`；npm 包已内置，缺依赖环境会跳过而不阻塞构建）。3D 标注使用 Esri 的 woff2 字体；`npm run fetch:fonts` 下载 3D woff2 与 Arial Unicode MS 的 PBF 备用字形页（约 40 MB），失败不影响安装，可重试补齐。
 
 ## 安装
 
@@ -70,7 +73,7 @@ dsh plugin add dsh-geo-map
 需要固定版本时：
 
 ```sh
-dsh plugin add dsh-geo-map@0.8.0
+dsh plugin add dsh-geo-map@0.8.5
 ```
 
 也可以直接从 GitHub 安装：
@@ -175,23 +178,38 @@ dsh --profile geo --host 192.168.0.99 --port 5181
   - 通用：CRS 与请求头（每行 `Key: Value` 或 JSON）。
 - **从JSON添加**：直接加载 `GeoLayerDescriptor`（需含 `id`、`sourceType`、`ref`），适合复用 `geo_probe` 输出。
 
-### 图层管理
+### 图层管理与图层组
 
-地图右上角的图层管理按钮提供两种视图：
+通过工具条图层按钮打开右侧「图层」抽屉（顶部显示「绘制顺序」与图层总数），所有图层**统一按绘制顺序平铺（上层在前）**，不再提供「数据源」视图或按数据源自动分组：
 
-- **绘制顺序**：拖拽左侧手柄排序，上方图层覆盖下方。
-- **数据源**：按添加顺序（底层在前），同源分组，直接显示路径或地址，不受排序影响。分组规则：FileGDB 内部多图层共享一个组；工作区文件按父目录分组（同目录下 GeoJSON / Shapefile / CSV / GeoTIFF 混合也归一组）；URL 与上传源一源一组；不受排序影响。
+- **精简行布局**：每行从左到右为拖拽手柄、加载状态标识（仅未加载完成时显示）、图层名称、显隐眼睛、「···」按钮。眼睛图标仅在鼠标悬浮/键盘聚焦该行时出现（图层处于隐藏状态时始终显示）；行内不再放透明度滑条、点线面图标或资源类型角标。双击名称可重命名。
+- **「···」菜单**：缩放至图层、图层属性、图层样式、属性表（支持 GeoJSON / CSV / Shapefile / FileGDB / FeatureServer，再次点击关闭）、重命名、弹窗配置、导出、移除图层。
+- **图层属性抽屉**：与「图层样式」同一右侧抽屉容器，包含：
+  - **透明度**：0%–100% 滑条即时生效；
+  - **可见比例尺范围**：自定义最小/最大比例尺分母（`1 : N`，留空表示不限，上限 `1e9`），支持 `500` 到 `1,000,000` 的常用快捷比例尺；当最小值 ≥ 最大值时给出校验提示不生效。配置随图层描述符按会话保存并同步到 ArcGIS 图层 `minScale/maxScale`。
+- **图层属性**：透明度只在「图层属性」面板调整，样式（颜色、符号、分级、标注等）在「图层样式」面板调整。
 
-行内操作：显隐、定位、刷新、样式（颜色、透明度、点/线/面符号）、导出、移除；双击名称重命名；分组 `×` 整组移除需二次确认。
+**自定义图层组**（用户业务分组，非数据源分组）：
+
+- 抽屉顶部「图层组」按钮创建空组并直接进入命名（双击组名也可重命名）。图层入组/出组通过拖拽完成：把图层拖到目标组（组标题或组内成员）即可入组，拖出到组外未分组区域即可移出分组。
+- **组内成员连续成块**：组成员在绘制顺序中保持相邻；拖拽手柄可在组内或跨组调整顺序，整组也可拖拽排序。
+- **组操作**：点击组标题左侧箭头折叠/展开；点击组眼睛切换整组显隐；组「···」菜单仅提供「重命名分组」「解散分组」（组内图层保留并移回未分组）和「删除分组及图层」。
+- **自动建组规则**：
+  - 通过 URL 添加 **FeatureServer 根地址（不带 `layerId`）**时自动枚举子图层；
+  - FeatureServer 子图层选择器、WMS / WMTS 图层多选、FileGDB 多图层导入时批量追加；
+  - 先与已有图层按指纹去重并做批内去重、按剩余容量（最多 200 个图层）截断，**实际新增 ≥ 2 个**才创建分组；只新增 0 或 1 个时不建空组/单人组。组名取服务名（自动解码 URL 中的中文，如「全国范围2019年学校POI数据」），重名时自动追加 ` 2`、` 3`；图层组上限 200 个。
+- **按会话持久化**：图层 `groupId` 与分组元数据（`id/title/expanded`）一起随 `/dsh-geo/api/layers` 保存到宿主（分组元数据单独存于会话持久化目录的 `layers-groups.json`，不改动原有 `layers.json` 结构），刷新后恢复；已删除组的孤儿 `groupId` 会自动清理。图层列表和组数量上限均为 200（`geo_layers` 工具读取图层列表时不含组定义）。
 
 ### 导出
 
-图层行「···」菜单 →「导出」：
+图层「···」菜单 →「导出」打开**导出图层弹窗**，选择格式卡片、修改文件基础名后点击导出，弹窗内展示导出中、失败原因或已下载文件名：
 
-- **GeoJSON**：GeoJSON、CSV、Shapefile 可直接导出；FileGDB 仍需 `gdal-async` 读取。
-- **Shapefile (.zip)**：需要 `gdal-async`，缺失时返回 `GDAL_UNAVAILABLE`。
-
-导出由宿主读取原始数据源，因此 URL 添加的 GeoJSON / CSV 也能导出（要求宿主可访问）；WMS、WMTS、XYZ、MapServer、FeatureServer、ImageServer、SceneServer、3D Tiles、GeoTIFF 会置灰不可导出。
+- **支持类型**：`geojson`、`csv`、`shapefile`、`filegdb`；其余类型（WMS、WMTS、XYZ、MapServer、FeatureServer、ImageServer、SceneServer、3D Tiles、GeoTIFF）菜单项置灰不可导出。
+- **GeoJSON（`.geojson`）**：保留几何与属性。宿主模式下由宿主读取原始数据源转换，因此 URL 添加的 GeoJSON / CSV 也能导出（要求宿主可访问）。
+- **Shapefile（`.zip`）**：打包 `.shp`、`.shx`、`.dbf`、`.prj`、`.cpg`，坐标系为 WGS84，DBF 属性以 UTF-8 编码并附 `.cpg` 声明，可直接用 ArcGIS Pro / QGIS 打开中文属性：
+  - 优先使用 `gdal-async`（可用时保留更完整的字段类型处理）；未安装或原生绑定不可用时自动回退**纯 JS 编码器**，不再因缺少 GDAL 报 `GDAL_UNAVAILABLE` 导致 SHP 导出不可用。
+  - 纯 JS 编码器限制：要求单一 Shapefile 几何大类（Point、MultiPoint、PolyLine 或 Polygon；混类或 GeometryCollection 会明确报不支持）；字段最多导出前 50 个，字段名按 UTF-8 不超过 10 字节截断并去重，长文本字段按码点截断到 ≤254 字节。
+  - 独立演示页（无宿主）同样支持在浏览器本地预处理数据后导出 GeoJSON 与 Shapefile（FileGDB 的本地读取仍需 GDAL，独立演示页上传 FileGDB 的限制不变）。
 
 ### 底图配置
 
@@ -242,7 +260,7 @@ dsh --profile geo --host 192.168.0.99 --port 5181
 - **底图空白**：先看提示区分原因——“网络问题”表示宿主连不上 `tianditu.gov.cn`（无互联网或被防火墙限制），应恢复网络或改用内网自定义底图；“tk 问题”表示密钥无效、过期或超配额，应更换 tk；“未配置 tk”则需要先填写密钥。
 - **提示不支持 WebGL2**：开启硬件加速或更换新版 Chromium / Edge / Firefox。
 - **FileGDB 加载失败**：按“可选：安装 gdal-async”复制预编译二进制并重启。
-- **标注缺失或空白（2D/3D）**：执行 `npm run fetch:fonts` 后重启，将补齐 `public/fonts/woff2`（3D）与二维字形页。
+- **标注缺失或空白（2D/3D）**：先检查 `public/fonts/woff2` 下 20 个离线 woff2 是否存在（npm 包已内置；Git 开发环境可执行 `node scripts/ensure-label-fonts.mjs`，或在具备 Python `fonttools`/`brotli` 的 Windows 环境生成），并执行 `npm run fetch:fonts` 补齐 3D 字体后重启。
 - **远程 URL 403 / CORS**：矢量数据由浏览器直接请求，请改用支持 CORS 的地址，或先下载到工作区再加载。
 - **GeoJSON 只显示部分要素**：同一文件的点、线、面混合时，ArcGIS GeoJSONLayer 只渲染第一个几何类型（回执的要素数与范围也只统计该类型）。请按几何类型拆分后分别加载；Shapefile 导出同样要求单一几何类型。
 
@@ -253,13 +271,13 @@ npm install
 npm run typecheck
 npm run build        # 宿主 + ArcGIS 离线包 + 客户端
 npm run verify:offline
-npm test             # 宿主冒烟测试：路由、回执、导出、上传、引用
+npm test             # Node 测试全集（宿主路由/导出/上传、样式分级、标注性能与字体、图层 UI/分组、SHP 导出等）
 npm run dev          # 独立演示页 127.0.0.1:5173
 ```
 
 `lib/`、`dist/`、`dist-demo/`、`public/vendor/`、`public/assets/`、`public/fonts/` 为生成目录，已被 git 忽略。
 
-独立演示页没有 Host，文件上传与转换在浏览器内完成：GeoJSON、CSV（经纬度或 WKT）、Shapefile（zip）、GeoTIFF（仅 EPSG:4326 / 4490 / 4214 / 3857，支持二维影像与三维地形）可直接上传；GeoTIFF 瓦片由浏览器按需渲染，上传文件保存在 IndexedDB，刷新后仍能恢复图层。FileGDB 依赖 GDAL，仍需在 DSH 插件中使用。
+独立演示页没有 Host，文件上传与转换在浏览器内完成：GeoJSON、CSV（经纬度或 WKT）、Shapefile（zip）、GeoTIFF（仅 EPSG:4326 / 4490 / 4214 / 3857，支持二维影像与三维地形）可直接上传；GeoTIFF 瓦片由浏览器按需渲染，上传文件保存在 IndexedDB，刷新后仍能恢复图层。演示页同样支持自定义图层组（含多图层服务自动建组，分组保存在 localStorage）、图层属性面板、导出弹窗与纯 JS Shapefile 导出。FileGDB 读取依赖 GDAL，仍需在 DSH 插件中使用。
 
 ## 市场
 

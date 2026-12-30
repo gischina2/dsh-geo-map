@@ -1083,32 +1083,6 @@ async function phase2() {
     return { afterExtentDeg: exDeg, layerExtent: fe, center: [cx, cy] }
   })
 
-  await runCheck('P2 图层卡片', '刷新图层重新加载数据源（重建图层实例 uid 变化）且图层不丢失、不重复', async () => {
-    const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
-    const beforeSt = await getViewState()
-    const beforeCount = beforeSt.mapLayerCount
-    const beforeUid = beforeSt.layers.find(l => l.title === line.title)?.uid
-    await clickLayerMenuItem(line.title, '刷新图层')
-    assert.equal(await rowByTitle(line.title).count(), 1)
-    const t0 = Date.now()
-    let newUid = null
-    while (Date.now() - t0 < 60000) {
-      const st = await getViewState()
-      const matches = st.layers.filter(l => l.title === line.title)
-      if (matches.length === 1 && matches[0].loaded && matches[0].uid !== beforeUid) {
-        newUid = matches[0].uid
-        break
-      }
-      await page.waitForTimeout(500)
-    }
-    await page.waitForTimeout(1500)
-    const stFinal = await getViewState()
-    assert.ok(newUid && newUid !== beforeUid, `刷新后图层实例未重建（uid 未变化: ${beforeUid}）`)
-    assert.equal(stFinal.mapLayerCount, beforeCount)
-    assert.equal(stFinal.layers.filter(l => l.title === line.title).length, 1)
-    return { beforeUid, newUid, mapLayerCount: stFinal.mapLayerCount }
-  })
-
   await runCheck('P2 图层卡片', '样式菜单开关高亮（is-active）与面板显隐联动', async () => {
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     await openStyleFor(line.title, { toggleOn: true })
@@ -1153,7 +1127,8 @@ async function phase2() {
     await row.locator('.dsh-geo-more').click()
     await page.waitForSelector('.dsh-geo-layer-menu:visible', { timeout: 5000 })
     const items = await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item').allTextContents()
-    assert.deepEqual(items.map(t => t.trim()), ['缩放至图层', '刷新图层', '图层属性', '图层样式', '属性表', '重命名', '弹窗配置', '导出', '移除图层'])
+    assert.deepEqual(items.map(t => t.trim()), ['缩放至图层', '图层属性', '图层样式', '属性表', '重命名', '弹窗配置', '导出', '移除图层'])
+    assert.equal(await page.locator('.dsh-geo-menu-group-row').count(), 0, '图层菜单不应包含图层组分配行')
     await page.locator('.dsh-geo-layer-menu .dsh-geo-layer-menu-item', { hasText: '弹窗配置' }).click()
     const pd = page.locator('.dsh-geo-popup-dialog:visible')
     await pd.waitFor({ state: 'visible', timeout: 10000 })
@@ -1225,7 +1200,7 @@ async function phase2() {
     return { gripCount, propsShot }
   })
 
-  await runCheck('P2 图层组', '图层组创建、菜单分配图层、折叠展开与解散保留图层', async () => {
+  await runCheck('P2 图层组', '图层组创建、拖拽入组、折叠展开与解散保留图层', async () => {
     await ensureLayersPanel(true)
     const line = (await getDescriptors()).find(d => d.id === IDS.lineUrl)
     await page.locator('.dsh-geo-group-add-btn').click()
@@ -1237,8 +1212,28 @@ async function phase2() {
     const block = page.locator('.dsh-geo-group-block', { hasText: 'QA图层组A' }).first()
     assert.equal(await block.count(), 1, '新建图层组块应显示在列表中')
 
-    await openLayerMenuFor(line.title)
-    await page.locator('.dsh-geo-menu-group-select').selectOption({ label: 'QA图层组A' })
+    // 通过拖拽手柄将图层拖到目标组标题入组
+    const sourceGrip = rowByTitle(line.title).locator('.dsh-geo-grip').first()
+    await sourceGrip.waitFor({ state: 'visible', timeout: 5000 })
+    await sourceGrip.evaluate(grip => {
+      const dt = new DataTransfer()
+      window.__qaLayerDragDt = dt
+      grip.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    })
+    await page.waitForTimeout(150)
+    await block.locator('.dsh-geo-group-row').first().evaluate(header => {
+      const dt = window.__qaLayerDragDt
+      const rect = header.getBoundingClientRect()
+      header.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientY: rect.top + rect.height / 2 }))
+    })
+    await page.waitForTimeout(150)
+    await block.locator('.dsh-geo-group-row').first().evaluate(header => {
+      header.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: window.__qaLayerDragDt }))
+    })
+    await sourceGrip.evaluate(grip => {
+      grip.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: window.__qaLayerDragDt }))
+      delete window.__qaLayerDragDt
+    })
     await page.waitForTimeout(600)
     assert.equal(await block.locator('.dsh-geo-layer-item', { hasText: line.title }).count(), 1, '图层应归入目标分组')
     assert.equal((await block.locator('.dsh-geo-group-count').textContent())?.trim(), '1')
@@ -2008,8 +2003,8 @@ async function phase6() {
     assert.equal(await compassBtn.count(), 1, '3D 模式下缺少指北按钮')
     await compassBtn.click()
     await page.waitForTimeout(1200)
-    const label3d = await page.locator('.dsh-geo-tool-viewmode').innerText()
-    assert.ok(label3d.includes('3D'), `viewmode 按钮文案未变为 3D: ${label3d}`)
+    const label3d = (await page.locator('.dsh-geo-tool-viewmode').getAttribute('aria-label')) || ''
+    assert.ok(label3d.includes('3D'), `viewmode 按钮 aria-label 未变为 3D: ${label3d}`)
     // 切回 2D
     await page.locator('.dsh-geo-tool-viewmode').click()
     await page.locator('.dsh-geo-viewmode-menu .dsh-geo-menu-item', { hasText: /^2D$/ }).click()

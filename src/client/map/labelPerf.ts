@@ -154,6 +154,10 @@ export function combineLabelWhere(baseWhere: unknown, sampleClause: string): str
  * 屏幕空间标签最小间距网格索引。
  * 把屏幕划分为与最小间距相同的网格单元，每次插入只检查周围 3×3 个单元，
  * 单次查询平均 O(1)，总复杂度 O(n)，杜绝 O(n²) 两两碰撞循环。
+ *
+ * 间距判定采用矩形（轴对齐包围盒）最小间距：仅当 |dx| < minGapX 且 |dy| < minGapY 时才算冲突。
+ * 文字标签本身是水平矩形，椭圆距离判定会留下斜向漏洞（如 dx≈40, dy≈21 在 gx=84.5, gy=23.4 时
+ * 椭圆归一化距离 >1 被放行，但横向 40px 远小于 7 个汉字宽度，导致文字横向压盖重影）。
  */
 export class LabelGridIndex {
   private readonly cells = new Map<string, Array<readonly [number, number]>>()
@@ -163,16 +167,14 @@ export class LabelGridIndex {
     private readonly minGapY: number,
   ) {}
 
-  private normalizedDistSq(x: number, y: number, px: number, py: number): number {
+  private overlaps(x: number, y: number, px: number, py: number): boolean {
     const gx = this.minGapX > 0 ? this.minGapX : 1
     const gy = this.minGapY > 0 ? this.minGapY : 1
-    const dx = (x - px) / gx
-    const dy = (y - py) / gy
-    return dx * dx + dy * dy
+    return Math.abs(x - px) < gx && Math.abs(y - py) < gy
   }
 
-  /** 若与已放置标签的屏幕间距过近返回 false；否则记录该位置并返回 true。 */
-  add(x: number, y: number): boolean {
+  /** 不修改索引地判断该屏幕位置是否满足与已放置标签的最小间距。 */
+  hasRoom(x: number, y: number): boolean {
     const cw = this.minGapX > 0 ? this.minGapX : 1
     const ch = this.minGapY > 0 ? this.minGapY : 1
     const cx = Math.floor(x / cw)
@@ -182,11 +184,19 @@ export class LabelGridIndex {
         const bucket = this.cells.get(`${cx + dx}:${cy + dy}`)
         if (!bucket) continue
         for (const [px, py] of bucket) {
-          if (this.normalizedDistSq(x, y, px, py) < 1) return false
+          if (this.overlaps(x, y, px, py)) return false
         }
       }
     }
-    const key = `${cx}:${cy}`
+    return true
+  }
+
+  /** 若与已放置标签的屏幕间距过近返回 false；否则记录该位置并返回 true。 */
+  add(x: number, y: number): boolean {
+    if (!this.hasRoom(x, y)) return false
+    const cw = this.minGapX > 0 ? this.minGapX : 1
+    const ch = this.minGapY > 0 ? this.minGapY : 1
+    const key = `${Math.floor(x / cw)}:${Math.floor(y / ch)}`
     const existing = this.cells.get(key)
     if (existing) existing.push([x, y])
     else this.cells.set(key, [[x, y]])
@@ -199,6 +209,162 @@ export class LabelGridIndex {
     for (const bucket of this.cells.values()) total += bucket.length
     return total
   }
+}
+
+/** 解析源图层的 OID 字段名：优先 objectIdField，其次 fields 中 type==='oid' 的字段。 */
+export function resolveFeatureOidField(layer: any): string | null {
+  const direct = layer?.objectIdField
+  if (typeof direct === 'string' && direct.trim()) return direct
+  const fields = Array.isArray(layer?.fields) ? layer.fields : []
+  for (const field of fields) {
+    if (field && field.type === 'oid' && typeof field.name === 'string' && field.name) return field.name
+  }
+  return null
+}
+
+function readFeatureAttribute(feature: any, name: string): unknown {
+  const attrs = feature?.attributes
+  if (attrs && typeof attrs === 'object' && name in attrs) return attrs[name]
+  if (typeof feature?.getAttribute === 'function') {
+    try {
+      return feature.getAttribute(name)
+    } catch {
+      return undefined
+    }
+  }
+  return feature?.[name]
+}
+
+function isUsableOidValue(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value)
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+/**
+ * 计算候选要素的去重键：
+ * 1. 优先使用 objectIdField（或 OBJECTID/objectid/FID 等常见字段）的属性值；
+ * 2. 无 OID 时回退到几何指纹（bbox + 环数/顶点数/首顶点，点几何用坐标）+ 属性摘要；
+ * 3. 连几何与属性都没有时返回 null（由调用方按对象引用去重）。
+ */
+export function featureDedupeKey(feature: any, oidField?: string | null): string | null {
+  if (!feature) return null
+  const candidates = [oidField, 'OBJECTID', 'objectid', 'ObjectID', 'FID', 'fid']
+  const tried = new Set<string>()
+  for (const field of candidates) {
+    if (typeof field !== 'string' || !field || tried.has(field)) continue
+    tried.add(field)
+    const value = readFeatureAttribute(feature, field)
+    if (isUsableOidValue(value)) return `oid:${String(value)}`
+  }
+  const geometry = feature.geometry
+  if (geometry && Array.isArray(geometry.rings)) {
+    let xmin = Infinity
+    let ymin = Infinity
+    let xmax = -Infinity
+    let ymax = -Infinity
+    let vertices = 0
+    for (const ring of geometry.rings) {
+      if (!Array.isArray(ring)) continue
+      for (const pt of ring) {
+        const x = pt?.[0]
+        const y = pt?.[1]
+        if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) continue
+        if (x < xmin) xmin = x
+        if (y < ymin) ymin = y
+        if (x > xmax) xmax = x
+        if (y > ymax) ymax = y
+        vertices++
+      }
+    }
+    if (vertices > 0 && Number.isFinite(xmin)) {
+      return `geom:${xmin.toFixed(6)},${ymin.toFixed(6)},${xmax.toFixed(6)},${ymax.toFixed(6)}:${geometry.rings.length}:${vertices}`
+    }
+  }
+  if (geometry && Number.isFinite(geometry.x) && Number.isFinite(geometry.y)) {
+    return `pt:${Number(geometry.x).toFixed(6)},${Number(geometry.y).toFixed(6)}`
+  }
+  if (feature.attributes && typeof feature.attributes === 'object' && Object.keys(feature.attributes).length > 0) {
+    try {
+      return `attr:${JSON.stringify(feature.attributes)}`
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * 对候选要素列表按 OID（或兜底几何/属性键）去重，保持首次出现顺序，最多保留 maxCount 个。
+ */
+export function dedupeFeaturesByOid<T>(
+  features: readonly T[],
+  oidField?: string | null,
+  maxCount: number = Number.POSITIVE_INFINITY,
+): T[] {
+  const cap = Math.max(0, Math.floor(maxCount))
+  if (cap === 0 || !Array.isArray(features) || features.length === 0) return []
+  const result: T[] = []
+  const seenKeys = new Set<string>()
+  const seenRefs = new Set<T>()
+  for (const item of features) {
+    if (result.length >= cap) break
+    if (!item) continue
+    const key = featureDedupeKey(item, oidField)
+    if (key !== null) {
+      if (seenKeys.has(key)) continue
+      seenKeys.add(key)
+    } else {
+      if (seenRefs.has(item)) continue
+      seenRefs.add(item)
+    }
+    result.push(item)
+  }
+  return result
+}
+
+/**
+ * 合并多个子范围（瓦片）查询返回的要素列表：轮询交织保持空间均匀，
+ * 同时按 OID（或兜底键）去重——跨省界的大面会在多个子查询中重复返回完整几何，
+ * 不去重会让同一要素被重复放入多个标注采样点。
+ */
+export function mergeDedupedTileFeatures<T>(
+  lists: ReadonlyArray<ReadonlyArray<T> | null | undefined>,
+  oidField?: string | null,
+  maxCount: number = Number.POSITIVE_INFINITY,
+): T[] {
+  const cap = Math.max(0, Math.floor(maxCount))
+  if (cap === 0 || !Array.isArray(lists) || lists.length === 0) return []
+  const result: T[] = []
+  const seenKeys = new Set<string>()
+  const seenRefs = new Set<T>()
+  const indices = new Array<number>(lists.length).fill(0)
+  let active = true
+  while (result.length < cap && active) {
+    active = false
+    for (let t = 0; t < lists.length && result.length < cap; t++) {
+      const list = lists[t]
+      if (!list || typeof list.length !== 'number') continue
+      let i = indices[t] ?? 0
+      while (i < list.length) {
+        const item = list[i]
+        i++
+        if (!item) continue
+        const key = featureDedupeKey(item, oidField)
+        if (key !== null) {
+          if (seenKeys.has(key)) continue
+          seenKeys.add(key)
+        } else {
+          if (seenRefs.has(item)) continue
+          seenRefs.add(item)
+        }
+        result.push(item)
+        break
+      }
+      indices[t] = i
+      if (i < list.length) active = true
+    }
+  }
+  return result
 }
 
 export interface SchedulerTimers {

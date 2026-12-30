@@ -8,10 +8,13 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 
 - **13 data types**: GeoJSON, Shapefile, FileGDB, CSV, GeoTIFF, XYZ, WMS, WMTS, 3D Tiles, MapServer, FeatureServer, ImageServer, SceneServer.
 - **Four input channels**: add from file (upload / drag-and-drop), add from URL, add from workspace, add from JSON; plus **basemap configuration**.
-- **Layer management**: group layers by data source; drag to reorder in draw order, inspect addition order in source view; deduplication, visibility, opacity, color, point/line/polygon symbols, rename, reload, zoom-to and removal; hover to see the full source. Grouping rules: FileGDB internal layers share one group; workspace files group by parent folder (mixed GeoJSON / Shapefile / CSV / GeoTIFF in the same folder all land in one group); URL and upload sources are one-group-per-source.
-- **Feature popups** for GeoJSON, CSV, Shapefile, FileGDB and FeatureServer.
-- **Export**: GeoJSON for vector layers; Shapefile (`.zip`) when the optional `gdal-async` is installed.
-- **Session scoped and offline**: the layer list persists per chat session; SDK assets, assets and fonts are served by the plugin.
+- **Layer management**: the layer list is a flat draw-order view (upper layers render on top); the old data-source view/grouping is gone. Each compact row only has a drag handle, title, hover-revealed visibility eye, and a `···` menu (no point/line/polygon badge, resource-type tag, or inline opacity slider). Supports fingerprint deduplication, zoom-to, rename (double-click or menu), attribute table (GeoJSON, CSV, Shapefile, FileGDB, FeatureServer), popup configuration and removal; up to 200 layers.
+- **Custom layer groups**: user-defined groups (not data-source groups) with collapse/expand, group visibility, drag-and-drop assignment/removal, whole-group reordering, rename, dissolve (keeps layers), and delete group with layers. Multi-layer services (FeatureServer root URL without a Layer ID auto-expands; multi-pick of WMS / WMTS / FileGDB layers) automatically create a named service group when **at least 2 new layers** remain after fingerprint deduplication and capacity trimming (never empty or single-member groups); groups persist per session, up to 200 groups.
+- **Layer properties & styling**: a **Layer Properties** drawer (same container style as Layer Style) adjusts layer opacity and a custom visible scale range (`1:N` denominator, blank = unlimited, with quick-pick scales). Unique-value color ramp selection offers **Discrete schemes** (qualitative palettes assigned in order, cycling when exhausted) and **Continuous schemes** (sequential/diverging ramps interpolated evenly per class count so each class gets a distinct color), alongside smart mapping, ramp gallery, per-class symbol overrides, symbol library and custom map legends.
+- **Labeling**: 2D labels render from local offline woff2 fonts via complex shaping and 3D labels use local woff2; dense point/line labels are sampled per view extent; polygon layers render **at most one label per feature** (tile query candidates deduplicated by OID, anchor placement when inside the view with no multi-point fallback on collision, and a single interior sample point in the visible region only when zoomed into a large polygon whose anchor is off-screen), spaced with screen-space rectangle minimum gaps to avoid overlapping names.
+- **Feature popups** for GeoJSON, CSV, Shapefile, FileGDB and FeatureServer, with configurable popup title and fields.
+- **Export**: local vector types (GeoJSON, CSV, Shapefile, FileGDB) export to GeoJSON (`.geojson`) or Shapefile (`.zip`) from an **Export Layer** dialog. Shapefile uses `gdal-async` when available and automatically falls back to a pure-JS encoder (no native dependency, UTF-8 DBF + `.cpg`); the standalone demo can export Shapefile too.
+- **Session scoped and offline**: layer descriptors and custom layer groups persist per chat session and restore after refresh; ArcGIS SDK assets and fonts are served by the plugin.
 - **Basemaps**: two fixed Tianditu entries, **tk supplied by the user (no bundled default key)**, plus custom GeoScene MapServer / GeoScene ImageServer / XYZ·TMS / OGC WMTS cached basemaps.
 - **Agent tools**: `geo_probe` detects data and returns a descriptor; `geo_render` pushes it to the panel and waits for a render receipt (state, feature count, extent, WKID).
 
@@ -29,13 +32,13 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 | WMTS | service URL or `{level}/{col}/{row}` template | Layer / Style / TileMatrixSet / Format |
 | 3D Tiles | `tileset.json` URL | Requires WebGL2 |
 | MapServer | ArcGIS REST URL | Dynamic or cached map service |
-| FeatureServer | ArcGIS REST URL | Vector layers with attribute popups |
+| FeatureServer | ArcGIS REST URL | Vector layers with attribute popups; a service root URL without `layerId` auto-expands sublayers and creates a service group when ≥ 2 layers are newly added |
 | ImageServer | ArcGIS REST URL | Raster image service |
 | SceneServer | ArcGIS REST URL | Scene layer, requires WebGL2 |
 
 ### Coordinate systems
 
-- The 2D `MapView` is always fixed to Web Mercator (EPSG:3857), whether or not an initial basemap exists. The toolbar provides Auto / 2D / 3D modes: Auto promotes to `SceneView` for SceneServer, 3D Tiles or terrain-enabled DEM, while 2D and 3D can also be forced manually.
+- The 2D `MapView` is always fixed to Web Mercator (EPSG:3857), whether or not an initial basemap exists. The bottom toolbar uses icon-only buttons with hover tooltips and provides Auto / 2D / 3D modes: Auto promotes to `SceneView` for SceneServer, 3D Tiles or terrain-enabled DEM, while 2D and 3D can also be forced manually.
 - Shapefile uses its `.prj`, FileGDB uses the dataset CRS; both are reprojected to WGS84.
 - Local and URL GeoJSON with a legacy `crs` member (e.g. `EPSG:4547`) is reprojected to WGS84 by the host with `proj4`; without it, WGS84 is assumed per the GeoJSON spec and no CRS is guessed.
 - Both coordinate-column and WKT CSV accept a source `crs`; a non-WGS84 declaration is converted to GeoJSON by the host, while an omitted declaration means WGS84.
@@ -56,8 +59,8 @@ A spatial-data visualization plugin for [DeepSeek Harness](https://github.com/de
 
 - `dsh` >= 0.2.1-rc.2 (developed against 0.2.1-rc.5), Node.js >= 22.
 - A browser with **WebGL2** (both 2D and 3D views need it).
-- Optional: `gdal-async` for FileGDB reading and Shapefile export; everything else works without it.
-- Text labels need Esri fonts. 3D labels use woff2 fonts (`public/fonts/woff2`, about 19 MB); 2D labels fetch glyph pages (`public/fonts/arial-unicode-ms-regular/*.pbf` and `...-bold`, about 38 MB, all 256 codepoint ranges per font so the SDK never hits a missing page; Chinese and Latin glyphs are real, Hangul ranges are empty placeholders). The npm package ships them; a git install or development checkout downloads both via `npm run fetch:fonts` (once); a failed download does not break installation and can be retried.
+- Optional: `gdal-async` for **FileGDB reading** and accelerated Shapefile export (see below). Without it, FileGDB cannot be read; Shapefile export falls back to the built-in pure-JS encoder, and all other formats work unchanged.
+- **Offline label fonts**: 2D labels use complex shaping (`esri-2d-force-complex-shaping`) to load local woff2 outlines from `public/fonts/woff2` instead of fetching PBF glyph pages — covering Microsoft YaHei, SimSun, SimHei, KaiTi, FangSong, DengXian, Arial, Times New Roman, Courier New, with a local Arial Unicode MS woff2 fallback for unknown families. These 20 generated woff2 files are produced on demand by `scripts/ensure-label-fonts.mjs` before `npm run build` (requires Windows + Python `fonttools`/`brotli`; prebuilt in the npm package, and skipped with a warning rather than failing builds where prerequisites are missing). 3D labels use Esri woff2 fonts; `npm run fetch:fonts` downloads the 3D woff2 files plus the fallback Arial Unicode MS PBF glyph pages (about 40 MB total) without failing installation if offline.
 
 ## Install
 
@@ -70,7 +73,7 @@ dsh plugin add dsh-geo-map
 To pin a version:
 
 ```sh
-dsh plugin add dsh-geo-map@0.8.0
+dsh plugin add dsh-geo-map@0.8.5
 ```
 
 Alternatively install directly from GitHub:
@@ -175,23 +178,37 @@ Notes:
   - Common: CRS and request headers (`Key: Value` per line or JSON).
 - **Add from JSON**: load a `GeoLayerDescriptor` directly (`id`, `sourceType`, `ref` are required), useful for reusing `geo_probe` output.
 
-### Layer management
+### Layer management and layer groups
 
-From the layer button at the map's top-right:
+Open the right-hand **图层 (Layers)** drawer from the toolbar (header shows **绘制顺序 / Draw order** and the layer count). Every layer is listed **flat in draw order (topmost first)** — there is no data-source view or automatic grouping by source:
 
-- **Draw order**: drag the handle to reorder; upper layers cover lower ones.
-- **Data source**: addition order (bottom first), grouped by source, showing the path or URL directly; unaffected by draw order.
+- **Compact rows**: drag handle, load-state indicator (only shown until loaded), layer title, visibility eye, and `···`. The eye appears on row hover/keyboard focus (and stays visible while the layer is hidden). Double-click the title to rename. There are no inline opacity sliders, style/export icon buttons, geometry glyphs or resource-type tags.
+- **`···` menu**: Zoom to Layer, Layer Properties, Layer Style, Attribute Table (GeoJSON / CSV / Shapefile / FileGDB / FeatureServer; click again to close), Rename, Popup Configuration, Export, and Remove Layer.
+- **Layer Properties drawer**: shares the right drawer container with Layer Style and provides:
+  - **Opacity**: a 0%–100% slider applied immediately;
+  - **Visible scale range**: custom min/max scale denominators (`1 : N`, blank = unlimited, up to `1e9`) with quick-pick denominators from `500` to `1,000,000`. Invalid ranges (min ≥ max) are flagged and not applied. Values are saved on the layer descriptor per session and synced to ArcGIS `minScale/maxScale`. Opacity lives here rather than on the list row; styling (colors, symbols, classification, labels) lives in **Layer Style**.
 
-Per-row actions: visibility, zoom-to, reload, style (color, opacity, point/line/polygon symbols), export and removal. Double-click a name to rename; removing a whole group with `×` asks for confirmation.
+**Custom layer groups** (user business groups, not source grouping):
+
+- Click the **图层组** button at the top of the drawer to create an empty group and name it immediately (double-click a group name to rename). Group assignment is done by drag and drop: drag a layer onto a target group (its header or a member row) to move it into the group, or drag it outside any group to ungroup it.
+- **Contiguous membership**: members stay contiguous in draw order; drag handles reorder within or across groups, and whole groups can be dragged to reorder.
+- **Group actions**: click the chevron next to the group title to collapse/expand; click the group eye to toggle visibility for all members. The group `···` menu only offers Rename Group, Dissolve Group (members kept and moved to top-level ungrouped) and Delete Group with its layers.
+- **Automatic grouping rules**:
+  - Adding a **FeatureServer root URL without `layerId`** expands its sublayers automatically;
+  - Multi-selecting in the FeatureServer sublayer picker, WMS / WMTS layer pickers, or FileGDB multi-layer import appends a batch;
+  - After deduplicating against existing layers by fingerprint, removing duplicates within the batch, and trimming to remaining capacity (max 200 layers), a group is created **only when ≥ 2 layers are actually added** (0 or 1 never creates an empty or single-member group). The group title uses the service name (URL-decoded Chinese, e.g. `全国范围2019年学校POI数据`) with ` 2`, ` 3` appended on name collisions; up to 200 groups.
+- **Per-session persistence**: layer `groupId` values and group metadata (`id/title/expanded`) are saved with `/dsh-geo/api/layers` (group metadata lives in a separate `layers-groups.json` per session so the existing `layers.json` format is unchanged) and restored on refresh. Orphan `groupId` references are cleaned automatically. Layer and group caps are both 200 (`geo_layers` returns layer descriptors without group definitions).
 
 ### Export
 
-Layer row menu → **Export**:
+Layer `···` menu → **Export** opens the **Export Layer** dialog: pick a format card, edit the file base name, and click Export; the dialog shows progress, error messages, or the downloaded file name.
 
-- **GeoJSON**: GeoJSON, CSV and Shapefile export directly; FileGDB still needs `gdal-async` to be read.
-- **Shapefile (.zip)**: requires `gdal-async`; otherwise returns `GDAL_UNAVAILABLE`.
-
-Export re-reads the original data source on the host, so GeoJSON / CSV added by URL can be exported too (the host must reach it). WMS, WMTS, XYZ, MapServer, FeatureServer, ImageServer, SceneServer, 3D Tiles and GeoTIFF are disabled for export.
+- **Exportable types**: `geojson`, `csv`, `shapefile` and `filegdb`. Other types (WMS, WMTS, XYZ, MapServer, FeatureServer, ImageServer, SceneServer, 3D Tiles, GeoTIFF) have the menu item disabled.
+- **GeoJSON (`.geojson`)**: preserves geometry and attributes. In plugin mode the host reads and converts the source, so GeoJSON / CSV added by URL can also be exported (the host must be able to reach the URL).
+- **Shapefile (`.zip`)**: bundles `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` in WGS84 with UTF-8 DBF attributes declared via `.cpg`, so Chinese fields open cleanly in ArcGIS Pro / QGIS:
+  - Uses `gdal-async` when available (richer field typing); if `gdal-async` is missing or its native binding fails to load, it automatically falls back to a **pure-JS encoder** — no more `GDAL_UNAVAILABLE` blocking Shapefile export.
+  - Pure-JS constraints: requires a single Shapefile geometry family (Point, MultiPoint, PolyLine or Polygon; mixed families or GeometryCollection fail with a clear unsupported error); at most the first 50 fields are written, field names are truncated to ≤ 10 UTF-8 bytes and de-duplicated, and long strings are truncated by code point to ≤ 254 bytes.
+  - The standalone demo page (no host) also exports GeoJSON and Shapefile locally in the browser after local preprocessing. (Reading FileGDB locally still needs GDAL, so uploading FileGDB in the standalone demo remains unsupported.)
 
 ### Basemap configuration
 
@@ -242,7 +259,7 @@ Delete the file to restore defaults on the next start.
 - **Blank basemap**: read the notice first. "Network problem" means the host cannot reach `tianditu.gov.cn` (no internet or a firewall) — restore connectivity or add an intranet custom basemap. "tk problem" means the key is invalid, expired or over quota — replace the tk. "tk not configured" means no key has been entered yet.
 - **"WebGL2 not supported"**: enable hardware acceleration or use a newer Chromium / Edge / Firefox.
 - **FileGDB fails to load**: follow "Optional: install gdal-async" and restart.
-- **Missing or blank labels (2D/3D)**: run `npm run fetch:fonts` and restart; this fills `public/fonts/woff2` (3D) and the 2D glyph pages.
+- **Missing or blank labels (2D/3D)**: verify the 20 offline woff2 files exist in `public/fonts/woff2` (bundled in the npm package; for a git checkout run `node scripts/ensure-label-fonts.mjs` or build on Windows with Python `fonttools`/`brotli`), run `npm run fetch:fonts` to fill the 3D Esri fonts, then restart.
 - **Remote URL 403 / CORS**: vector data is fetched by the browser; use a CORS-enabled URL or download the file into the workspace first.
 - **Only some GeoJSON features render**: when a file mixes points, lines and polygons, ArcGIS GeoJSONLayer loads only the first geometry type (the receipt's feature count and extent also cover just that type). Split the file by geometry type and load each part separately; Shapefile export has the same single-geometry requirement.
 
@@ -253,13 +270,13 @@ npm install
 npm run typecheck
 npm run build        # host + ArcGIS offline bundle + client
 npm run verify:offline
-npm test             # host smoke tests: routes, receipts, exports, uploads, refs
+npm test             # full Node suite (host routes/exports/uploads, styling, label perf/fonts, layer UI/groups, SHP export)
 npm run dev          # standalone demo at 127.0.0.1:5173
 ```
 
 `lib/`, `dist/`, `dist-demo/`, `public/vendor/`, `public/assets/` and `public/fonts/` are generated and git-ignored.
 
-The standalone demo has no host, so uploads and conversions run in the browser: GeoJSON, CSV (lon/lat or WKT), Shapefile (zip) and GeoTIFF (EPSG:4326 / 4490 / 4214 / 3857 only; 2D imagery and 3D terrain) can be uploaded directly. GeoTIFF tiles are rendered on demand in the browser, and uploaded files are kept in IndexedDB so layers survive a refresh. FileGDB needs GDAL and is still only available in the DSH plugin.
+The standalone demo has no host, so uploads and conversions run in the browser: GeoJSON, CSV (lon/lat or WKT), Shapefile (zip) and GeoTIFF (EPSG:4326 / 4490 / 4214 / 3857 only; 2D imagery and 3D terrain) can be uploaded directly. GeoTIFF tiles are rendered on demand in the browser, and uploaded files are kept in IndexedDB so layers survive a refresh. The demo also supports custom layer groups (including service auto-grouping, persisted in localStorage), the Layer Properties drawer, the Export dialog and pure-JS Shapefile export. Reading FileGDB needs GDAL and is still only available in the DSH plugin.
 
 ## Marketplace
 

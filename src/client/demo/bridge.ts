@@ -31,6 +31,7 @@ import type {
 import type { BBox, CsvOptions, GeoError, GeoErrorCode, GeoLayerDescriptor, GeoRef, LayerGroupMeta } from '@shared/types'
 import { geoError, toGeoError } from '@shared/errors'
 import { parseShapefileZipFeatures } from '@shared/shapefileZip'
+import { encodeShapefileZip } from '@shared/shapefileWrite'
 import type { HostBridge } from '../hostBridge'
 import { convertCsvToGeoJson } from '../../host/convert/csv'
 import { decodeDemoGeoTiff } from './geotiff'
@@ -848,6 +849,38 @@ export function createDemoBridge(): HostBridge {
     }
   }
 
+  /** Prepare a vector descriptor to GeoJSON and read back its FeatureCollection for export. */
+  async function readPreparedFeatureCollection(
+    descriptor: GeoLayerDescriptor,
+  ): Promise<{ ok: true; collection: FeatureCollection } | { ok: false; error: GeoError }> {
+    try {
+      const prepared = await prepareDescriptor(descriptor)
+      if (!prepared.ok || !prepared.descriptor) {
+        return { ok: false, error: prepared.error ?? geoError('CONVERT_FAILED', '预处理失败') }
+      }
+      const d = prepared.descriptor
+      if (d.sourceType !== 'geojson' || (d.ref.kind !== 'url' && d.ref.kind !== 'hostAsset')) {
+        return {
+          ok: false,
+          error: geoError(
+            'UNSUPPORTED_FORMAT',
+            `${descriptor.sourceType} 不支持导出该格式`,
+            '仅支持 GeoJSON / CSV / Shapefile / FileGDB 矢量图层导出',
+          ),
+        }
+      }
+      const response = await fetch(d.ref.url, { credentials: 'same-origin' }).catch(() => null)
+      if (!response?.ok) return { ok: false, error: geoError('CONVERT_FAILED', '读取转换结果失败') }
+      const parsed = (await response.json()) as FeatureCollection
+      if (!parsed || parsed.type !== 'FeatureCollection' || !Array.isArray(parsed.features)) {
+        return { ok: false, error: geoError('CONVERT_FAILED', '转换结果不是有效的 GeoJSON FeatureCollection') }
+      }
+      return { ok: true, collection: parsed }
+    } catch (error) {
+      return { ok: false, error: toGeoError(error, 'CONVERT_FAILED') }
+    }
+  }
+
   return {
     async getConfig() {
       return readConfig()
@@ -918,33 +951,35 @@ export function createDemoBridge(): HostBridge {
       return { ok: false }
     },
     async exportLayer(descriptor, format): Promise<ExportResponse> {
-      if (format !== 'geojson') {
-        return {
-          ok: false,
-          error: geoError('HOST_UNAVAILABLE', '演示模式不支持导出 Shapefile（需要 gdal-async）', '请在 DSH 插件中导出 Shapefile'),
+      try {
+        const result = await readPreparedFeatureCollection(descriptor)
+        if (!result.ok) return { ok: false, error: result.error }
+        const { collection } = result
+        if (format === 'shapefile') {
+          const baseName = descriptor.title ?? 'layer'
+          const encoded = encodeShapefileZip(collection, baseName)
+          const url = URL.createObjectURL(
+            new Blob([toArrayBuffer(encoded.data)], { type: 'application/zip' }),
+          )
+          return {
+            ok: true,
+            url,
+            name: encoded.name,
+            featureCount: encoded.featureCount,
+            bbox: encoded.bbox,
+          }
         }
-      }
-      const prepared = await prepareDescriptor(descriptor)
-      if (!prepared.ok || !prepared.descriptor) {
-        return { ok: false, error: prepared.error ?? geoError('CONVERT_FAILED', '导出失败') }
-      }
-      const d = prepared.descriptor
-      if (d.sourceType !== 'geojson' || d.ref.kind !== 'url') {
+        const text = JSON.stringify(collection)
+        const geojsonBase = (descriptor.title ?? 'layer').replace(/\.(geojson|json|csv|zip|shp)$/i, '') || 'layer'
         return {
-          ok: false,
-          error: geoError('UNSUPPORTED_FORMAT', `${descriptor.sourceType} 不支持导出 GeoJSON`, '仅支持 GeoJSON / CSV / Shapefile'),
+          ok: true,
+          url: blobUrlOfText(text, 'application/json'),
+          name: `${geojsonBase}.geojson`,
+          featureCount: collection.features.length,
+          bbox: computeBbox(collection.features),
         }
-      }
-      const response = await fetch(d.ref.url).catch(() => null)
-      if (!response?.ok) return { ok: false, error: geoError('NETWORK_ERROR', '读取转换结果失败') }
-      const text = await response.text()
-      const parsed = JSON.parse(text) as FeatureCollection
-      return {
-        ok: true,
-        url: blobUrlOfText(text, 'application/json'),
-        name: `${(descriptor.title ?? 'layer').replace(/\.(geojson|json|csv|zip|shp)$/i, '')}.geojson`,
-        featureCount: parsed.features?.length,
-        bbox: computeBbox(parsed.features ?? []),
+      } catch (error) {
+        return { ok: false, error: toGeoError(error, 'CONVERT_FAILED') }
       }
     },
     async attributes(descriptor, limit, keyword): Promise<LayerAttributesResponse> {

@@ -160,8 +160,8 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
     if (props.disabled) return
     const rect = triggerRef.current?.getBoundingClientRect()
     if (rect && typeof window !== 'undefined') {
-      const width = 248
-      const estH = 440
+      const width = 260
+      const estH = 480
       const vh = window.innerHeight || 600
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
       const belowTop = rect.bottom + 6
@@ -186,10 +186,10 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
             role: 'dialog',
             'aria-label': '颜色选择器',
             style: {
-              position: 'fixed', left: pos.left, top: pos.top, zIndex: 1200, width: 248, padding: 10,
+              position: 'fixed', left: pos.left, top: pos.top, zIndex: 1200, width: 260, padding: 12,
               maxHeight: 'calc(100vh - 16px)', overflowY: 'auto', boxSizing: 'border-box',
-              borderRadius: 8, border: '1px solid var(--geo-border, #cbd5e1)', background: 'var(--geo-widget, #fff)', color: 'var(--geo-fg, #0f172a)',
-              boxShadow: '0 10px 30px rgba(15,23,42,0.24)', fontSize: 11.5,
+              borderRadius: 10, border: '1px solid var(--geo-border, #cbd5e1)', background: 'var(--geo-widget, #fff)', color: 'var(--geo-fg, #0f172a)',
+              boxShadow: '0 10px 30px rgba(15,23,42,0.24)', fontSize: 12,
             },
             onMouseDown: (e: any) => e.stopPropagation(),
           },
@@ -229,15 +229,15 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
           createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 9, gap: 6 } },
             createElement('span', { style: { fontWeight: 600 } }, '颜色'),
             createElement('div', { style: { display: 'flex', gap: 4 } },
-              createElement('button', { type: 'button', className: 'dsh-geo-mini', style: { fontSize: 10, padding: '1px 6px', fontWeight: tab === 'rgb' ? 700 : 400 }, onClick: () => setTab('rgb') }, 'RGB'),
-              createElement('button', { type: 'button', className: 'dsh-geo-mini', style: { fontSize: 10, padding: '1px 6px', fontWeight: tab === 'hsv' ? 700 : 400 }, onClick: () => setTab('hsv') }, 'HSV'),
+              createElement('button', { type: 'button', className: 'dsh-geo-mini', style: { fontSize: 11.5, padding: '3px 9px', fontWeight: tab === 'rgb' ? 700 : 400 }, onClick: () => setTab('rgb') }, 'RGB'),
+              createElement('button', { type: 'button', className: 'dsh-geo-mini', style: { fontSize: 11.5, padding: '3px 9px', fontWeight: tab === 'hsv' ? 700 : 400 }, onClick: () => setTab('hsv') }, 'HSV'),
             ),
           ),
-          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 5 } },
+          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 7 } },
             createElement('span', { style: { color: 'var(--geo-desc)' } }, 'HEX'),
             createElement('input', {
               type: 'text', className: 'dsh-geo-input', value: hexDraft, 'aria-label': 'HEX 颜色值',
-              style: { flex: 1, fontFamily: 'monospace', fontSize: 11, height: 26, borderColor: hexError ? '#ef4444' : undefined },
+              style: { flex: 1, minWidth: 0, fontFamily: 'monospace', fontSize: 12, height: 30, borderColor: hexError ? '#ef4444' : undefined },
               onChange: (e: { target: { value: string } }) => {
                 const v = e.target.value
                 setHexDraft(v)
@@ -246,15 +246,15 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
               },
               onBlur: () => { if (isValidHex(hexDraft)) applyHex(hexDraft) },
             }),
-            createElement('span', { style: { display: 'inline-block', width: 26, height: 26, borderRadius: 4, background: hsvToHex(hsv), border: '1px solid rgba(0,0,0,0.2)' } }),
+            createElement('span', { style: { display: 'inline-block', width: 30, height: 30, flex: 'none', borderRadius: 6, background: hsvToHex(hsv), border: '1px solid rgba(0,0,0,0.2)' } }),
           ),
-          hexError ? createElement('div', { role: 'alert', style: { color: '#dc2626', fontSize: 10.5, marginTop: 3 } }, hexError) : null,
+          hexError ? createElement('div', { role: 'alert', style: { color: '#dc2626', fontSize: 11.5, marginTop: 4 } }, hexError) : null,
           tab === 'rgb'
             ? createElement('div', { style: { display: 'flex', gap: 5, marginTop: 6 } },
                 ...(['r', 'g', 'b'] as const).map(ch => createElement('label', { key: ch, style: { flex: 1, display: 'flex', alignItems: 'center', gap: 3 } },
-                  createElement('span', { style: { textTransform: 'uppercase', fontSize: 10 } }, ch),
+                  createElement('span', { style: { textTransform: 'uppercase', fontSize: 11, flex: 'none' } }, ch),
                   createElement('input', {
-                    type: 'number', min: 0, max: 255, className: 'dsh-geo-input', value: rgbNow[ch], style: { width: '100%', height: 24, padding: '0 3px', fontSize: 11 }, 'aria-label': `RGB ${ch}`,
+                    type: 'number', min: 0, max: 255, className: 'dsh-geo-input', value: rgbNow[ch], style: { width: '100%', minWidth: 0, height: 28, padding: '0 5px', fontSize: 12 }, 'aria-label': `RGB ${ch}`,
                     onChange: (e: { target: { value: string } }) => {
                       const n = Number(e.target.value)
                       if (!Number.isFinite(n)) return
@@ -264,9 +264,9 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
                   }))))
             : createElement('div', { style: { display: 'flex', gap: 5, marginTop: 6 } },
                 ...([['h', 0, 360], ['s', 0, 100], ['v', 0, 100]] as Array<[keyof HSV, number, number]>).map(([ch, lo, hi]) => createElement('label', { key: ch, style: { flex: 1, display: 'flex', alignItems: 'center', gap: 3 } },
-                  createElement('span', { style: { textTransform: 'uppercase', fontSize: 10 } }, ch),
+                  createElement('span', { style: { textTransform: 'uppercase', fontSize: 11, flex: 'none' } }, ch),
                   createElement('input', {
-                    type: 'number', min: lo, max: hi, className: 'dsh-geo-input', value: Math.round(hsv[ch] * 10) / 10, style: { width: '100%', height: 24, padding: '0 3px', fontSize: 11 }, 'aria-label': `HSV ${ch}`,
+                    type: 'number', min: lo, max: hi, className: 'dsh-geo-input', value: Math.round(hsv[ch] * 10) / 10, style: { width: '100%', minWidth: 0, height: 28, padding: '0 5px', fontSize: 12 }, 'aria-label': `HSV ${ch}`,
                     onChange: (e: { target: { value: string } }) => {
                       const n = Number(e.target.value)
                       if (!Number.isFinite(n)) return
@@ -275,7 +275,7 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
                   })))),
           // 透明度滑块
           createElement('div', { style: { marginTop: 9 } },
-            createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 2 } },
+            createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 } },
               createElement('span', null, '透明度/不透明度'), createElement('span', null, `${alphaPct}%`)),
             createElement('input', {
               type: 'range', min: 0, max: 100, step: 1, value: alphaPct, className: 'dsh-geo-cim-range', style: { width: '100%' }, 'aria-label': '颜色透明度百分比',
@@ -285,12 +285,12 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
                 if (props.onAlphaChange) props.onAlphaChange(Number((pct / 100).toFixed(3)))
               },
             }),
-            props.onAlphaChange ? createElement('div', { style: { fontSize: 10, color: 'var(--geo-desc)' } }, '主色保持 #rrggbb，透明度单独写入不透明度参数') : null,
+            props.onAlphaChange ? createElement('div', { style: { fontSize: 11, color: 'var(--geo-desc)', lineHeight: 1.5, marginTop: 2 } }, '主色保持 #rrggbb，透明度单独写入不透明度参数') : null,
           ),
           // 已保存色
-          createElement('div', { style: { marginTop: 9, borderTop: '1px solid var(--geo-border, #e2e8f0)', paddingTop: 7 } },
+          createElement('div', { style: { marginTop: 10, borderTop: '1px solid var(--geo-border, #e2e8f0)', paddingTop: 8 } },
             createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 5 } },
-              createElement('span', { style: { fontSize: 11 } }, '已保存色'),
+              createElement('span', { style: { fontSize: 12 } }, '已保存色'),
               createElement('div', { style: { display: 'flex', gap: 4 } },
                 createElement('button', {
                   type: 'button', className: 'dsh-geo-mini', title: '保存当前颜色', 'aria-label': '保存当前颜色', style: { padding: '0 6px' },
@@ -306,13 +306,13 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
                   : createElement('button', { type: 'button', className: 'dsh-geo-mini', title: '删除已保存色', 'aria-label': '删除已保存色模式', disabled: saved.length === 0, style: { padding: '0 6px' }, onClick: () => setRemoveMode(true) }, '-'),
               ),
             ),
-            saveNotice ? createElement('div', { role: 'status', style: { fontSize: 10, color: '#b45309', marginBottom: 4 } }, saveNotice) : null,
+            saveNotice ? createElement('div', { role: 'status', style: { fontSize: 11.5, color: '#b45309', marginBottom: 4 } }, saveNotice) : null,
             saved.length === 0
-              ? createElement('div', { style: { fontSize: 10, color: 'var(--geo-desc)' } }, '点击 + 收藏常用颜色（跨会话保存在本机）')
+              ? createElement('div', { style: { fontSize: 11.5, color: 'var(--geo-desc)', lineHeight: 1.5 } }, '点击 + 收藏常用颜色（跨会话保存在本机）')
               : createElement('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4 } },
                   ...saved.map(c => createElement('button', {
                     key: c, type: 'button', title: removeMode ? `删除 ${c}` : `应用颜色 ${c}`, 'aria-label': `已保存色 ${c}`,
-                    style: { width: 22, height: 22, borderRadius: 4, background: c, border: removeMode ? '2px solid #ef4444' : '1px solid rgba(15,23,42,0.25)', cursor: 'pointer', padding: 0 },
+                    style: { width: 26, height: 26, borderRadius: 6, background: c, border: removeMode ? '2px solid #ef4444' : '1px solid rgba(15,23,42,0.25)', cursor: 'pointer', padding: 0 },
                     onClick: () => {
                       if (removeMode) {
                         const next = removeSavedColor(saved, c)
@@ -323,7 +323,7 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
                   }))),
           ),
           createElement('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 } },
-            createElement('button', { type: 'button', className: 'dsh-geo-btn-primary', style: { fontSize: 11.5, padding: '3px 12px' }, onClick: () => setOpen(false) }, '完成'),
+            createElement('button', { type: 'button', className: 'dsh-geo-btn-primary', style: { fontSize: 12.5, padding: '6px 18px', borderRadius: 7, fontWeight: 600, cursor: 'pointer' }, onClick: () => setOpen(false) }, '完成'),
           ),
         ),
         document.body,
@@ -343,7 +343,7 @@ export function ColorPickerField(props: ColorPickerFieldProps) {
       disabled: props.disabled,
       onClick: openPopover,
       style: {
-        width: 30, height: 24, borderRadius: 4, cursor: props.disabled ? 'not-allowed' : 'pointer', padding: 0,
+        width: 32, height: 26, borderRadius: 6, cursor: props.disabled ? 'not-allowed' : 'pointer', padding: 0,
         border: '1px solid rgba(100,116,139,0.5)', background: currentHex, opacity: props.disabled ? 0.5 : 1,
       },
     }),

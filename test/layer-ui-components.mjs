@@ -222,19 +222,36 @@ try {
     assert.ok(!mp.includes("className: 'dsh-geo-export'"), '卡片内联导出块应已替换为弹窗')
     assert.ok(!mp.includes('exportMenuId'), '旧 exportMenuId state 应已移除')
     assert.ok(mp.includes('renderExportDialog()') && mp.includes('renderPropertiesPanel()'))
-    // 眼睛按钮位于图层行标题之后（右侧）
-    const titleIdx = mp.indexOf("className: 'dsh-geo-layer-title'")
-    const eyeIdx = mp.indexOf('dsh-geo-icon-btn dsh-geo-eye', titleIdx)
-    const moreIdx = mp.indexOf("className: 'dsh-geo-row-more dsh-geo-more'", eyeIdx)
-    assert.ok(titleIdx > 0 && eyeIdx > titleIdx && moreIdx > eyeIdx, '行内顺序应为标题 → 眼睛 → 更多(···)')
-    // 图层列表只保留单行（手柄、色块、名称、类型、悬浮眼睛、···），功能按钮与不透明度滑条均收进 ··· 菜单 / 图层属性面板
+    // 图层行不渲染点线面色块/图标与资源类型标签，保留手柄、标题、眼睛与更多按钮
+    const rowStart = mp.indexOf('const renderLayerRow = ')
+    const rowEnd = mp.indexOf('const renderLayerMenu = ', rowStart)
+    assert.ok(rowStart > 0 && rowEnd > rowStart, '应能定位 renderLayerRow 与 renderLayerMenu 源码片段')
+    const rowSrc = mp.slice(rowStart, rowEnd)
+    for (const removed of ['renderLayerSwatch', 'dsh-geo-type', 'dsh-geo-layer-icon']) {
+      assert.ok(!rowSrc.includes(removed), `图层行不得包含 ${removed}`)
+    }
+    assert.ok(!mp.includes('renderLayerSwatch'), 'renderLayerSwatch 定义应已移除')
+    const gripIdx = rowSrc.indexOf('dsh-geo-grip')
+    const titleIdx = rowSrc.indexOf("className: 'dsh-geo-layer-title'")
+    const eyeIdx = rowSrc.indexOf('dsh-geo-icon-btn dsh-geo-eye', titleIdx)
+    const moreIdx = rowSrc.indexOf("className: 'dsh-geo-row-more dsh-geo-more'", eyeIdx)
+    assert.ok(gripIdx > 0 && titleIdx > gripIdx && eyeIdx > titleIdx && moreIdx > eyeIdx, '行内顺序应为手柄 → 标题 → 眼睛 → 更多(···)')
+    for (const cls of ['.dsh-geo-swatch', '.dsh-geo-layer-icon', '.dsh-geo-type']) {
+      assert.ok(!css.includes(cls), `styles.ts 不得残留 ${cls} 样式`)
+    }
+    // 图层列表只保留单行（手柄、名称、悬浮眼睛、···），功能按钮与不透明度滑条均收进 ··· 菜单 / 图层属性面板
     assert.ok(!mp.includes("className: 'dsh-geo-layer-actions'") && !mp.includes('layerCardButton'), '图层卡片底部功能按钮应全部移除')
     assert.ok(!mp.includes("className: 'dsh-geo-layer-opacity'"), '图层卡片不透明度滑条应移除')
     const menuStart = mp.indexOf('const renderLayerMenu = ')
     const menuEnd = mp.indexOf('const renderSymbolMenu = ', menuStart)
     const menuSrc = mp.slice(menuStart, menuEnd)
-    for (const label of ['缩放至图层', '刷新图层', '图层属性', '图层样式', '属性表', '重命名', '弹窗配置', '导出', '移除图层']) {
+    const expectedMenuLabels = ['缩放至图层', '图层属性', '图层样式', '属性表', '重命名', '弹窗配置', '导出', '移除图层']
+    assert.equal(expectedMenuLabels.length, 8)
+    for (const label of expectedMenuLabels) {
       assert.ok(menuSrc.includes(`'${label}'`), `··· 菜单应包含「${label}」`)
+    }
+    for (const removed of ['刷新图层', '移出分组', '所属图层组', 'dsh-geo-menu-group-row']) {
+      assert.ok(!menuSrc.includes(removed), `··· 菜单不得包含「${removed}」`)
     }
     console.log('PASS: MapPanel 与样式静态契约符合四项 UI 需求')
   }

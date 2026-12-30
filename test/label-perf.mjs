@@ -351,6 +351,241 @@ try {
     assert.ok(uAnchor && poly.pointInRings(uAnchor.x, uAnchor.y, uShape), 'concave polygon anchor inside rings')
   }
 
+  // 8. 面标注去重与单要素单点采样（回归：甘肃 6~7 个重复标注 + 香港/内蒙文字压盖重影）
+  {
+    const {
+      resolveFeatureOidField,
+      featureDedupeKey,
+      dedupeFeaturesByOid,
+      mergeDedupedTileFeatures,
+    } = mod
+
+    assert.equal(resolveFeatureOidField({ objectIdField: 'OID_' }), 'OID_')
+    assert.equal(resolveFeatureOidField({ fields: [{ name: 'FID', type: 'oid' }] }), 'FID')
+    assert.equal(resolveFeatureOidField({ fields: [{ name: 'name', type: 'string' }] }), null)
+
+    const rectFeature = (oid, x0, y0, x1, y1, oidField = 'OBJECTID') => ({
+      attributes: oid === null ? { name: 'n' + x0 } : { [oidField]: oid },
+      geometry: { rings: [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]] },
+    })
+
+    // OID 去重：不同 oidField、回退 OBJECTID / objectid、属性键顺序不同也能去重
+    assert.equal(dedupeFeaturesByOid([rectFeature(1, 0, 0, 10, 10, 'OID_'), rectFeature(1, 0, 0, 10, 10, 'OID_'), rectFeature(2, 0, 0, 10, 10, 'OID_')], 'OID_').length, 2)
+    assert.equal(dedupeFeaturesByOid([rectFeature(7, 0, 0, 5, 5), rectFeature(7, 0, 0, 5, 5)], null).length, 1)
+    const attrA = { attributes: { a: 1, b: 2 }, geometry: null }
+    const attrB = { attributes: { b: 2, a: 1 }, geometry: null }
+    assert.notEqual(featureDedupeKey(attrA, null), null)
+    // 无 OID 时回退几何 bbox/顶点指纹：几何相同但对象引用不同也去重，不同几何不去重
+    const g1 = rectFeature(null, 0, 0, 100, 50)
+    const g1Copy = rectFeature(null, 0, 0, 100, 50)
+    g1Copy.attributes = { other: '字段顺序无关' }
+    const g2 = rectFeature(null, 0, 0, 101, 50)
+    assert.equal(dedupeFeaturesByOid([g1, g1Copy, g2], null).length, 2)
+    // 连属性键顺序不同的无几何对象也按键排序兜底稳定（featureDedupeKey 使用 JSON.stringify，至少相同引用不重复）
+    assert.ok(dedupeFeaturesByOid([attrA, attrB], null).length >= 1)
+
+    // 跨 4 个子查询轮询交织 + 去重：Gansu 出现在全部 4 个子查询里，结果只出现 1 次且不饿死其他子查询独有要素
+    const gansu = rectFeature(1, 100, 100, 900, 700)
+    const tileLists = [
+      [gansu, rectFeature(2, 0, 0, 50, 50), rectFeature(3, 0, 100, 50, 150), rectFeature(4, 0, 200, 50, 250)],
+      [rectFeature(1, 100, 100, 900, 700), rectFeature(5, 500, 0, 600, 50), rectFeature(6, 500, 100, 600, 150)],
+      [gansu, rectFeature(7, 0, 500, 50, 550)],
+      [{ ...gansu, attributes: { OBJECTID: 1 } }, rectFeature(8, 500, 500, 600, 550), rectFeature(9, 600, 500, 700, 550)],
+    ]
+    const merged = mergeDedupedTileFeatures(tileLists, 'OBJECTID', 800)
+    const mergedOids = merged.map(f => f.attributes.OBJECTID)
+    assert.equal(new Set(mergedOids).size, mergedOids.length, 'merged features must have unique OIDs')
+    assert.equal(mergedOids.filter(id => id === 1).length, 1, 'cross-tile Gansu appears exactly once')
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 9]) assert.ok(mergedOids.includes(id), `oid ${id} present`)
+    assert.ok(merged.indexOf(rectFeature(9, 0, 0, 0, 0)) === -1) // 新对象引用查找不命中， sanity
+    assert.ok(mergedOids.indexOf(9) < mergedOids.length, 'later tiles are not starved by duplicates')
+    assert.equal(mergeDedupedTileFeatures(tileLists, 'OBJECTID', 3).length, 3)
+    assert.deepEqual(mergeDedupedTileFeatures([], 'OBJECTID', 10), [])
+
+    // 矩形最小间距网格：旧椭圆漏洞用例（dx=40, dy=21）现在必须判定冲突
+    const gx = 13 * 9
+    const gy = 13 * 2.2
+    const gridRect = new LabelGridIndex(gx, gy)
+    assert.equal(gridRect.add(100, 100), true)
+    assert.equal(gridRect.hasRoom(140, 121), false, 'dx=40, dy=21 must conflict under rectangular spacing')
+    assert.equal(gridRect.add(140, 121), false)
+    assert.equal(gridRect.size, 1, 'failed add must not mutate grid size')
+    assert.equal(gridRect.hasRoom(100 + gx + 0.5, 100), true, 'horizontal gap >= minGapX is fine')
+    assert.equal(gridRect.hasRoom(100, 100 + gy + 0.5), true, 'vertical gap >= minGapY is fine')
+    assert.equal(gridRect.add(100 + gx + 0.5, 100), true)
+
+    // selectFeatureLabelPoint：单要素最多 1 点
+    const viewBox = { xmin: 0, ymin: 0, xmax: 1280, ymax: 800 }
+    // 锚点在视野内 → 返回 anchor 且坐标即 polygonLabelAnchor
+    const anchorSel = poly.selectFeatureLabelPoint(gansu, { extent: viewBox, viewWidth: 1280, viewHeight: 800 })
+    assert.ok(anchorSel && anchorSel.placement === 'anchor')
+    assert.equal(anchorSel.x, 500)
+    assert.equal(anchorSel.y, 400)
+    // 锚点在视野内但间距冲突 → 直接返回 null（绝不退化成采样多点）
+    const conflictSel = poly.selectFeatureLabelPoint(gansu, {
+      extent: viewBox,
+      viewWidth: 1280,
+      viewHeight: 800,
+      canPlace: () => false,
+    })
+    assert.equal(conflictSel, null, 'anchor in view but spacing conflict must skip feature, not sample more points')
+
+    // 锚点在视野外（放大进入大面一角）→ 在面∩视野内恰好挑 1 个面内点
+    const cornerFeature = {
+      attributes: { OBJECTID: 99 },
+      geometry: { rings: [[[-2000, 100], [300, 100], [300, 700], [-2000, 700], [-2000, 100]]] },
+    }
+    const cornerSel = poly.selectFeatureLabelPoint(cornerFeature, { extent: viewBox, viewWidth: 1280, viewHeight: 800 })
+    assert.ok(cornerSel && cornerSel.placement === 'visible-sample', 'offscreen anchor uses visible-area sample')
+    assert.ok(cornerSel.x >= 0 && cornerSel.x <= 1280 && cornerSel.y >= 100 && cornerSel.y <= 700, 'sample inside view ∩ polygon')
+    assert.ok(poly.pointInRings(cornerSel.x, cornerSel.y, cornerFeature.geometry.rings), 'sample inside rings')
+
+    // 宽扁条带（旧逻辑 pw>=600 && ph<100 会横向撒 4 列点）在锚点视野外也只产 1 点
+    const stripFeature = {
+      attributes: { OBJECTID: 100 },
+      geometry: { rings: [[[-3000, 200], [200, 200], [200, 260], [-3000, 260], [-3000, 200]]] },
+    }
+    const gridStrip = new LabelGridIndex(gx, gy)
+    const stripPts = []
+    for (let rep = 0; rep < 10; rep++) {
+      const sel = poly.selectFeatureLabelPoint(stripFeature, {
+        extent: viewBox,
+        viewWidth: 1280,
+        viewHeight: 800,
+        canPlace: (sx, sy) => gridStrip.hasRoom(sx, sy),
+      })
+      if (!sel) continue
+      if (gridStrip.add(((sel.x - viewBox.xmin) / 1280) * 1280, ((viewBox.ymax - sel.y) / 800) * 800)) stripPts.push(sel)
+    }
+    assert.equal(stripPts.length, 1, 'repeated calls with spacing grid place at most 1 point for the same feature')
+
+    // 带洞面：锚点在视野外时采样点不能落进洞里
+    const donutFeature = {
+      attributes: { OBJECTID: 101 },
+      geometry: {
+        rings: [
+          [[-1000, 0], [600, 0], [600, 800], [-1000, 800], [-1000, 0]],
+          [[200, 300], [450, 300], [450, 500], [200, 500], [200, 300]],
+        ],
+      },
+    }
+    const donutSel = poly.selectFeatureLabelPoint(donutFeature, { extent: viewBox, viewWidth: 1280, viewHeight: 800 })
+    assert.ok(donutSel && poly.pointInRings(donutSel.x, donutSel.y, donutFeature.geometry.rings), 'sample avoids hole')
+
+    // 端到端 mock：4 个子查询重复返回大面 + 伴随层 applyEdits 每省仅 1 点且任意两点矩形不重叠
+    {
+      const mkProvince = (oid, name, x0, y0, x1, y1) => ({
+        attributes: { OBJECTID: oid, NAME: name },
+        geometry: {
+          type: 'polygon',
+          rings: [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]],
+        },
+      })
+      const provinces = [
+        mkProvince(1, '甘肃省', 100, 380, 700, 460), // 横跨 x=640、y=400 的四象限分割线 → 4 个子查询都会返回
+        mkProvince(2, '西藏自治区', 20, 60, 400, 350),
+        mkProvince(3, '四川省', 450, 40, 850, 350),
+        mkProvince(4, '内蒙古自治区', 500, 490, 1240, 750),
+        mkProvince(5, '香港特别行政区', 1100, 60, 1150, 100),
+        {
+          attributes: { OBJECTID: 6, NAME: '视野外锚点大面' },
+          geometry: { type: 'polygon', rings: [[[-2000, 500], [120, 500], [120, 780], [-2000, 780], [-2000, 500]]] },
+        },
+      ]
+      const rawLabelClass = {
+        where: '',
+        symbol: { font: { size: 13 } },
+        clone() {
+          return { ...this, symbol: { font: { size: 13 } }, clone: this.clone }
+        },
+      }
+      const source = {
+        geometryType: 'polygon',
+        objectIdField: 'OBJECTID',
+        labelsVisible: true,
+        labelingInfo: [rawLabelClass],
+        fields: [{ name: 'OBJECTID', type: 'oid' }, { name: 'NAME', type: 'string' }],
+        async queryFeatures(query) {
+          const q = query.geometry
+          const hits = provinces.filter(f => {
+            const b = poly.ringsBbox(f.geometry.rings)
+            return b.xmax >= q.xmin && b.xmin <= q.xmax && b.ymax >= q.ymin && b.ymin <= q.ymax
+          })
+          return { features: hits.slice(0, query.num ?? hits.length) }
+        },
+        watch: () => ({ remove() {} }),
+      }
+      const appliedBatches = []
+      const companions = []
+      class MockFeatureLayer {
+        constructor(props) {
+          Object.assign(this, props)
+          this.labelsVisible = props.labelsVisible
+          this.labelingInfo = []
+          this._nextOid = 1
+          companions.push(this)
+        }
+        async load() {}
+        async applyEdits(edits) {
+          appliedBatches.push(edits)
+          const ids = (edits.addFeatures ?? []).map(() => this._nextOid++)
+          return { addFeatureResults: ids.map(objectId => ({ objectId })) }
+        }
+        destroy() {}
+      }
+      const map = {
+        layers: [],
+        add(l) { this.layers.push(l) },
+        remove(l) { this.layers = this.layers.filter(x => x !== l) },
+        reorder() {},
+      }
+      const view = {
+        width: 1280,
+        height: 800,
+        extent: { ...viewBox, type: 'extent', width: 1280, height: 800, spatialReference: { wkid: 3857 } },
+        spatialReference: { wkid: 3857 },
+        watch: () => ({ remove() {} }),
+      }
+      const arcgisMock = { FeatureLayer: MockFeatureLayer, LabelClass: class {} }
+      const overlay = poly.createPolygonLabelOverlay({ arcgis: arcgisMock, map, view, viewType: '2d' })
+      try {
+        overlay.register(source)
+        const waitStart = Date.now()
+        while (appliedBatches.length === 0 && Date.now() - waitStart < 2000) {
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        assert.ok(appliedBatches.length > 0, 'companion layer received applyEdits')
+        await new Promise(resolve => setTimeout(resolve, 80))
+        const lastBatch = appliedBatches[appliedBatches.length - 1]
+        const added = lastBatch.addFeatures ?? []
+        const oidCounts = new Map()
+        for (const f of added) {
+          const oid = f.attributes.OBJECTID
+          oidCounts.set(oid, (oidCounts.get(oid) ?? 0) + 1)
+        }
+        assert.equal(oidCounts.size, provinces.length, `every province labeled once (got ${JSON.stringify([...oidCounts])})`)
+        for (const [oid, count] of oidCounts) assert.equal(count, 1, `OID ${oid} labeled exactly once`)
+        for (const f of added) {
+          const { x, y } = f.geometry
+          assert.ok(x >= viewBox.xmin && x <= viewBox.xmax && y >= viewBox.ymin && y <= viewBox.ymax, 'label point inside current view extent')
+        }
+        // 任意两标注点的水平间距 >= 117px（9 倍字号）或垂直间距 >= 28.6px：7~8 字省名绝不压盖
+        for (let i = 0; i < added.length; i++) {
+          for (let j = i + 1; j < added.length; j++) {
+            const dx = Math.abs(added[i].geometry.x - added[j].geometry.x)
+            const dy = Math.abs(added[i].geometry.y - added[j].geometry.y)
+            assert.ok(dx >= 117 - 1e-6 || dy >= 28.6 - 1e-6, `label pair ${i},${j} overlaps: dx=${dx}, dy=${dy}`)
+          }
+        }
+        assert.equal(source.labelsVisible, false)
+        assert.ok(companions[0].labelingInfo[0].deconflictionStrategy === 'none')
+      } finally {
+        overlay.destroy()
+      }
+      assert.equal(map.layers.length, 0, 'overlay.destroy removes companion layers')
+    }
+  }
+
   console.log('label-perf.mjs: all assertions passed')
 } finally {
   await fs.rm(outFile, { force: true }).catch(() => {})

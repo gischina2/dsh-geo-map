@@ -55,7 +55,7 @@ export function StyleHistogram(props: StyleHistogramProps) {
     : (getColorRamp(props.rampId)?.colors ?? ['#eff6ff', '#3b82f6', '#1e3a8a'])
 
   const W = 320
-  const H = 132
+  const H = 136
   const padL = 12
   const padR = 12
   const plotW = W - padL - padR
@@ -69,7 +69,7 @@ export function StyleHistogram(props: StyleHistogramProps) {
   const rangeRow = (label: string, value: number, minV: number, maxV: number, onChange: (v: number) => void) =>
     createElement(
       'div',
-      { key: label, style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontSize: 11 } },
+      { key: label, style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 5, fontSize: 12 } },
       createElement('span', { style: { width: 32, color: 'var(--geo-desc, #64748b)' } }, label),
       createElement('input', {
         type: 'range',
@@ -87,7 +87,7 @@ export function StyleHistogram(props: StyleHistogramProps) {
         className: 'dsh-geo-input',
         value: Number(value.toFixed(4)),
         step: span / 100,
-        style: { width: 82, height: 24, fontSize: 10.5 },
+        style: { width: 88, height: 28, fontSize: 12 },
         'aria-label': `直方图${label}数值`,
         onChange: (e: any) => {
           const next = Number(e.target.value)
@@ -114,18 +114,18 @@ export function StyleHistogram(props: StyleHistogramProps) {
       'data-testid': 'smart-style-histogram',
       style: {
         width: '100%',
-        padding: '8px 8px 6px',
+        padding: '10px 10px 8px',
         border: '1px solid var(--geo-border, #e2e8f0)',
-        borderRadius: 6,
+        borderRadius: 8,
         background: 'var(--geo-widget, #ffffff)',
         boxSizing: 'border-box',
       },
     },
     createElement(
       'div',
-      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, marginBottom: 2 } },
+      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, marginBottom: 3 } },
       createElement('span', { style: { fontWeight: 600, color: 'var(--geo-fg, #0f172a)' } }, '样本分布（直方图）'),
-      createElement('span', { style: { color: 'var(--geo-desc, #64748b)', fontSize: 10 } }, `${finiteValues.length} 个样本`),
+      createElement('span', { style: { color: 'var(--geo-desc, #64748b)', fontSize: 11.5 } }, `${finiteValues.length} 个样本`),
     ),
     createElement(
       'svg',
@@ -195,13 +195,13 @@ export function StyleHistogram(props: StyleHistogramProps) {
           {
             key: `lbl-${i}`,
             x: tx,
-            y: plotTop + plotH + 21,
+            y: plotTop + plotH + 19,
             textAnchor: 'middle',
-            fontSize: 9,
+            fontSize: 11,
             fill: 'var(--geo-desc, #475569)',
           },
           createElement('tspan', { x: tx, fontWeight: i === 2 ? 700 : 400 }, t.tag),
-          createElement('tspan', { x: tx, dy: 10 }, formatBreakNumber(t.value)),
+          createElement('tspan', { x: tx, dy: 12 }, formatBreakNumber(t.value)),
         )
       }),
     ),
@@ -214,14 +214,14 @@ export function StyleHistogram(props: StyleHistogramProps) {
     showAnchor
       ? createElement(
           'div',
-          { style: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: 11 } },
+          { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 12 } },
           createElement('span', { style: { color: 'var(--geo-desc, #64748b)' } }, '参考值'),
           createElement('input', {
             type: 'number',
             className: 'dsh-geo-input',
             value: Number(anchorValue.toFixed(4)),
             step: span / 100,
-            style: { width: 110, height: 24, fontSize: 11 },
+            style: { width: 112, height: 28, fontSize: 12 },
             'aria-label': '直方图参考值',
             onChange: (e: any) => {
               const v = Number(e.target.value)
@@ -238,7 +238,7 @@ export function StyleHistogram(props: StyleHistogramProps) {
         {
           type: 'button',
           className: 'dsh-geo-mini',
-          style: { fontSize: 11, padding: '3px 8px' },
+          style: { fontSize: 12, padding: '5px 10px' },
           title: '恢复样本完整范围并重新计算分级',
           onClick: () => (props.onResetRange ? props.onResetRange() : props.onChangeRange(displayMin, displayMax)),
         },
@@ -249,7 +249,7 @@ export function StyleHistogram(props: StyleHistogramProps) {
         {
           type: 'button',
           className: 'dsh-geo-mini',
-          style: { fontSize: 11, padding: '3px 8px', color: 'var(--glb-accent, #0f766e)' },
+          style: { fontSize: 12, padding: '5px 10px', color: 'var(--glb-accent, #0f766e)' },
           onClick: props.onFlipRamp,
           title: '翻转当前色带方向（与样式选项翻转按钮同步）',
         },

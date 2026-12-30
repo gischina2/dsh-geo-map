@@ -519,7 +519,7 @@ try {
     const t1 = shims.LegendCard(props)
     assert.equal(t1.props.style.position, 'absolute')
     assert.equal(t1.props.style.left, 10)
-    assert.equal(t1.props.style.bottom, 64)
+    assert.equal(t1.props.style.bottom, 12)
     assert.equal(t1.props.style.zIndex, 30)
     const texts = JSON.stringify(t1)
     assert.ok(texts.includes('自定义图例标题') && !texts.includes('隐藏图层'), '只显示 legendVisible=true 图层')

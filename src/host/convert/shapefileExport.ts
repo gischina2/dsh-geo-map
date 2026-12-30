@@ -3,6 +3,7 @@ import path from 'node:path'
 import { zipSync } from 'fflate'
 import type { Feature, FeatureCollection } from 'geojson'
 import { geoError } from '@shared/errors'
+import { encodeShapefileZip } from '@shared/shapefileWrite'
 import { loadGdal as loadGdalShared } from './gdal'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -78,15 +79,36 @@ function fieldValue(field: FieldPlan, raw: unknown): unknown {
 }
 
 /**
+ * Pure-JS fallback when gdal-async native bindings are missing or ABI-incompatible.
+ * Uses the shared GeoJSON -> Shapefile encoder (fflate zip only, no native deps).
+ */
+export async function writeShapefileZipPureJs(
+  collection: FeatureCollection,
+  baseName: string,
+  dir: string,
+): Promise<{ zipPath: string; name: string }> {
+  const { data, name } = encodeShapefileZip(collection, baseName)
+  const zipPath = path.join(dir, name)
+  await fs.writeFile(zipPath, data)
+  return { zipPath, name }
+}
+
+/**
  * Write a FeatureCollection to an ESRI Shapefile (EPSG:4326) and zip the
- * sidecar files. Requires gdal-async, which the plugin already uses for FileGDB.
+ * sidecar files. Uses gdal-async when available; falls back to a pure-JS
+ * encoder automatically when gdal-async cannot be loaded.
  */
 export async function writeShapefileZip(
   collection: FeatureCollection,
   baseName: string,
   dir: string,
 ): Promise<{ zipPath: string; name: string }> {
-  const gdal = await loadGdal()
+  let gdal: any
+  try {
+    gdal = await loadGdal()
+  } catch {
+    return writeShapefileZipPureJs(collection, baseName, dir)
+  }
   const features = collection.features.filter(feature => feature && feature.geometry)
   if (features.length === 0) {
     throw geoError('UNSUPPORTED_FORMAT', '没有可导出的要素（缺少几何）')
